@@ -69,12 +69,14 @@ fn run(src: &str, module: bool, taint: Option<&TaintConfig>) -> (Program, String
         let mut program = program.unwrap_or_else(|e| panic!("parse error: {e:?}"));
         assert!(errors.is_empty(), "parse errors: {errors:?}");
 
+        // The facts of the source as parsed (before the resolver).
+        let taint = taint.map(|config| (config, crate::SourceFacts::of(&program, config)));
         let unresolved_mark = Mark::new();
         let top_level_mark = Mark::new();
         program.mutate(resolver(unresolved_mark, top_level_mark, false));
         program.mutate(crate::assignments_pass(unresolved_mark));
-        if let Some(config) = taint {
-            program.mutate(crate::taint_pass(&comments, unresolved_mark, config));
+        if let Some((config, facts)) = &taint {
+            program.mutate(crate::taint_pass(&comments, unresolved_mark, config, facts));
         }
         program.mutate(fixer(Some(&comments)));
 

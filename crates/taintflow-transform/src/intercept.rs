@@ -13,15 +13,27 @@
 //! `await` in modules; any `await`/`yield` when lowering is off) is left
 //! un-intercepted; its await-free sub-expressions are still instrumented.
 //! The flag is propagated up during the post-order walk (`suspends`).
+//!
+//! With `strict_descriptions`, the description of a member expression, and
+//! of a `delete`, in strict code (see `strict`) ends with `strict: true`.
 
 use swc_core::common::{Span, Spanned, SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::visit::{VisitMut, VisitMutWith};
 
+use crate::strict::{body_is_strict, has_use_strict, StrictCode};
 use crate::{release, TaintConfig};
 
-pub(crate) struct Intercept {
+pub(crate) struct Intercept<'a> {
     config: TaintConfig,
+    /// Strict parts of the source; `Some` with `strict_descriptions`.
+    strict: Option<&'a StrictCode>,
+    /// Inside a function (or class) of this program that is strict by
+    /// itself: one with a `"use strict"` directive, e.g. the wrapper of a
+    /// lowered class.
+    strict_fn: bool,
+    /// The nearest enclosing node with a span is strict code.
+    strict_here: bool,
     /// Context for references to the runtime global.
     rt_ctxt: SyntaxContext,
     /// The expression just visited contains `await`/`yield` that is not inside
@@ -29,9 +41,58 @@ pub(crate) struct Intercept {
     suspends: bool,
 }
 
-impl Intercept {
-    pub(crate) fn new(unresolved_mark: swc_core::common::Mark, config: &TaintConfig) -> Self {
-        Self { config: config.clone(), rt_ctxt: SyntaxContext::empty().apply_mark(unresolved_mark), suspends: false }
+impl<'a> Intercept<'a> {
+    pub(crate) fn new(unresolved_mark: swc_core::common::Mark, config: &TaintConfig, strict: Option<&'a StrictCode>) -> Self {
+        Self {
+            config: config.clone(),
+            strict,
+            strict_fn: false,
+            strict_here: strict.is_some_and(StrictCode::program),
+            rt_ctxt: SyntaxContext::empty().apply_mark(unresolved_mark),
+            suspends: false,
+        }
+    }
+
+    /// Whether a node with this span, at the current position, is strict
+    /// code; `false` without `strict_descriptions`.
+    fn is_strict(&self, span: Span) -> bool {
+        match self.strict {
+            None => false,
+            Some(_) if self.strict_fn => true,
+            Some(c) if !span.is_dummy() => c.contains(span),
+            Some(_) => self.strict_here,
+        }
+    }
+
+    /// Enters a node with this span: returns the state to restore on exit.
+    fn enter(&mut self, span: Span) -> bool {
+        let outer = self.strict_here;
+        if let Some(c) = self.strict {
+            if !span.is_dummy() {
+                self.strict_here = c.contains(span);
+            }
+        }
+        outer
+    }
+
+    /// Enters a function (or class) that is strict by itself if `strict`.
+    fn enter_fn(&mut self, span: Span, strict: bool) -> (bool, bool) {
+        let outer = (self.strict_fn, self.enter(span));
+        self.strict_fn |= strict && self.strict.is_some();
+        outer
+    }
+
+    fn leave_fn(&mut self, (strict_fn, strict_here): (bool, bool)) {
+        self.strict_fn = strict_fn;
+        self.strict_here = strict_here;
+    }
+
+    /// `fields` with `strict: true` added when `strict`.
+    fn with_strict<'f>(&self, mut fields: Vec<(&'f str, Expr)>, strict: bool) -> Vec<(&'f str, Expr)> {
+        if strict {
+            fields.push(("strict", Expr::Lit(Lit::Bool(Bool { span: DUMMY_SP, value: true }))));
+        }
+        fields
     }
 
     fn rt(&self) -> Expr {
@@ -120,10 +181,11 @@ impl Intercept {
                 panic!("MemberExpression with a private name is not supported by taintflow")
             }
         };
+        let strict = self.is_strict(m.span);
         self.intercepted(
             m.span,
             "MemberExpression",
-            vec![("object", self.quoted(m.obj)), ("property", self.quoted(prop))],
+            self.with_strict(vec![("object", self.quoted(m.obj)), ("property", self.quoted(prop))], strict),
         )
     }
 
@@ -198,10 +260,11 @@ impl Intercept {
             }
             Expr::Unary(_) => {
                 let Expr::Unary(u) = take(e) else { unreachable!() };
+                let strict = u.op == UnaryOp::Delete && self.is_strict(span);
                 self.intercepted(
                     span,
                     "UnaryExpression",
-                    vec![("operator", str_lit(u.op.as_str())), ("argument", self.quoted(u.arg))],
+                    self.with_strict(vec![("operator", str_lit(u.op.as_str())), ("argument", self.quoted(u.arg))], strict),
                 )
             }
             _ => return None,
@@ -209,7 +272,7 @@ impl Intercept {
     }
 }
 
-impl Intercept {
+impl Intercept<'_> {
     /// Visits the children of `e`. A member callee of a call (or the member tag
     /// of a tagged template) is intercepted only if the whole node does not
     /// suspend: an intercepted call keeps the receiver through the runtime,
@@ -276,12 +339,13 @@ fn callee_slot(e: &mut Expr) -> Option<&mut Box<Expr>> {
     }
 }
 
-impl VisitMut for Intercept {
+impl VisitMut for Intercept<'_> {
     fn visit_mut_expr(&mut self, e: &mut Expr) {
         // Babel drops parentheses at parse time; `fixer` re-adds needed ones.
         while let Expr::Paren(p) = e {
             *e = *std::mem::take(&mut p.expr);
         }
+        let strict_here = self.enter(e.span());
         let outer = std::mem::replace(&mut self.suspends, false);
         self.visit_children_keep_this(e);
         if matches!(e, Expr::Await(_) | Expr::Yield(_)) {
@@ -293,26 +357,41 @@ impl VisitMut for Intercept {
             }
         }
         self.suspends |= outer;
+        self.strict_here = strict_here;
+    }
+
+    fn visit_mut_stmt(&mut self, s: &mut Stmt) {
+        let strict_here = self.enter(s.span());
+        s.visit_mut_children_with(self);
+        self.strict_here = strict_here;
     }
 
     // Function boundaries: an `await`/`yield` inside does not suspend the
     // enclosing expression.
     fn visit_mut_function(&mut self, f: &mut Function) {
+        let strict = self.enter_fn(f.span, body_is_strict(f.body.as_ref()));
         let outer = std::mem::replace(&mut self.suspends, false);
         f.visit_mut_children_with(self);
         self.suspends = outer;
+        self.leave_fn(strict);
     }
 
     fn visit_mut_arrow_expr(&mut self, a: &mut ArrowExpr) {
+        let directive = matches!(&*a.body, ArrowFunctionBody::FunctionBody(b) if has_use_strict(&b.stmts));
+        let strict = self.enter_fn(a.span, directive);
         let outer = std::mem::replace(&mut self.suspends, false);
         a.visit_mut_children_with(self);
         self.suspends = outer;
+        self.leave_fn(strict);
     }
 
+    // Classes are gone after lowering; without lowering, a class is strict.
     fn visit_mut_class(&mut self, c: &mut Class) {
+        let strict = self.enter_fn(c.span, true);
         let outer = std::mem::replace(&mut self.suspends, false);
         c.visit_mut_children_with(self);
         self.suspends = outer;
+        self.leave_fn(strict);
     }
 
     /// `a.b = c` / `a.b++` targets: SWC keeps them out of `Expr`.
@@ -395,7 +474,7 @@ impl VisitMut for Intercept {
     }
 }
 
-impl Intercept {
+impl Intercept<'_> {
     /// Our own output: `RT.intercept(...).value` (non-computed `value` over a call).
     fn is_interception(&self, e: &Expr) -> bool {
         matches!(e, Expr::Member(MemberExpr { obj, prop: MemberProp::Ident(p), .. })

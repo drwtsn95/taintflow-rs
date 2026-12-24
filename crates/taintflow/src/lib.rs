@@ -238,6 +238,8 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
             Err(e) => return reply.send(Err(e)),
         };
         let transformed = taintflow_transform::is_transformed(&input_comments, &program);
+        // What the taint pass needs from the source (strictness), before lowering.
+        let facts = taintflow_transform::SourceFacts::of(&program, &taint);
         drop(input_comments);
 
         // Pre-passes (on the source as parsed).
@@ -258,7 +260,7 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         // merged traversal, the assignments visitor included.
         if !transformed {
             stage("assignments", || program.mutate(taintflow_transform::assignments_pass(unresolved_mark)));
-            stage("taint", || program.mutate(taintflow_transform::taint_pass(&comments, unresolved_mark, &taint)));
+            stage("taint", || program.mutate(taintflow_transform::taint_pass(&comments, unresolved_mark, &taint, &facts)));
         }
         stage("fixer", || program.mutate(fixer(None)));
         reply.send(emit::emit(&cm, &mut program, opts, limit));

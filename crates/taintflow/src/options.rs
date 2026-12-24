@@ -43,7 +43,7 @@ pub const OPTION_KEYS: &[(&str, Option<&str>)] = &[
     ("runtimeName", Some("runtime-name")),
     ("strictDescriptions", Some("strict-descriptions")),
     ("directEval", Some("direct-eval")),
-    ("strictContext", Some("direct-eval")),
+    ("strictContext", Some("direct-eval-strict")),
     // Lowering options.
     // Pre-pass options.
     // Post-pass options.

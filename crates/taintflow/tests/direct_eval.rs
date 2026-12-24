@@ -149,6 +149,7 @@ fn no_lowering() {
 #[test]
 fn feature() {
     assert!(FEATURES.contains(&"direct-eval"));
+    assert!(FEATURES.contains(&"direct-eval-strict"));
 }
 
 /// Decoded mapping: (gen_line, gen_col, src_line, src_col), all 0-based.

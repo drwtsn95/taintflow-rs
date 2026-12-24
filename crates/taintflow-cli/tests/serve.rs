@@ -212,6 +212,7 @@ fn err_code(r: &Value) -> &str {
     assert_eq!(err_code(&res[4]), "Transform");
     assert_eq!(res[4]["error"]["message"], "options.directEval must be a boolean, got a number");
     assert!(res[0]["features"].as_array().unwrap().contains(&json!("direct-eval")));
+    assert!(res[0]["features"].as_array().unwrap().contains(&json!("direct-eval-strict")));
 }
 
 /// Errors (parse, nesting, limit, panic, bad field types) are answered and

@@ -144,7 +144,7 @@ Instrumentation (the taint pass):
 | `runtimeName` | `runtime_name` | string | `taintflow` | `runtime-name` |
 | `strictDescriptions` | `strict_descriptions` | boolean | `false` | `strict-descriptions` |
 | `directEval` | `direct_eval` | boolean | `false` | `direct-eval` |
-| `strictContext` | `strict_context` | boolean | `false` | `direct-eval` |
+| `strictContext` | `strict_context` | boolean | `false` | `direct-eval-strict` |
 
 - `runtimeName`: the name of the runtime global in the generated code (`intercept`,
   `Identifier`, `RValue`, `Flow.of(…).release()`, in user code and inlined helpers alike).
@@ -195,7 +195,7 @@ Instrumentation (the taint pass):
 - `strictContext`: the code runs in a strict context (for example as the body of a strict
   function a host builds): all of it is strict code, as if it began with `"use strict"`,
   for `strictDescriptions` and `directEval`. No directive is added to the text and no
-  offset moves. Alone it changes nothing. It is announced by `direct-eval`.
+  offset moves. Alone it changes nothing. It is announced by `direct-eval-strict`.
 
 Lowering: none yet.
 
@@ -221,7 +221,7 @@ body is read (so a garbled length cannot make the server swallow later requests)
 **Handshake.** On start, before reading anything, the server sends:
 
 ```json
-{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval"]}
+{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict"]}
 ```
 
 `version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
@@ -245,6 +245,7 @@ later versions add entries, so check for the ones you need rather than comparing
 | `runtime-name` | the option `runtimeName` |
 | `strict-descriptions` | the option `strictDescriptions` |
 | `direct-eval` | the option `directEval` |
+| `direct-eval-strict` | `directEval` calls `prepareEvalStrict` in strict code; the option `strictContext` |
 
 Key order in any frame is not significant.
 

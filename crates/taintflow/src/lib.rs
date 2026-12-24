@@ -167,7 +167,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `wrap-try-catch`, `output-limit` (`max_output_bytes`/`_ratio`), then one
 /// entry per option (`runtime-name`: [`Options::runtime_name`],
 /// `strict-descriptions`: [`Options::strict_descriptions`],
-/// `direct-eval`: [`Options::direct_eval`], [`Options::strict_context`]).
+/// `direct-eval`: [`Options::direct_eval`], `direct-eval-strict`:
+/// `prepareEvalStrict` in strict code and [`Options::strict_context`]).
 pub const FEATURES: &[&str] = &[
     "script",
     "module",
@@ -178,6 +179,7 @@ pub const FEATURES: &[&str] = &[
     "runtime-name",
     "strict-descriptions",
     "direct-eval",
+    "direct-eval-strict",
     // Lowering options.
     // Pre-pass options.
     // Post-pass options.

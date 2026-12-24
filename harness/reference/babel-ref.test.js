@@ -146,7 +146,7 @@ test("dynamicImport: the vectors of the option", () => {
         '/* taintflow:transformed */__rt.intercept({type:"CallExpression",callee:()=>__rt.intercept({type:"MemberExpression",object:()=>__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>__dynImport),arguments:()=>[new __rt.RValue("./a.js"),new __rt.Identifier(()=>undefined),new __rt.RValue("https://example.test/s.js")]}),property:()=>new __rt.RValue("then")}),arguments:()=>[new __rt.Identifier(()=>f)]}).value;__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>__dynImport),arguments:()=>[new __rt.Identifier(()=>u),new __rt.RValue({"with":{type:"json"}}),new __rt.RValue("https://example.test/s.js")]}).value;');
     // The module vector without `strict:true` (strict descriptions are another option).
     assert.equal(refTransform("import('./a.js', o); export {};", {...D, sourceType: "module"}).code,
-        '/* taintflow:transformed */__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>__dynImport),arguments:()=>[__rt.intercept({type:"CallExpression",callee:()=>__rt.intercept({type:"MemberExpression",object:()=>new __rt.RValue(import.meta),property:()=>new __rt.RValue("resolve")}),arguments:()=>[new __rt.RValue("./a.js")]}),new __rt.Identifier(()=>o)]}).value;export{};');
+        '/* taintflow:transformed */__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>__dynImport),arguments:()=>[new __rt.RValue("./a.js"),new __rt.Identifier(()=>o),__rt.intercept({type:"MemberExpression",object:()=>new __rt.RValue(import.meta),property:()=>new __rt.RValue("resolve")})]}).value;export{};');
 });
 test("dynamicImport: arguments; also in a transformed program; markers stay on the call", () => {
     const pre = (src, sourceType) => refTransform(`/* taintflow:transformed */${src}`, {...D, sourceType}).code.slice(27);
@@ -154,7 +154,7 @@ test("dynamicImport: arguments; also in a transformed program; markers stay on t
         '__dynImport(u,undefined,"https://example.test/s.js");__dynImport(u,o,"https://example.test/s.js");' +
         '__dynImport(__dynImport("a",undefined,"https://example.test/s.js"),undefined,"https://example.test/s.js");');
     assert.equal(pre("import(u); import(u, o); export {}", "module"),
-        "__dynImport(import.meta.resolve(u),undefined);__dynImport(import.meta.resolve(u),o);export{};");
+        "__dynImport(u,undefined,import.meta.resolve);__dynImport(u,o,import.meta.resolve);export{};");
     const {code} = refTransform("var g = () => import(a);", {...D, sourceType: "script",
         options: {...D.options, sourceMarkers: {scriptId: "ID"}}});
     assert.ok(code.includes('return/*tf:ID:8:23*/__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>__dynImport)'), code);

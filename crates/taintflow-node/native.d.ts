@@ -11,7 +11,7 @@ export interface RawOptions {
 export interface RawResult {
   code?: string
   map?: string
-  /** "Parse" | "Transform" | "Internal" on failure. */
+  /** "Parse" | "Transform" | "Internal" | "Limit" on failure. */
   errorCode?: string
   message?: string
   line?: number

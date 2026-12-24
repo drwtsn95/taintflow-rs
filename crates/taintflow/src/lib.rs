@@ -45,6 +45,17 @@ pub struct Options {
     pub source_map: bool,
     /// Wraps the output in `try {…\n} catch(e) {console.log(e.stack);}`.
     pub wrap_try_catch: bool,
+    /// Maximum length of `Output::code` in bytes; longer output fails with
+    /// [`Error::Limit`]. Enforced while the code is generated, so work stops
+    /// (and memory stays bounded) as soon as the budget is exceeded.
+    pub max_output_bytes: Option<usize>,
+    /// Maximum length of the generated program relative to the length of
+    /// the source (both in UTF-8 bytes): `Output::code` without the parts
+    /// every output has (hashbang line, marker comment, `try`/`catch`
+    /// wrapper) may be at most `floor(ratio × len)` bytes, so an empty
+    /// source passes any ratio. Must be finite and non-negative. Combined
+    /// with `max_output_bytes`, both apply. The source map is not counted.
+    pub max_output_ratio: Option<f64>,
 }
 
 impl Options {
@@ -56,6 +67,8 @@ impl Options {
             lowering: Lowering::Es5,
             source_map: true,
             wrap_try_catch: false,
+            max_output_bytes: None,
+            max_output_ratio: None,
         }
     }
 }
@@ -83,6 +96,9 @@ pub enum Error {
     /// parser's limit (message `input nesting too deep`).
     Transform(String),
     Internal(String),
+    /// The output exceeds `Options::max_output_bytes` or
+    /// `Options::max_output_ratio`.
+    Limit(String),
 }
 
 impl std::fmt::Display for Error {
@@ -91,17 +107,28 @@ impl std::fmt::Display for Error {
             Error::Parse { message, line, column } => write!(f, "{message} ({line}:{column})"),
             Error::Transform(m) => write!(f, "transform error: {m}"),
             Error::Internal(m) => write!(f, "internal error: {m}"),
+            Error::Limit(m) => write!(f, "limit exceeded: {m}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
 
+/// Crate version (the version of every crate of the workspace).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What this build supports, for clients that negotiate capabilities
+/// (the `serve` handshake of the CLI): source types, `source-map`,
+/// `wrap-try-catch` and `output-limit` (`max_output_bytes`/`_ratio`).
+pub const FEATURES: &[&str] = &["script", "module", "source-map", "wrap-try-catch", "output-limit"];
+
 /// Instruments `source` for taint analysis.
 ///
 /// Runs on a dedicated big-stack thread (deeply nested input recurses deeply
 /// in every pass; see `stack`); a panic becomes `Error::Internal`.
 pub fn transform(source: &str, opts: &Options) -> Result<Output, Error> {
+    // Checked here: an invalid ratio fails without starting a job.
+    output_limit(opts, source.len())?;
     let reuse = source.len() <= stack::REUSE_MAX;
     // The source file owns its text anyway: one copy, made here.
     let source = source.to_string();
@@ -129,7 +156,24 @@ pub fn transform_on_stack(source: &str, opts: &Options, stack_size: usize, max_n
 /// few thousand levels on Node's default stack).
 pub const MAX_NESTING: u32 = stack::MAX_NESTING;
 
+/// The output limits for a source of `source_len` bytes.
+fn output_limit(opts: &Options, source_len: usize) -> Result<emit::Limit, Error> {
+    let body = match opts.max_output_ratio {
+        Some(r) if !(r.is_finite() && r >= 0.0) => {
+            return Err(Error::Transform(format!("invalid max_output_ratio {r}")));
+        }
+        // Saturating conversion; exact for any length a source can have.
+        Some(r) => Some((r * source_len as f64).floor() as usize),
+        None => None,
+    };
+    Ok(emit::Limit { total: opts.max_output_bytes, body })
+}
+
 fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut stack::Reply<Output>) {
+    let limit = match output_limit(opts, source.len()) {
+        Ok(l) => l,
+        Err(e) => return reply.send(Err(e)),
+    };
     GLOBALS.set(&Globals::new(), || {
         let cm: Lrc<SourceMap> = Default::default();
         let fm = cm.new_source_file(Lrc::new(FileName::Custom(opts.filename.clone())), source);
@@ -159,7 +203,7 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
             stage("taint", || program.mutate(taintflow_transform::taint_pass(&comments, unresolved_mark)));
         }
         stage("fixer", || program.mutate(fixer(None)));
-        reply.send(emit::emit(&cm, &mut program, opts));
+        reply.send(emit::emit(&cm, &mut program, opts, limit));
         // The caller has its result: the AST is freed after that.
         stage("drop", || drop(program));
     })

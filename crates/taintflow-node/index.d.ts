@@ -20,10 +20,12 @@ export interface TransformResult {
  * - `Transform`: invalid arguments (source not a string, missing/ill-typed
  *   options), or input nested too deeply (message `input nesting too deep`;
  *   Babel fails on such input too, with a RangeError);
- * - `Internal`: a bug (a caught panic).
+ * - `Internal`: a bug (a caught panic);
+ * - `Limit`: the output exceeds an output size limit. Reserved: the addon
+ *   sets no limit, so it does not occur yet.
  */
 export interface TransformError extends Error {
-  code: 'Parse' | 'Transform' | 'Internal';
+  code: 'Parse' | 'Transform' | 'Internal' | 'Limit';
   /** Parse errors only: 1-based */
   line?: number;
   /** Parse errors only: 0-based */

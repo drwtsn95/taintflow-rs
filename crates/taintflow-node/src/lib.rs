@@ -23,7 +23,7 @@ pub struct RawOptions {
 pub struct RawResult {
     pub code: Option<String>,
     pub map: Option<String>,
-    /// "Parse" | "Transform" | "Internal" on failure.
+    /// "Parse" | "Transform" | "Internal" | "Limit" on failure.
     pub error_code: Option<String>,
     pub message: Option<String>,
     pub line: Option<u32>,
@@ -77,6 +77,7 @@ pub fn transform_raw(source: String, options: RawOptions) -> RawResult {
         },
         Err(Error::Transform(m)) => failure("Transform", m),
         Err(Error::Internal(m)) => failure("Internal", m),
+        Err(Error::Limit(m)) => failure("Limit", m),
         Err(e) => failure("Internal", e.to_string()),
     }
 }

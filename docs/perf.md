@@ -1,0 +1,179 @@
+# taintflow-rs: performance
+
+## Tools
+
+- `harness/bench.js` — addon `transform` vs Babel `refTransform` (see its header).
+  `node harness/bench.js [--impl rs|babel|both] [--sets sites,bundle,newfn]`,
+  `--compare a.json b.json [babel.json]` prints tables and checks that two Rust
+  builds produce byte-identical output (sha256 of code + map per unit).
+  `BENCH_ADDON=<dir>` benchmarks another build (e.g. a saved baseline).
+- `crates/taintflow-prof` — `cargo run --release -p taintflow-prof -- [--runs N]
+  [--flamegraph out.svg] FILE`: median per-stage timings (`stage-timings` feature
+  of `taintflow`, compiled out otherwise) and a SIGPROF sampling profile (pprof,
+  flamegraph via inferno). Linux `perf` was unavailable; profiles come from pprof,
+  whose `setitimer` sampler needs no privileges. Build with
+  `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only` for symbol names.
+
+## Profile of `perf/bundle-5mb` (baseline)
+
+5.3 MB in, 29 MB code + 5.6 MB map out. Baseline build (default release
+profile), median of 3: **4.49 s**.
+
+Stages:
+
+| stage | ms | % |
+|---|---|---|
+| renamer (hygiene, `renamer_keep_contexts`) | 2162 | 48.1 |
+| preset-env chain | 589 | 13.1 |
+| codegen (+ mappings) | 512 | 11.4 |
+| taint pass | 201 | 4.5 |
+| fixer | 183 | 4.1 |
+| AST drop | 176 | 3.9 |
+| parse | 141 | 3.1 |
+| strip PURE spans | 135 | 3.0 |
+| assignments | 105 | 2.3 |
+| sourcemap build + write | 87 | 1.9 |
+| others (resolver, v-shield ×2, explicit resource management, typeof symbol, helpers, keyword idents, top-level names) | 230 | 5.1 |
+
+Top 10 functions by self samples (13 259 samples at 997 Hz):
+
+| % | function |
+|---|---|
+| 21.0 | `hashbrown` group probe (`_mm_movemask_epi8`) under `Scope::can_rename` |
+| 19.7 | `FxHashSet<Id>::contains_key` under `Scope::can_rename` |
+| 2.8 | `swc_ecma_codegen` `emit_with` |
+| 2.7 | `StripPure` traversal |
+| 2.6 | `drop_glue<Expr>` |
+| 1.9 | `fixer` `unwrap_expr` |
+| 1.8 | `Intercept::visit_mut_expr` |
+| 1.8 | `FxHashSet<Id>::contains` (renamer) |
+| 1.6 | `Id` equality (renamer) |
+| 1.6 | `span()` |
+
+Inclusive: `rename_in_normal_mode` 45.6 %, of which `can_rename` 44.2 %.
+
+`can_rename` (swc_ecma_transforms_base 52.0.4, `rename/analyzer/scope.rs`) checks
+a candidate name against every binding the program has already assigned that
+name (normal mode keeps one flat `ReverseMap` for the whole program). Minified
+code names thousands of parameters `e`, `t`, `n`: each new one scans all the
+previous ones — quadratic.
+
+## Optimizations
+
+Each is checked by `cargo test --workspace --all-features`, the addon's
+`npm test` and the contract and robustness runs. The complete benchmark shows the Rust output
+(code + map) is **byte-identical** to the baseline on all 13 464 units.
+
+| change | bundle-5mb | new-function-10k |
+|---|---|---|
+| Indexed renamer clash test: vendored `swc_ecma_transforms_base` 52.0.4, `Scope::can_rename_normal`; renamer 2162 → 196 ms | 4.49 → 2.51 s | — |
+| Release profile: `lto = "fat"`, `codegen-units = 1` (`panic` stays `unwind`) | 2.51 → 2.39 s | — |
+| Allocator fix: the addon's mimalloc v3 crashed a second worker_thread that loaded it; now mimalloc v2 | 2.40 → 2.53 s | 2.79 → 2.47 s |
+| Kept big-stack worker: kept 512 MiB-stack worker per calling thread for inputs ≤ 8 KiB (spawning costs 70–100 µs here); reply before the AST is dropped | 2.53 → 2.30 s | 2.47 → 0.55 s |
+| Skip the no-op v-flag restore walk, FxHash | 2.30 → 2.24 s | 0.55 → 0.53 s |
+
+The bundle numbers come from `taintflow-prof` (first two rows) and from the
+bench (the rest). Both are single runs; measurements are noisy to a few percent.
+
+Tried and dropped:
+- Folding `StripPure` into an earlier walk. `fixer` keys parenthesis spans
+  by span, so making PURE spans dummy before it could move a `(` mapping.
+  Pure spans also show up in nearly every large unit (25–3826 per unit), so
+  skipping the walk when there are none would rarely save anything.
+- The system allocator in the addon: the bundle takes 3.78 s instead of 2.40 s.
+
+## Results (bench, single-threaded, median of 3 after 1 warm-up)
+
+Babel runs on a size-stratified 1/10 sample of real-site bundles (346 units, 27 MB);
+the full Babel pass is about 35 min per run. Speedups are computed on those
+same 346 units.
+
+| set | | units | total | p50 | p95 | max |
+|---|---|---|---|---|---|---|
+| real-site bundles | Rust before | 3463 | 229.7 s | 1.70 ms | 228 ms | 9.63 s |
+| real-site bundles | Rust after | 3463 | 175.8 s | 1.52 ms | 181 ms | 7.10 s |
+| real-site bundles sample | Babel | 346 | 207.1 s | 24.4 ms | 2.84 s | 24.44 s |
+| real-site bundles sample | Rust before | 346 | 19.9 s | 1.93 ms | 216 ms | 3.39 s |
+| real-site bundles sample | Rust after | 346 | 15.3 s | 1.68 ms | 171 ms | 2.48 s |
+| | **speedup vs Babel (after)** | | **13.6×** | **14.5×** | **16.6×** | **9.9×** |
+| bundle-5mb | Babel | 1 | 29.73 s | | | |
+| bundle-5mb | Rust before → after | 1 | 4.44 → 2.28 s (13.1× vs Babel) | | | |
+| new-function-10k | Babel | 10000 | 45.4 s | 4.31 ms | 6.63 ms | 8.55 ms |
+| new-function-10k | Rust before | 10000 | 2.60 s | 0.26 ms | 0.35 ms | 0.64 ms |
+| new-function-10k | Rust after | 10000 | 0.56 s | 0.06 ms | 0.06 ms | 0.08 ms |
+| | **speedup vs Babel (after)** | | **80×** | **78×** | **104×** | **104×** |
+
+Before vs after (Rust): sites total 1.31×, bundle 1.95×, new-function 4.6×.
+The slowest Rust unit takes 7.1 s (a 9.9 MB bundle).
+
+## Profile after (bundle-5mb, 2.24 s)
+
+preset-env 599 ms (27 %), codegen 467 (21 %), renamer 199, taint 193, drop
+177 (after the reply), fixer 163, parse 156, strip PURE 133, assignments 87,
+sourcemap 78. The profile is now flat. The largest remaining costs are SWC's
+own passes (preset-env chain, codegen, fixer), and none of them can be cut
+without changing passes.
+
+## Kept worker
+
+The kept worker no longer retires after a caught panic, which removes the race
+that could lose the next job. After each job it runs
+`hstr::global_atom_store_gc()`: atoms made at run time (renamed bindings, and
+so on) otherwise accumulated in the worker thread's store, adding about 18 MiB
+per 90 000 names. Cost on new-function-10k: 0.524 → 0.561 s (+7 %, ~4 µs per
+call, run after the reply). bundle-5mb is unchanged at 2.23 s. Output is
+byte-identical.
+
+## Nesting limit (stack safety)
+
+A stack overflow cannot be caught: before the limit, 800 KB of `a+a+…` (400 000
+terms) killed the Node process (SIGSEGV). The vendored parser now counts nesting
+(`vendor/README.md`) and refuses input deeper than `MAX_NESTING` with
+`Error::Transform("input nesting too deep")`. The limit is set so that the deepest
+accepted input of every shape fits the 512 MiB worker stack with a margin.
+
+Calibration: `cargo run --release -p taintflow --features calibrate --example
+depth_calibrate -- calibrate [MAX_NESTING] [JOBS] [SHAPE[:MAX_NESTING]…]`. For each of
+90 input shapes (each nests one construct `n` times: operators, chains, brackets,
+functions, classes, async functions and generators, statements, patterns, …) it finds
+the deepest accepted `n`, bisects the smallest stack on which the whole pipeline
+handles it (child processes, so an overflow is a signal), and checks that `2n` is
+refused, not a crash, on the real stack. Stack per unit of the limit is linear, so
+shapes that SWC handles in superlinear time were calibrated with a smaller limit
+(the stack is bisected in 1 MiB steps, so small limits overestimate).
+
+Costliest shapes (release build, bytes of stack per level of the limit):
+
+| shape | limit used | deepest accepted n | levels per n | stack | bytes/level |
+|---|---|---|---|---|---|
+| `a ?? a ?? …` (nullish lowering) | 100 000 | 99 994 | 1 | 655 MiB | 6868 |
+| `a?.b ?? a?.b ?? …` | 100 000 | 99 993 | 1 | 655 MiB | 6868 |
+| nested `async function` | 10 000 | 9 994 | 1 | 65 MiB | 6816 |
+| nested `async function*` | 10 000 | 9 993 | 1 | 65 MiB | 6816 |
+| nested async + `for (let … of await …)` + closure | 4 000 | 1 329 | 3 | 18 MiB | 4719 |
+| nested `class { async m() {…} }` | 10 000 | 1 998 | 5 | 39 MiB | 4089 |
+| `a **= a **= …` | 100 000 | 99 995 | 1 | 345 MiB | 3618 |
+| `a += a += …` | 100 000 | 99 995 | 1 | 304 MiB | 3188 |
+| nested `function*` | 10 000 | 9 994 | 1 | 26 MiB | 2726 |
+| `a+a+…`, `a.b.c…`, `f()()…`, `!!!…`, `new new …` | 100 000 | ~99 994 | 1 | 159 MiB | 1667 |
+| `((((…))))`, `[[[[…]]]]`, `{a:{a:…}}` | 100 000 | ~25 000 | 4 | 45–76 MiB | 472–797 |
+
+At 100 000 the nullish shapes needed 655 MiB and crashed at the limit on 512 MiB,
+so the limit is **30 000**: 6868 × 30 000 = 197 MiB, 2.6× under 512 MiB. Every
+shape reports `refused=Deep` (no crash) at twice its deepest accepted `n`; none is
+unbounded except the flat `` `${a}b${a}b…` `` (no nesting). Debug builds (tests)
+use a 4 GiB stack: the costliest shape there is 34 KiB per level (async functions),
+1.0 GiB at 30 000. Babel, for comparison, fails (RangeError) at 383–2546 levels on
+the same shapes on Node's default stack (`a+` 511, parentheses 831, `if` 2047).
+
+Not stack, but time: SWC handles some nestings in superlinear time (pre-existing,
+not changed here): `class extends class extends …` is exponential in the resolver
+(the heritage of a class expression is visited twice per level: 26 levels 4 s),
+nested `for…of` about cubic (1024 levels 90 s), nested `if (a) {…}` blocks about
+n^2.6. Real code does not nest these that deep; a hostile page can make one
+transform slow but not crash it.
+
+Overhead (bench, limit build vs the previous one, six alternating pairs): bundle-5mb 2.23–2.45 s vs 2.26–2.34 s, no
+difference beyond noise (measurements are noisy to a few percent); new-function-10k 493–579 ms vs 544–637 ms (mean 543 → 585 ms,
+about +4 µs per call, which includes the new argument checks in `index.js`; one pair
+was faster after). Output is byte-identical on both sets.

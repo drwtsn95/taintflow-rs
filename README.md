@@ -68,12 +68,10 @@ about 13 % of the 512 MiB worker stack at the limit; if only a smaller stack can
 allocated, the limit shrinks with it. Statements alone (each statement, block or
 function body inside another) have a lower limit, `MAX_STATEMENT_NESTING` = 2 500
 levels, with the same error: some SWC passes take time quadratic in that depth
-(docs/perf.md). With ES5 lowering, statements nested inside a generator or async
-function have a lower one still, `MAX_GENERATOR_STATEMENT_NESTING` = 800 levels
-(their lowering is the slowest such pass), and what is left quadratic in block
-scoping and destructuring has a work budget; input that exceeds it fails the same
-way. Babel fails on such input too, earlier: with a `RangeError` at a few
-hundred to a few thousand levels (300–2 500).
+(docs/perf.md). With ES5 lowering, what is left quadratic in block scoping,
+destructuring and generator lowering has a work budget; input that exceeds it fails
+the same way, as soon as the budget is spent. Babel fails on such input too,
+earlier: with a `RangeError` at a few hundred to a few thousand levels (300–2 500).
 
 Strings cross the napi boundary as UTF-8: a lone surrogate code unit in the source
 string (0xD800–0xDFFF without its pair, as JS strings allow) becomes U+FFFD in the

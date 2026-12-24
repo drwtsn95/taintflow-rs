@@ -3733,17 +3733,39 @@ fn contains_yield<N>(node: &N) -> bool
 where
     N: VisitWith<YieldFinder>,
 {
-    let mut v = YieldFinder { found: false };
+    let mut v = YieldFinder { found: false, visited: 0 };
     node.visit_with(&mut v);
+    crate::work_budget::spend(v.visited);
     v.found
 }
 
 struct YieldFinder {
     found: bool,
+    /// taintflow-rs patch: statements and expressions visited, spent from
+    /// `work_budget`: the generator calls `contains_yield` on every
+    /// statement it compiles, and the walk goes all the way down, so this is
+    /// quadratic in the nesting depth.
+    visited: u64,
 }
 
 impl Visit for YieldFinder {
     noop_visit_type!(fail);
+
+    // (Stops at the first `yield`: upstream walked on, the answer is the
+    // same.)
+    fn visit_stmt(&mut self, s: &Stmt) {
+        if !self.found {
+            self.visited += 1;
+            s.visit_children_with(self);
+        }
+    }
+
+    fn visit_expr(&mut self, e: &Expr) {
+        if !self.found {
+            self.visited += 1;
+            e.visit_children_with(self);
+        }
+    }
 
     fn visit_yield_expr(&mut self, _: &YieldExpr) {
         self.found = true;

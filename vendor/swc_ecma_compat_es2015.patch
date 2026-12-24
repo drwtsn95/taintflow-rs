@@ -111,18 +111,18 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
  
          // No identifiers change when conflict analysis produces no
          // replacements.
-@@ -99,7 +182,9 @@
+@@ -99,7 +182,10 @@
          let mut v = BlockScopedVars { scope, ..*self };
          op(&mut v);
  
--        if kind == ScopeKind::Block {
 +        // taintflow-rs patch: this copy is quadratic in the nesting depth;
 +        // it spends from `work_budget` (see there).
-+        if kind == ScopeKind::Block && crate::work_budget::spend(crate::work_budget::VAR_COPY * v.scope.vars.len() as u64) {
+         if kind == ScopeKind::Block {
++            crate::work_budget::spend(crate::work_budget::VAR_COPY * v.scope.vars.len() as u64);
              for (k, v) in &v.scope.vars {
                  if *v == VarDeclKind::Var {
                      self.scope.vars.insert(k.clone(), VarDeclKind::Var);
-@@ -112,14 +197,20 @@
+@@ -112,14 +198,20 @@
  }
  
  impl Scope {
@@ -145,7 +145,7 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
          }
  
          if fn_only && self.kind != ScopeKind::Fn {
-@@ -128,7 +219,7 @@
+@@ -128,7 +220,7 @@
  
          let mut symbols = Default::default();
  
@@ -154,7 +154,7 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
  
          // Candidate collection consumes usages even when it finds no conflicts.
          // An empty candidate set cannot rename any declaration in this subtree.
-@@ -137,7 +228,41 @@
+@@ -137,7 +229,41 @@
          }
          // dbg!(&symbols);
  
@@ -197,7 +197,7 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
      }
  
      ///
-@@ -152,11 +277,22 @@
+@@ -152,11 +278,21 @@
      /// }
      /// console.log(a)
      /// ```
@@ -214,8 +214,7 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
 +        // in a chain of block scopes, and `with_scope` copies the `var`s of
 +        // a block scope into its parent, so such a `var` is in `self.vars`.
 +        let r = self.vars.contains_key(id);
-+        // (Not once `work_budget` ran out: the copies stopped.)
-+        debug_assert!(crate::work_budget::exceeded() || r == self.can_access_upstream(id, false));
++        debug_assert_eq!(r, self.can_access_upstream(id, false));
 +        r
 +    }
  
@@ -290,7 +289,7 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
 +
 +        for (id, in_parents) in self.usages.iter().zip(&self.usages_in_parents) {
 +            // taintflow-rs patch: was `self.can_access(id, parent, false)`.
-+            debug_assert!(crate::work_budget::exceeded() || *in_parents == parent.get_var(id).is_some());
++            debug_assert_eq!(*in_parents, parent.get_var(id).is_some());
 +            if *in_parents || self.can_access_here(id) {
                  self.children.iter_mut().for_each(|s| {
                      s.remove_usage(id);
@@ -430,7 +429,7 @@ diff -ruN a/src/destructuring.rs b/src/destructuring.rs
  }
  
  impl Visit for DestructuringVisitor {
-@@ -1341,14 +1360,17 @@
+@@ -1341,6 +1360,7 @@
          if self.found {
              return;
          }
@@ -438,18 +437,7 @@ diff -ruN a/src/destructuring.rs b/src/destructuring.rs
  
          node.visit_children_with(self);
      }
- 
-     fn visit_stmt(&mut self, node: &Stmt) {
--        if self.found {
-+        // taintflow-rs patch: stop walking once the budget is spent.
-+        if self.found || crate::work_budget::exceeded() {
-             return;
-         }
-+        self.visited += 1;
- 
-         node.visit_children_with(self);
-     }
-@@ -1357,6 +1379,7 @@
+@@ -1349,6 +1369,7 @@
          if self.found {
              return;
          }
@@ -457,7 +445,15 @@ diff -ruN a/src/destructuring.rs b/src/destructuring.rs
  
          node.visit_children_with(self);
      }
-@@ -1369,6 +1392,7 @@
+@@ -1357,6 +1378,7 @@
+         if self.found {
+             return;
+         }
++        self.visited += 1;
+ 
+         node.visit_children_with(self);
+     }
+@@ -1369,6 +1391,7 @@
          if self.found {
              return;
          }
@@ -465,17 +461,15 @@ diff -ruN a/src/destructuring.rs b/src/destructuring.rs
  
          match *node {
              Pat::Ident(..) => {}
-@@ -1383,7 +1407,9 @@
+@@ -1383,6 +1406,8 @@
  
  impl Check for DestructuringVisitor {
      fn should_handle(&self) -> bool {
--        self.found
-+        // taintflow-rs patch: once the budget is spent, nothing is handled
-+        // any more (the caller discards the output).
-+        crate::work_budget::spend(self.visited) && self.found
++        // taintflow-rs patch: see `visited`.
++        crate::work_budget::spend_pattern(self.visited);
+         self.found
      }
  }
- 
 diff -ruN a/src/generator.rs b/src/generator.rs
 --- a/src/generator.rs	2026-12-24 22:44:13.304048830 +0000
 +++ b/src/generator.rs	2026-12-24 22:44:13.311031291 +0000
@@ -553,7 +547,49 @@ diff -ruN a/src/generator.rs b/src/generator.rs
                  self.flush_label();
  
                  if self.label_numbers.is_none() {
-@@ -3744,13 +3779,20 @@
+@@ -3698,18 +3733,40 @@
+ where
+     N: VisitWith<YieldFinder>,
+ {
+-    let mut v = YieldFinder { found: false };
++    let mut v = YieldFinder { found: false, visited: 0 };
+     node.visit_with(&mut v);
++    crate::work_budget::spend(v.visited);
+     v.found
+ }
+ 
+ struct YieldFinder {
+     found: bool,
++    /// taintflow-rs patch: statements and expressions visited, spent from
++    /// `work_budget`: the generator calls `contains_yield` on every
++    /// statement it compiles, and the walk goes all the way down, so this is
++    /// quadratic in the nesting depth.
++    visited: u64,
+ }
+ 
+ impl Visit for YieldFinder {
+     noop_visit_type!(fail);
+ 
++    // (Stops at the first `yield`: upstream walked on, the answer is the
++    // same.)
++    fn visit_stmt(&mut self, s: &Stmt) {
++        if !self.found {
++            self.visited += 1;
++            s.visit_children_with(self);
++        }
++    }
++
++    fn visit_expr(&mut self, e: &Expr) {
++        if !self.found {
++            self.visited += 1;
++            e.visit_children_with(self);
++        }
++    }
++
+     fn visit_yield_expr(&mut self, _: &YieldExpr) {
+         self.found = true;
+     }
+@@ -3744,13 +3801,20 @@
  
          if let Expr::Invalid(Invalid { span }) = e {
              if span.lo != BytePos(0) && span.lo == span.hi {
@@ -595,55 +631,79 @@ diff -ruN a/src/lib.rs b/src/lib.rs
 diff -ruN a/src/work_budget.rs b/src/work_budget.rs
 --- a/src/work_budget.rs	1970-01-01 00:00:00.000000000 +0000
 +++ b/src/work_budget.rs	2026-12-24 20:36:13.453356659 +0000
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,75 @@
 +//! taintflow-rs patch: a budget for the work of the passes of this crate
 +//! that are superlinear in the nesting depth of the input.
 +//!
 +//! Block scoping copies the `var`s of every block into each enclosing scope,
-+//! and destructuring's fast path walks every statement that contains a
-+//! pattern once per enclosing statement list: both quadratic in the nesting
-+//! depth (2 500 nested blocks of 40 `var`s each: over 10 s). They spend from
-+//! this budget, per thread: [`VAR_COPY`] units per `var` of a block copied
-+//! (with what goes with it: the copy is indexed, counted and dropped again)
-+//! and one per node walked.
-+//! Once it is spent they stop doing that work and the output is wrong:
-+//! [`exceeded`] tells the caller to discard it. The default is unlimited.
++//! destructuring's fast path walks every statement that contains a pattern
++//! once per enclosing statement list, and generator lowering looks for
++//! `yield` in every statement it compiles, all the way down: all quadratic in
++//! the nesting depth (2 500 nested blocks of 40 `var`s each: over 10 s).
++//! They spend from this budget, per thread: [`VAR_COPY`] units per `var` of a
++//! block copied (with what goes with it: the copy is indexed, counted and
++//! dropped again) and one per node walked by destructuring's fast path or
++//! looking for `yield`. The nodes destructuring walks also spend from a
++//! second, smaller budget of their own: they cost up to about three times
++//! as much as the others, depending on the shape of the code.
++//!
++//! Once either is spent the pass stops at once: [`spend`] unwinds with an
++//! [`Exhausted`] payload (`std::panic::resume_unwind`, so no panic hook
++//! runs), which the caller catches with [`catch`]; the AST is left half
++//! transformed and must be discarded. The default is unlimited.
 +
 +use std::cell::Cell;
 +
 +/// Units per `var` copied into an enclosing scope (measured: about 16 times
-+/// the cost of a node walked by destructuring's fast path).
++/// the cost of a node walked looking for `yield`).
 +pub const VAR_COPY: u64 = 16;
 +
 +thread_local! {
 +    static LEFT: Cell<u64> = const { Cell::new(u64::MAX) };
-+    static EXCEEDED: Cell<bool> = const { Cell::new(false) };
++    static PATTERN_LEFT: Cell<u64> = const { Cell::new(u64::MAX) };
 +}
 +
-+/// Sets the budget of this thread for the passes that follow, and clears
-+/// [`exceeded`].
-+pub fn set(units: u64) {
++/// The payload [`spend`] unwinds with once the budget is spent.
++#[derive(Debug)]
++pub struct Exhausted;
++
++/// Sets the budget of this thread for the passes that follow: `units` in
++/// all, of which at most `pattern_units` for destructuring's walks.
++pub fn set(units: u64, pattern_units: u64) {
 +    LEFT.set(units);
-+    EXCEEDED.set(false);
++    PATTERN_LEFT.set(pattern_units);
 +}
 +
-+/// The budget ran out since the last [`set`]: the output of the passes is
-+/// wrong.
-+pub fn exceeded() -> bool {
-+    EXCEEDED.get()
++/// Runs `f`; `Err(Exhausted)` if it ran out of budget (anything else that
++/// unwinds out of `f` goes on unwinding). After an `Err` the state `f` worked
++/// on is half transformed.
++pub fn catch<T>(f: impl FnOnce() -> T) -> Result<T, Exhausted> {
++    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
++        Ok(r) => Ok(r),
++        Err(p) => match p.downcast::<Exhausted>() {
++            Ok(_) => Err(Exhausted),
++            Err(p) => std::panic::resume_unwind(p),
++        },
++    }
 +}
 +
-+/// Spends `units`; `false` (from then on) once the budget is spent.
-+pub(crate) fn spend(units: u64) -> bool {
-+    if EXCEEDED.get() {
-+        return false;
++fn take(left: &'static std::thread::LocalKey<Cell<u64>>, units: u64) {
++    let l = left.get();
++    if units > l {
++        left.set(0);
++        std::panic::resume_unwind(Box::new(Exhausted));
 +    }
-+    let left = LEFT.get();
-+    if units > left {
-+        LEFT.set(0);
-+        EXCEEDED.set(true);
-+        return false;
-+    }
-+    LEFT.set(left - units);
-+    true
++    left.set(l - units);
++}
++
++/// Spends `units`; unwinds with [`Exhausted`] when there are not as many
++/// left.
++pub(crate) fn spend(units: u64) {
++    take(&LEFT, units);
++}
++
++/// Spends `units` of destructuring's walks, from both budgets.
++pub(crate) fn spend_pattern(units: u64) {
++    take(&PATTERN_LEFT, units);
++    take(&LEFT, units);
 +}

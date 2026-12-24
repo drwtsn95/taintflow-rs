@@ -1,5 +1,5 @@
 use taintflow::{
-    transform, Error, Lowering, Options, SourceType, MAX_GENERATOR_STATEMENT_NESTING, MAX_NESTING, MAX_STATEMENT_NESTING,
+    transform, Error, Lowering, Options, SourceType, MAX_NESTING, MAX_STATEMENT_NESTING,
 };
 
 fn opts(lowering: Lowering) -> Options {
@@ -186,12 +186,10 @@ fn deepest_accepted(make: impl Fn(usize) -> String, limit: u32, o: &Options) -> 
     assert!(too_deep(transform(&s, &o)));
 }
 
-/// Inside generator and async functions, with ES5 lowering, statements have
-/// a lower limit still, 800 levels (Babel's regenerator overflows at
-/// 900–1 200): their lowering is quadratic in that depth. The function body
-/// is the first level.
-#[test] fn generator_statement_limit_boundaries() {
-    assert_eq!(MAX_GENERATOR_STATEMENT_NESTING, 800);
+/// Inside generator and async functions statements nest as deep as
+/// anywhere else: their lowering's quadratic part spends from the work
+/// budget instead (below). The function body is the first level.
+#[test] fn generator_statement_nesting() {
     let o = opts(Lowering::Es5);
     type Make = fn(usize) -> String;
     let shapes: [(&str, Make); 6] = [
@@ -200,52 +198,37 @@ fn deepest_accepted(make: impl Fn(usize) -> String, limit: u32, o: &Options) -> 
         ("async function*", |n| format!("async function* f(){{{}yield;{}}}", rep("{", n), rep("}", n))),
         ("async arrow", |n| format!("f(async () => {{{}await a;{}}});", rep("{", n), rep("}", n))),
         ("generator method", |n| format!("class A {{ *m(){{{}yield;{}}} }}", rep("{", n), rep("}", n))),
-        ("async method", |n| format!("o = {{ async m(){{{}x;{}}} }};", rep("while(a)", n), "")),
+        ("async blocks", |n| format!("async function f(){{{}}}", (0..n).map(|i| format!("{{let v{i}={i};await v{i};")).collect::<String>() + &rep("}", n))),
     ];
     for (name, make) in shapes {
-        let n = deepest_accepted(make, MAX_GENERATOR_STATEMENT_NESTING, &o);
-        eprintln!("{name}: deepest accepted {n}");
-        assert_eq!(n + 1, MAX_GENERATOR_STATEMENT_NESTING as usize, "{name}");
+        let n = MAX_STATEMENT_NESTING as usize - 2;
+        assert!(transform(&make(n), &o).is_ok(), "{name}");
+        assert!(too_deep(transform(&make(n + 2), &o)), "{name}");
     }
-    // A plain function or arrow inside one is not lowered with it: only the
-    // plain limit applies to its body.
-    let n = MAX_GENERATOR_STATEMENT_NESTING as usize * 2;
-    for s in [
-        format!("function* g(){{ function f(){{{}x;{}}} }}", rep("{", n), rep("}", n)),
-        format!("async function g(){{ f(() => {{{}x;{}}}); }}", rep("{", n), rep("}", n)),
-    ] {
-        assert!(transform(&s, &o).is_ok());
-    }
-    // Each function body counts from 0: a generator inside a plain function
-    // inside a generator nests up to the limit within its own body, not
-    // within the outer one.
-    let half = MAX_GENERATOR_STATEMENT_NESTING as usize / 2;
-    let inner = MAX_GENERATOR_STATEMENT_NESTING as usize - 1;
-    let s = format!(
-        "function* a(){{{}function b(){{{}function* c(){{{}yield;{}}}{}}}{}}}",
-        rep("{", half), rep("{", half), rep("{", inner - 1), rep("}", inner - 1), rep("}", half), rep("}", half)
-    );
-    assert!(transform(&s, &o).is_ok());
-    // Without lowering it does not apply either.
-    let s = format!("function* f(){{{}yield;{}}}", rep("{", n), rep("}", n));
-    assert!(transform(&s, &opts(Lowering::None)).is_ok());
-    assert!(too_deep(transform(&s, &o)));
 }
 
-/// Block scoping's copies of block `var`s and destructuring's walks are
-/// quadratic in the nesting depth and have a work budget (a fixed part and
-/// a part per byte of source): input that needs more is refused like input
-/// nested too deep, wherever it is within the nesting limits.
+/// Block scoping's copies of block `var`s, destructuring's walks and
+/// generator lowering's search for `yield` are quadratic in the nesting
+/// depth and have a work budget (a fixed part and a part per byte of
+/// source): input that needs more is refused like input nested too deep,
+/// wherever it is within the nesting limits.
 #[test] fn lowering_work_budget() {
     let o = opts(Lowering::Es5);
     let vars = |i: usize| (0..40).map(|j| format!("var v{i}_{j}=1;")).collect::<String>();
     let blocks = |n: usize| (0..n).map(|i| format!("{{{}", vars(i))).collect::<String>() + "f();" + &rep("}", n);
     // Debug builds are slow: the refused input is the deepest allowed.
+    let small = "function* g([a] = []) { for (const [x] of a) yield x; }";
+    let before = transform(small, &o).expect("small").code;
     assert!(transform(&blocks(200), &o).is_ok());
     assert!(too_deep(transform(&blocks(MAX_STATEMENT_NESTING as usize - 10), &o)));
+    // The pass that ran out stopped by unwinding: later transforms are
+    // unaffected.
+    assert_eq!(transform(small, &o).expect("small").code, before);
     let destructuring = |n: usize| (0..n).map(|i| format!("for (const x{i} of a{i}) ")).collect::<String>() + "[a]=b;";
     assert!(transform(&destructuring(200), &o).is_ok());
-    // Without lowering neither pass runs.
+    let generator = |n: usize| format!("function* f(){{{}yield 1;}}", (0..n).map(|i| format!("for (const x{i} of a{i}) ")).collect::<String>());
+    assert!(transform(&generator(200), &o).is_ok());
+    // Without lowering none of them runs.
     assert!(transform(&blocks(MAX_STATEMENT_NESTING as usize - 10), &opts(Lowering::None)).is_ok());
     // A flat input is far from the budget, whatever its size (a part of it
     // is per byte; the big bundles of the benchmark corpus need at most 5

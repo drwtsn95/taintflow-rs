@@ -91,7 +91,7 @@ patch on every unit of the benchmark corpus.
 
 Upstream: crates.io `swc_ecma_parser` **48.1.1** (the version `swc_core = "=86.0.2"`
 depends on), wired in with `[patch.crates-io]` in the root `Cargo.toml`. The crate
-is unchanged apart from `swc_ecma_parser.patch` (`src/error.rs`, `src/parser/{mod,expr,stmt,pat,class_and_fn}.rs`).
+is unchanged apart from `swc_ecma_parser.patch` (`src/error.rs`, `src/parser/{mod,expr,stmt,pat}.rs`).
 
 Besides the nesting limit below, `parse_if_stmt` links an `else if` chain once
 at its end instead of walking the chain to append each link (upstream
@@ -119,18 +119,6 @@ error, on statements alone (`parse_stmt_like` inside `parse_stmt_like`: each
 statement, block and function body inside another). taintflow sets it to 2 500
 (`MAX_STATEMENT_NESTING`): not for the stack but for time, see
 `swc_ecma_compat_es2015` below.
-
-`Parser::set_max_generator_statement_nesting(n)` is a third one, on the same
-statement levels counted only within the body of a generator or async function
-or async arrow (`parse_fn_body`): every function body counts from 0, and a
-plain one not at all.
-taintflow sets it to 800 (`MAX_GENERATOR_STATEMENT_NESTING`), with ES5 lowering
-only: generator lowering (`swc_ecma_compat_es2015::generator`, also used for
-async functions) calls `contains_yield` on every statement it compiles, which
-walks the statement down to the first `yield`: quadratic in the depth, and the
-costliest pass per level (an async generator with 1 200 nested
-`for await (const [a] of b)`: over 10 s). Babel's regenerator overflows the
-stack at 900–1 200 such levels (docs/perf.md).
 
 So the depth of the AST, and with it the recursion depth of every later pass, is at
 most a constant times the limit. The default is unlimited (other users of the crate
@@ -204,21 +192,24 @@ upstream scans.
 What stays quadratic in the nesting depth (upstream data structures and
 algorithms, not cheap to change while keeping the output): every scope here
 holds the `var`s of all its block descendants (2 500 nested blocks of 40 `var`s
-each: over 10 s), and destructuring's fast path (`DestructuringVisitor`) walks
+each: over 10 s), destructuring's fast path (`DestructuringVisitor`) walks
 every statement that holds a pattern once per enclosing statement list, top
 down and again in `AssignFolder` (2 500 nested `for…of` with `[a] = b` at the
-bottom: 6 s). Both now spend from a work budget, `work_budget` (new module):
-16 units per `var` copied into the enclosing scope (`with_scope`) and a unit
-per node the visitor walks (spent in `should_handle`). Once it is spent, the
-copies stop and the visitor finds nothing, so the passes end quickly with wrong
-output, and `work_budget::exceeded()` tells the caller to discard it. The
-default budget is unlimited (other users of the crate are unaffected);
-taintflow sets one per transform (`stack::lowering_work`, docs/perf.md) and
-refuses the input as nested too deep. Debug assertions that compare with the
-upstream searches are off once the budget ran out. The resolver also walks
-the enclosing scopes for every reference; the statement nesting limit bounds
-it. Generator lowering is quadratic in the nesting depth too (`contains_yield`
-walks every statement it compiles), with a larger constant; the generator
+bottom: 6 s), and generator lowering calls `contains_yield` on every statement
+it compiles, which walks it down to the first `yield` (nested `for…of` in a
+generator, 1 200 levels: 6 s). All three spend from a work budget,
+`work_budget` (new module): 16 units per `var` copied into the enclosing scope
+(`with_scope`), one per node destructuring's visitor walks (spent in
+`should_handle`) and one per node `contains_yield` walks (it now also stops at
+the first `yield`; upstream walked on, same answer). Destructuring's nodes also
+spend from a smaller budget of their own: per node they cost up to three times
+as much as the others. The pass that runs out of budget stops at once:
+`work_budget::spend` unwinds (`resume_unwind`, no panic hook) with
+`work_budget::Exhausted`, `work_budget::catch` turns that into an `Err`, and
+the half-lowered AST is discarded. The default budget is unlimited
+(other users of the crate are unaffected); taintflow sets one per transform
+(`stack::lowering_work`, docs/perf.md) and refuses the input as nested too
+deep. The resolver also walks the enclosing scopes for every reference; the
 statement nesting limit bounds it.
 
 Also a fix (`src/destructuring.rs`, `impl_for_for_stmt`): upstream lowered every
@@ -238,7 +229,8 @@ a member expression head.
 As for `swc_ecma_transforms_base` above: if the new version still has the
 subtree search in `can_access` (or the subtree walk in `rename_decls`, or the
 `var` copies in `with_scope` and the fast path of destructuring, or the label
-scans of the generator, or the undeclared `ref` of a for-in/for-of head), copy it from `~/.cargo/registry/src/*/` to
+scans and `contains_yield` of the generator, or the undeclared `ref` of a
+for-in/for-of head), copy it from `~/.cargo/registry/src/*/` to
 `vendor/swc_ecma_compat_es2015`, drop `.cargo-ok`, `.cargo_vcs_info.json` and
 `Cargo.lock`, `cd vendor/swc_ecma_compat_es2015 && patch -p1 <
 ../swc_ecma_compat_es2015.patch`, regenerate the patch with `diff -ruN a/src b/src`,

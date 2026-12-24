@@ -184,7 +184,8 @@ impl BlockScopedVars {
 
         // taintflow-rs patch: this copy is quadratic in the nesting depth;
         // it spends from `work_budget` (see there).
-        if kind == ScopeKind::Block && crate::work_budget::spend(crate::work_budget::VAR_COPY * v.scope.vars.len() as u64) {
+        if kind == ScopeKind::Block {
+            crate::work_budget::spend(crate::work_budget::VAR_COPY * v.scope.vars.len() as u64);
             for (k, v) in &v.scope.vars {
                 if *v == VarDeclKind::Var {
                     self.scope.vars.insert(k.clone(), VarDeclKind::Var);
@@ -286,8 +287,7 @@ impl Scope {
         // in a chain of block scopes, and `with_scope` copies the `var`s of
         // a block scope into its parent, so such a `var` is in `self.vars`.
         let r = self.vars.contains_key(id);
-        // (Not once `work_budget` ran out: the copies stopped.)
-        debug_assert!(crate::work_budget::exceeded() || r == self.can_access_upstream(id, false));
+        debug_assert_eq!(r, self.can_access_upstream(id, false));
         r
     }
 
@@ -360,7 +360,7 @@ impl Scope {
 
         for (id, in_parents) in self.usages.iter().zip(&self.usages_in_parents) {
             // taintflow-rs patch: was `self.can_access(id, parent, false)`.
-            debug_assert!(crate::work_budget::exceeded() || *in_parents == parent.get_var(id).is_some());
+            debug_assert_eq!(*in_parents, parent.get_var(id).is_some());
             if *in_parents || self.can_access_here(id) {
                 self.children.iter_mut().for_each(|s| {
                     s.remove_usage(id);

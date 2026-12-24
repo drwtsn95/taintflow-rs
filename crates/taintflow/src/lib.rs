@@ -7,6 +7,12 @@ use swc_core::common::sync::Lrc;
 use swc_core::common::{FileName, Globals, Mark, SourceMap, GLOBALS};
 use swc_core::ecma::transforms::base::{fixer::fixer, resolver};
 
+// A transform that runs out of its work budget is stopped by unwinding
+// (`swc_ecma_compat_es2015::work_budget`), and panics are answered as errors
+// (`stack`): neither works with `panic = "abort"`.
+#[cfg(panic = "abort")]
+compile_error!("taintflow requires panic = \"unwind\"");
+
 mod emit;
 mod lower;
 mod parse;
@@ -134,11 +140,25 @@ pub const MAX_NESTING: u32 = stack::MAX_NESTING;
 /// take time quadratic in that depth.
 pub const MAX_STATEMENT_NESTING: u32 = stack::MAX_STATEMENT_NESTING;
 
-/// With ES5 lowering, statements nested deeper than this inside generator
-/// and async functions (counted as for [`MAX_STATEMENT_NESTING`], within
-/// their bodies) fail the same way: their lowering takes time quadratic in
-/// that depth.
-pub const MAX_GENERATOR_STATEMENT_NESTING: u32 = stack::MAX_GENERATOR_STATEMENT_NESTING;
+/// Bytes of `fm` that are neither whitespace nor in a comment: what the work
+/// budget grows with (`stack::lowering_work`), so that padding the input
+/// with comments or blank space does not buy budget.
+fn significant_len(fm: &swc_core::common::SourceFile, comments: &SingleThreadedComments) -> usize {
+    let src = fm.src.as_bytes();
+    let solid = |b: &[u8]| b.iter().filter(|c| !c.is_ascii_whitespace()).count();
+    let (leading, trailing) = comments.borrow_all();
+    let in_comments: usize = leading
+        .values()
+        .chain(trailing.values())
+        .flatten()
+        .map(|c| {
+            let lo = (c.span.lo.0.saturating_sub(fm.start_pos.0) as usize).min(src.len());
+            let hi = (c.span.hi.0.saturating_sub(fm.start_pos.0) as usize).clamp(lo, src.len());
+            solid(&src[lo..hi])
+        })
+        .sum();
+    solid(src).saturating_sub(in_comments)
+}
 
 fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut stack::Reply<Output>) {
     GLOBALS.set(&Globals::new(), || {
@@ -146,11 +166,12 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         let fm = cm.new_source_file(Lrc::new(FileName::Custom(opts.filename.clone())), source);
         // Comments of the input are only needed to detect the marker.
         let input_comments = SingleThreadedComments::default();
-        let mut program = match stage("parse", || parse::parse(&cm, &fm, opts.source_type, &input_comments, max_nesting, opts.lowering == Lowering::Es5)) {
+        let mut program = match stage("parse", || parse::parse(&cm, &fm, opts.source_type, &input_comments, max_nesting)) {
             Ok(p) => p,
             Err(e) => return reply.send(Err(e)),
         };
         let transformed = taintflow_transform::is_transformed(&input_comments, &program);
+        let significant = significant_len(&fm, &input_comments);
         drop(input_comments);
 
         // Comments created by the passes (`/*#__PURE__*/`, the marker added by
@@ -161,7 +182,7 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         let top_level_mark = Mark::new();
         stage("resolver", || program.mutate(resolver(unresolved_mark, top_level_mark, false)));
         if opts.lowering == Lowering::Es5
-            && lower::lower(&mut program, unresolved_mark, top_level_mark, &comments, fm.src.len()).is_err()
+            && lower::lower(&mut program, unresolved_mark, top_level_mark, &comments, significant).is_err()
         {
             // Too much quadratic work (`stack::lowering_work`), as deep
             // nesting causes; the output would be wrong.

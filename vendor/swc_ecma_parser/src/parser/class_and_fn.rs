@@ -808,8 +808,7 @@ impl<I: Tokens> Parser<I> {
             }
         };
 
-        // taintflow patch: `fn_body_kind` (generator statement nesting).
-        self.fn_body_kind(kind, |p| with_grammar_context!(p, [?Yield, ?Await, +Return], |p| {
+        with_grammar_context!(self, [?Yield, ?Await, +Return], |p| {
             p.with_syntax_context(SyntaxContext::FunctionBody, |p| {
                 p.do_outside_of_boundary_context(
                     BoundaryContext::InStaticBlock | BoundaryContext::TopLevel,
@@ -837,7 +836,7 @@ impl<I: Tokens> Parser<I> {
                     },
                 )
             })
-        }))
+        })
     }
 
     pub(super) fn parse_fn_block_body(

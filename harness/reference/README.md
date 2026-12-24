@@ -53,5 +53,18 @@ reading of the specification.
   parts that lowering moves out of the wrapper (heritage, computed keys, static fields and
   blocks) sloppy, which they are not in the original. ES5 units (the contract run)
   contain no classes, so there the rule reduces to directives and modules.
+- `directEval` (default: false). The plugin's `CallExpression` visitor is wrapped: a call
+  whose callee is the identifier `eval` with no binding in scope (`path.scope.getBinding`;
+  `(eval)(x)` counts, as Babel drops the parentheses) is not intercepted. On exit, after
+  the plugin instrumented its arguments, they become the arguments of
+  `<runtimeName>.prepareEval(…)` (default runtime `taintflow`), which is the call's single
+  argument; the node is changed in place, so the new call is not visited again. `eval()`
+  stays as it is. Optional calls (lowered by preset-env into a call of `(0, eval)`),
+  `(0, eval)(x)`, members named `eval` and a bound `eval` stay ordinary calls.
+  In strict code (decided as for `strictDescriptions`, from the same `strictCode`
+  option, which is passed with `directEval` too) the function is `prepareEvalStrict`.
+  Babel's renaming already keeps user names next to generated bindings.
+- `strictContext` (default: false): `strictCode` treats the whole program as strict, as if
+  it began with `"use strict"`, without adding the directive.
 
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

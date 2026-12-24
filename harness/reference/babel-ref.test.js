@@ -119,3 +119,63 @@ test("options the reference does not implement throw; Rust-only keys are dropped
     assert.deepEqual(referenceOptions({sourceMap: false, _lowering: "none", wrapTryCatch: true, runtimeName: null}), {});
     assert.deepEqual(referenceOptions({runtimeName: "__rt"}), {runtimeName: "__rt"});
 });
+const DE = {runtimeName: "__rt", directEval: true};
+const de = (src, sourceType = "script") => refTaintOnly(src, {sourceType, options: DE}).code.slice("/* taintflow:transformed */".length);
+
+test("directEval: the vector of the option", () => {
+    assert.equal(refTaintOnly("eval(a, b); eval(); function f(eval) { eval(x) } (0, eval)(y);", {...S, options: DE}).code,
+        '/* taintflow:transformed */eval(__rt.prepareEval(a,b));eval();function f(eval){__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>eval),arguments:()=>[new __rt.Identifier(()=>x)]}).value}__rt.intercept({type:"CallExpression",callee:()=>new __rt.RValue((0,eval)),arguments:()=>[new __rt.Identifier(()=>y)]}).value;');
+    assert.equal(refTransform('function g() { var z = 1; return eval("z") }', {...S, filename: "u.js", options: DE}).code,
+        '/* taintflow:transformed */function g(){var z=1;return eval(__rt.prepareEval("z"));}');
+});
+test("directEval: absent, false or null is the plugin as it is", () => {
+    const src = "eval(a, b); eval(); (eval)(s);";
+    const plain = refTaintOnly(src, {...S, options: {runtimeName: "__rt"}}).code;
+    assert.ok(!plain.includes("prepareEval"));
+    for (const v of [false, null]) assert.equal(refTaintOnly(src, {...S, options: {runtimeName: "__rt", directEval: v}}).code, plain);
+    assert.throws(() => refTaintOnly(src, {...S, options: {directEval: "yes"}}), /invalid directEval/);
+    assert.equal(refTaintOnly("eval(s)", {...S, options: {directEval: true}}).code, "/* taintflow:transformed */eval(taintflow.prepareEval(s));");
+});
+test("directEval: which calls are direct evals", () => {
+    assert.equal(de("(eval)(s); ((eval))(s);"), "eval(__rt.prepareEval(s));eval(__rt.prepareEval(s));");
+    assert.equal(de("eval(eval(s));"), "eval(__rt.prepareEval(eval(__rt.prepareEval(s))));");
+    assert.equal(de("eval(...a); eval(s, ...a);"), "eval(__rt.prepareEval(...a));eval(__rt.prepareEval(s,...a));");
+    assert.equal(de("eval(a.b, f(c));"),
+        'eval(__rt.prepareEval(__rt.intercept({type:"MemberExpression",object:()=>new __rt.Identifier(()=>a),property:()=>new __rt.RValue("b")}).value,__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>f),arguments:()=>[new __rt.Identifier(()=>c)]}).value));');
+    assert.equal(de("if (eval(s)) {}"), "if(__rt.Flow.of(eval(__rt.prepareEval(s))).release()){}");
+    assert.equal(de("eval(s)(t);"),
+        '__rt.intercept({type:"CallExpression",callee:()=>new __rt.RValue(eval(__rt.prepareEval(s))),arguments:()=>[new __rt.Identifier(()=>t)]}).value;');
+    for (const src of [
+        "function f(eval) { return eval(s) }",
+        "function f() { var eval = g; return eval(s) }",
+        "try {} catch (eval) { eval(s) }",
+        "var eval = g; eval(s);",
+        "function eval() {} eval(s);",
+        "var f = function eval() { eval(s) };",
+        "(0, eval)(s)", "o.eval(s)", "window.eval(s)", "new eval(s)",
+    ]) assert.ok(!de(src).includes("prepareEval"), src);
+    assert.equal(de("function f(eval) {} eval(s);").split("eval(__rt.prepareEval(s))").length - 1, 1);
+    // An optional call is lowered into a call of `(0, eval)` (indirect).
+    const opt = refTransform("eval?.(s)", {...S, filename: "u.js", options: DE}).code;
+    assert.ok(!opt.includes("prepareEval") && opt.includes("new __rt.RValue((0,eval))"), opt);
+});
+test("directEval: prepareEvalStrict in strict code; strictContext", () => {
+    assert.equal(de("'use strict'; eval(s);"), '"use strict";eval(__rt.prepareEvalStrict(s));');
+    assert.equal(de("function f() { 'use strict'; return eval(s) } eval(t);"),
+        'function f(){"use strict";return eval(__rt.prepareEvalStrict(s))}eval(__rt.prepareEval(t));');
+    assert.equal(de("class A { m() { return eval(s) } } eval(t);"), "class A{m(){return eval(__rt.prepareEvalStrict(s))}}eval(__rt.prepareEval(t));");
+    assert.equal(de("eval(s);", "module"), "eval(__rt.prepareEvalStrict(s));");
+    assert.equal(de("eval(s);"), "eval(__rt.prepareEval(s));");
+    const lowered = refTransform("class A { m() { return eval(s) } static k = eval(t) } eval(u);", {...S, filename: "u.js", options: DE}).code;
+    assert.equal(lowered.split("eval(__rt.prepareEvalStrict(").length - 1, 2, lowered);
+    assert.ok(lowered.includes("eval(__rt.prepareEval(u))"), lowered);
+    const ctx = {...DE, strictContext: true};
+    assert.equal(refTaintOnly("eval(s); function f() { return eval(t) }", {...S, options: ctx}).code,
+        "/* taintflow:transformed */eval(__rt.prepareEvalStrict(s));function f(){return eval(__rt.prepareEvalStrict(t))}");
+    assert.equal(refTaintOnly("a.b = 1;", {...S, options: {runtimeName: "__rt", strictDescriptions: true, strictContext: true}}).code,
+        `/* taintflow:transformed */__rt.intercept(${member("a", "b", true)}).value=1;`);
+    // Alone it changes nothing.
+    const src = "a.b = 1; eval(s);";
+    assert.equal(refTaintOnly(src, {...S, options: {runtimeName: "__rt", strictContext: true}}).code, refTaintOnly(src, {...S, options: {runtimeName: "__rt"}}).code);
+    assert.throws(() => refTaintOnly(src, {...S, options: {strictContext: 1}}), /invalid strictContext/);
+});

@@ -3,7 +3,9 @@
 // the output parses (acorn latest, same sourceType) and holds no post-ES5 syntax
 // but the interception arrows. `--options <json>`: options for both sides. With
 // `sourceMarkers`: markers well-formed, within the source, one per function of the source
-// (that the output contains).
+// (that the output contains). With `coercionMethods`: the number of `coercionResult(` calls
+// of both outputs (information only: a unit whose counts differ is listed, not failed;
+// Rust drops some functions the reference keeps, see `droppedFunctions`).
 const acorn = require("acorn");
 const {serve, runPool, cliArgs, selectUnits, isMainThread} = require("./lib/pool.js");
 const {listUnits, loadUnit} = require("./lib/units.js");
@@ -95,6 +97,13 @@ function checkRs(r, sourceType, source, runtime, options = {}) {
     return {info: c.info};
 }
 
+/** `{ref, rs}` counts of `.coercionResult(` calls when they differ. */
+function coercionCounts(refCode, rsCode) {
+    const n = (code) => code.split(".coercionResult(").length - 1;
+    const [a, b] = [n(refCode), n(rsCode)];
+    return a === b ? undefined : {ref: a, rs: b};
+}
+
 function task(meta, {options}) {
     const runtime = options.runtimeName ?? RUNTIME;
     const {id, source, sourceType} = loadUnit(meta);
@@ -115,7 +124,8 @@ function task(meta, {options}) {
     const extraInfo = c.info ? Object.fromEntries(Object.entries(c.info).filter(([k, v]) => v > ((refInfo || {})[k] || 0))) : undefined;
     if (refError === null) {
         if (c.error) return {...base, status: "fail", ...c, info: undefined};
-        return {...base, status: "pass", extraInfo: extraInfo && Object.keys(extraInfo).length ? extraInfo : undefined};
+        const coercion = options.coercionMethods ? coercionCounts(ref.code, r.code) : undefined;
+        return {...base, status: "pass", extraInfo: extraInfo && Object.keys(extraInfo).length ? extraInfo : undefined, coercion};
     }
     if (c.error) return {...base, status: "both-fail", refError, rsError: c.error};
     return {...base, status: "better", refError};
@@ -139,6 +149,7 @@ async function main() {
         better: by("better").length,
         bothFail: by("both-fail").length,
         harnessErrors: results.filter((r) => r.harnessError).length,
+        coercionCountsDiffer: args.options.coercionMethods ? ok.filter((r) => r.coercion).length : undefined,
         refMs: Math.round(sum(results.map((r) => r.refMs))),
         rsMs: Math.round(sum(results.map((r) => r.rsMs))),
         wallS: (Date.now() - t0) / 1e3,
@@ -152,6 +163,7 @@ async function main() {
         // units where Rust output keeps more of some post-ES5 syntax than Babel's (not a failure)
         extraInfo: {byKind: tally(extra, "extraInfo"), units: extra.map((r) => ({id: r.id, extraInfo: r.extraInfo}))},
         harnessErrors: results.filter((r) => r.harnessError),
+        coercionCountsDiffer: ok.filter((r) => r.coercion).map((r) => ({id: r.id, ...r.coercion})),
         timings: results.filter((r) => r.status).map((r) => ({id: r.id, size: r.size, refMs: r.refMs, rsMs: r.rsMs})),
     };
     console.log(JSON.stringify(summary, null, 2));

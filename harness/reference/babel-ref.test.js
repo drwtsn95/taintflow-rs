@@ -90,3 +90,49 @@ test("sourceMarkers: nothing for a transformed program; expectedMarkers agrees",
         ranges(refTaintOnly(src, M).code).map((r) => r.join(":")).sort());
     assert.throws(() => refTaintOnly("a", {...S, options: {sourceMarkers: {scriptId: "a:b"}}}), /invalid sourceMarkers.scriptId/);
 });
+
+// ---- coercionMethods ----
+const C = {...S, filename: "u.js", options: {runtimeName: "__rt", coercionMethods: true}};
+const count = (code) => code.split("coercionResult(").length - 1;
+const anonymous = (code) => code.replace(/function (toString|valueOf|toJSON|value)\(/g, "function(");
+
+test("coercionMethods: the vectors of the option", () => {
+    const mv = '__rt.intercept({type:"MemberExpression",object:()=>new __rt.RValue(this),property:()=>new __rt.RValue("v")}).value';
+    assert.equal(anonymous(refTransform("var o = { toString() { return this.v }, valueOf: function () { return 1 }, toJSON: () => x }; o.toString = function () { return 'a' };", C).code),
+        `/* taintflow:transformed */var o={toString:function(){return __rt.coercionResult(${mv});},valueOf:function(){return __rt.coercionResult(1);},toJSON:function(){return __rt.coercionResult(x)}};` +
+        '__rt.intercept({type:"MemberExpression",object:()=>new __rt.Identifier(()=>o),property:()=>new __rt.RValue("toString")}).value=function(){return __rt.coercionResult("a");};');
+    assert.ok(refTransform("var o = { toString() { function inner() { return 1 } return inner() } };", C).code.includes(
+        'toString:function toString(){function inner(){return 1;}return __rt.coercionResult(__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>inner),arguments:()=>[]}).value);}'));
+    assert.equal(count(refTransform("class A { [Symbol.toPrimitive](h) { return h } toString() { return 's' } }", C).code), 2);
+});
+test("coercionMethods: keys and positions", () => {
+    const yes = ["var o = { 'toString': function () { return 1 } }", "var o = { ['valueOf']() { return 1 } }", "var o = { [Symbol.toPrimitive](h) { return 1 } }",
+        "class A { static toString() { return 1 } }", "class A { toString = () => 1 }", "o['valueOf'] = () => 1", "o[Symbol.toPrimitive] = function () { return 1 }",
+        "(o.toString) = () => 1", "class B extends A { m() { super.toString = () => 1 } }", "var o = { toString: (function () { return 1 }) }"];
+    for (const src of yes) assert.equal(count(refTaintOnly(src, C).code), 1, src);
+    const no = ["var o = { get toString() { return 1 } }", "var o = { [toString]() { return 1 } }", "var o = { [`toString`]() { return 1 } }",
+        "var o = { [Symbol['toPrimitive']]() { return 1 } }", "class A { #toString() { return 1 } }", "o.toString += function () { return 1 }",
+        "toString = function () { return 1 }", "function toString() { return 1 }", "var o = { toString: class { m() { return 1 } } }"];
+    for (const src of no) assert.equal(count(refTaintOnly(src, C).code), 0, src);
+    // Own returns only; `return;` stays.
+    assert.equal(refTaintOnly("var o = { toString() { var f = function () { return 1 }; if (a) return; return 2 } }", C).code,
+        "/* taintflow:transformed */var o={toString(){var f=function(){return 1};if(__rt.Flow.of(a).release())return;return __rt.coercionResult(2)}};");
+});
+test("coercionMethods: generated calls not instrumented, also without runtimeName", () => {
+    const {code} = refTaintOnly("var o = { toJSON: () => a.b }; taintflow.y; taintflow.coercionResult.z;", {...S, options: {coercionMethods: true}});
+    assert.ok(code.includes('toJSON:()=>taintflow.coercionResult(taintflow.intercept({type:"MemberExpression"'), code);
+    assert.ok(code.includes('object:()=>new taintflow.Identifier(()=>taintflow),property:()=>new taintflow.RValue("y")'), code);
+    assert.ok(code.includes('property:()=>new taintflow.RValue("z")'), code);
+    // Off, false and absent: the plain output.
+    const src = "var o = { toString() { return 1 } }";
+    const plain = refTaintOnly(src, {...S, options: {runtimeName: "__rt"}}).code;
+    assert.equal(refTaintOnly(src, {...S, options: {runtimeName: "__rt", coercionMethods: false}}).code, plain);
+    assert.throws(() => refTaintOnly(src, {...S, options: {coercionMethods: 1}}), /coercionMethods must be a boolean/);
+});
+test("coercionMethods: with sourceMarkers the marker of an expression body goes inside the call", () => {
+    const o = {...S, filename: "u.js", options: {runtimeName: "__rt", coercionMethods: true, sourceMarkers: {scriptId: "ID"}}};
+    assert.ok(refTransform("var o = { toJSON: () => x }", o).code.includes("return __rt.coercionResult(/*tf:ID:18:25*/x)"));
+    assert.ok(refTransform("var o = { toString() { return 1 } }", o).code.includes("toString(){/*tf:ID:10:33*/return __rt.coercionResult(1);}"));
+    // Already transformed: nothing.
+    assert.equal(count(refTaintOnly("/* taintflow:transformed */var o = { toString() { return 1 } };", o).code), 0);
+});

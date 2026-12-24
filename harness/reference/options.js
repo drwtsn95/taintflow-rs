@@ -107,7 +107,7 @@ function pipelineFor(options) {
 // traversal).
 
 // Names implemented (as on the Rust side; another name throws).
-const EXCLUDABLE = new Set(["block-scoping"]);
+const EXCLUDABLE = new Set(["block-scoping", "function-name"]);
 
 function loweringFor(lowering) {
     const exclude = lowering?.exclude ?? [];

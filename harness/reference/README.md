@@ -139,7 +139,7 @@ fixture (`crates/taintflow/tests/fixtures/parser_conformance.json`, which the Ru
 `vm.SourceTextModule`) and Babel's parser.
 
 - `lowering` (`{exclude: [names]}`; default: absent, full lowering). Implemented names:
-  `block-scoping` (another name throws).
+  `block-scoping`, `function-name` (another name throws).
   - preset-env's own `exclude` option, with `transform-<name>`.
   - With `block-scoping`: `generator-body-scoping.js`, a plugin run together with
     preset-env (plugins come before presets in the same traversal), applies
@@ -154,5 +154,9 @@ fixture (`crates/taintflow/tests/fixtures/parser_conformance.json`, which the Ru
     still turns a function declared in a block into a `let` everywhere, so in sloppy
     mode `if (a) { function f() {} } f()` throws; the Rust side applies it only inside
     generator and async bodies and otherwise keeps the declaration.
+  - Known difference from the Rust side with `function-name`: regenerator still names an
+    anonymous generator function expression or generator method after a temporary
+    (`var g = function* () {}` gives `g.name === "_callee"` or `_callee2`, …); the Rust
+    side leaves it anonymous, so the engine infers `g`.
 
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

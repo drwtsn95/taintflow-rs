@@ -411,7 +411,7 @@ test("lowering.exclude block-scoping: let/const and classes kept", () => {
     assert.ok(code.includes("let a=1;const b=function b(){return a};{let a=2;}"), code);
     assert.ok(code.includes("let K=/*#__PURE__*/"), code);
     assert.deepEqual(referenceOptions(BS), BS);
-    assert.throws(() => refTransform("a", {sourceType: "script", filename: "u.js", options: {lowering: {exclude: ["function-name"]}}}), /not implemented/);
+    assert.throws(() => refTransform("a", {sourceType: "script", filename: "u.js", options: {lowering: {exclude: ["transform-function-name"]}}}), /not implemented/);
 });
 
 test("lowering.exclude block-scoping: generator and async bodies are block scoped", async () => {
@@ -440,4 +440,20 @@ test("es5Check: let/const allowed only with block-scoping excluded", () => {
     assert.deepEqual(allowedBy({}), {lexical: false});
     const using = acorn.parse("{ using x = y; }", {ecmaVersion: "latest"});
     assert.deepEqual(es5Check(using, "taintflow", allowedBy(BS)).forbidden, {"VariableDeclaration(using)": 1});
+});
+
+test("lowering.exclude function-name: functions stay anonymous, names inferred", async () => {
+    const FN = {runtimeName: "__rt", lowering: {exclude: ["function-name"]}};
+    const ref = (src, options) => refTransform(src, {sourceType: "script", filename: "u.js", options}).code;
+    const M = "/* taintflow:transformed */";
+    assert.equal(ref("var f = function () { return f };", FN), M + "var f=function(){return f;};");
+    // With the plugin, the outer binding is renamed and the function named.
+    assert.equal(ref("var f = function () { return f };", {runtimeName: "__rt"}), M + "var _f=function f(){return _f;};");
+    const both = {runtimeName: "__rt", lowering: {exclude: ["block-scoping", "function-name"]}};
+    assert.ok(ref("let a = 1; const b = () => a; var o = {m() {}};", both).startsWith(M + "let a=1;const b=function(){return a};var o={m:function(){}};"));
+    const src = "var g = function () { return g }; var a = () => a; var o = {m() { return typeof m }, k: function () {}};" +
+        "console.log(g.name, g() === g, a.name, o.m.name, o.m(), o.k.name);";
+    for (const options of [FN, both]) assert.equal((await runRef(M + src, options)).log, "g true a m undefined k");
+    // Babel's regenerator names an anonymous generator function after a temporary.
+    assert.match((await runRef(M + "var r = function* () {}; console.log(r.name);", FN)).log, /^_callee\d*$/);
 });

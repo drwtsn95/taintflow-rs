@@ -75,3 +75,24 @@ fn run_bytes(args: &[&str], stdin: &[u8]) -> (i32, String, String) {
     assert_eq!(c, 1);
     assert!(err.contains("invalid ratio"), "{err}");
 }
+
+/// `--options JSON`: the keys of serve's `options`, applied after the flags.
+#[test] fn options_json() {
+    let (c, out, err) = run(&["--options", r#"{"runtimeName":"__rt","unknown":1,"sourceMap":null}"#, "-"], "a.b; __rt.x;\n");
+    assert_eq!(c, 0, "{err}");
+    assert_eq!(
+        out,
+        r#"/* taintflow:transformed */__rt.intercept({type:"MemberExpression",object:()=>new __rt.Identifier(()=>a),property:()=>new __rt.RValue("b")}).value;__rt.x;"#
+    );
+    let (c, _, err) = run(&["--options", r#"{"runtimeName":"let"}"#, "-"], "a.b");
+    assert_eq!(c, 1);
+    assert!(err.contains("invalid runtime name \"let\": a reserved word"), "{err}");
+    let (c, _, err) = run(&["--options", r#"{"runtimeName":1}"#, "-"], "a.b");
+    assert_eq!(c, 1);
+    assert!(err.contains("options.runtimeName must be a string"), "{err}");
+    for bad in ["[]", "{", "1"] {
+        let (c, _, err) = run(&["--options", bad, "-"], "a.b");
+        assert_eq!(c, 1, "{bad}");
+        assert!(err.contains("--options"), "{err}");
+    }
+}

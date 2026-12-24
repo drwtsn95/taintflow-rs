@@ -142,6 +142,32 @@ fn err_code(r: &Value) -> &str {
     same_as_lib(&res[6], 11, "a.b", SourceType::Script, true, false);
 }
 
+/// `options.runtimeName`: the library's result with `Options::runtime_name`;
+/// an invalid name or a value of the wrong type is a `Transform` error.
+#[test] fn runtime_name_option() {
+    let src = "a.b(c); taintflow.x; __rt.y(d);";
+    let with = |id: u64, name: Value| json!({"id": id, "source": src, "sourceType": "script", "filename": "u.js",
+        "options": {"runtimeName": name}});
+    let reqs = vec![with(1, json!("__rt")), with(2, json!("1x")), with(3, json!(7)), with(4, Value::Null), with(5, json!("class"))];
+    let (code, res, err) = session(&[], frames(&reqs));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(res.len(), reqs.len() + 1);
+    let mut o = Options::new(SourceType::Script, "u.js");
+    o.runtime_name = Some("__rt".into());
+    let want = transform(src, &o).unwrap();
+    assert_eq!(res[1]["code"].as_str(), Some(want.code.as_str()));
+    assert!(want.code.contains("__rt.y(") && !want.code.contains("taintflow.intercept"), "{}", want.code);
+    assert_eq!(err_code(&res[2]), "Transform");
+    assert_eq!(res[2]["error"]["message"], r#"invalid runtime name "1x": not an identifier"#);
+    assert_eq!(err_code(&res[3]), "Transform");
+    assert_eq!(res[3]["error"]["message"], "options.runtimeName must be a string, got a number");
+    // `null` is the default.
+    same_as_lib(&res[4], 4, src, SourceType::Script, true, false);
+    assert_eq!(err_code(&res[5]), "Transform");
+    assert!(taintflow::FEATURES.contains(&"runtime-name"));
+    assert!(res[0]["features"].as_array().unwrap().contains(&json!("runtime-name")));
+}
+
 /// Errors (parse, nesting, limit, panic, bad field types) are answered and
 /// the session goes on.
 #[test] fn errors_do_not_break_the_session() {

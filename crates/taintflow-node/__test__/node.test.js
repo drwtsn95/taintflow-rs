@@ -95,6 +95,64 @@ test('invalid arguments throw code Transform', () => {
   }
 });
 
+test('runtimeName', () => {
+  const r = transform('a.b(c); taintflow.x; __rt.y(d);', { ...opts, runtimeName: '__rt', sourceMap: false });
+  assert.equal(r.code, '/* taintflow:transformed */__rt.intercept({type:"CallExpression",callee:()=>__rt.intercept({type:"MemberExpression",object:()=>new __rt.Identifier(()=>a),property:()=>new __rt.RValue("b")}),arguments:()=>[new __rt.Identifier(()=>c)]}).value;__rt.intercept({type:"MemberExpression",object:()=>new __rt.Identifier(()=>taintflow),property:()=>new __rt.RValue("x")}).value;__rt.y(d);');
+  // undefined and null are the default.
+  const v1 = transform('taintflow.x', opts).code;
+  assert.ok(v1.includes('new taintflow.Identifier(()=>taintflow)'), v1);
+  assert.equal(transform('taintflow.x', { ...opts, runtimeName: undefined }).code, v1);
+  assert.equal(transform('taintflow.x', { ...opts, runtimeName: null }).code, v1);
+  for (const [name, msg] of [['1x', 'invalid runtime name "1x": not an identifier'], ['let', 'invalid runtime name "let": a reserved word'],
+    [1, 'options.runtimeName must be a string, got a number'], [{}, 'options.runtimeName must be a string, got an object']]) {
+    assert.throws(() => transform('a.b', { ...opts, runtimeName: name }), (e) => {
+      assert.equal(e.code, 'Transform');
+      assert.equal(e.message, msg);
+      return true;
+    });
+  }
+});
+
+test('values that are not JSON are described like the others', () => {
+  for (const [o, msg] of [
+    [{ runtimeName: () => 1 }, 'options.runtimeName must be a string, got a function'],
+    [{ runtimeName: Symbol('x') }, 'options.runtimeName must be a string, got a symbol'],
+    [{ runtimeName: NaN }, 'options.runtimeName must be a string, got a number'],
+    [{ runtimeName: 10n }, 'options.runtimeName must be a string, got a bigint'],
+    [{ sourceMap: NaN }, 'options.sourceMap must be a boolean, got a number'],
+    [{ sourceType: 'commonjs' }, 'options.sourceType must be \'script\' or \'module\', got "commonjs"'],
+    [{ filename: undefined }, 'options.filename must be a string, got nothing'],
+  ]) {
+    assert.throws(() => transform('a.b', { ...opts, ...o }), (e) => {
+      assert.equal(e.code, 'Transform');
+      assert.equal(e.message, msg);
+      return true;
+    }, msg);
+  }
+});
+
+test('only own properties are read', () => {
+  const v1 = transform('taintflow.x', opts).code;
+  Object.prototype.runtimeName = '__evil';
+  Object.prototype.sourceMap = 'yes';
+  try {
+    assert.equal(transform('taintflow.x', opts).code, v1);
+    // Inherited job fields do not count either.
+    assert.throws(() => transform('a', Object.create({ sourceType: 'script', filename: 'u.js' })), (e) => e.code === 'Transform');
+  } finally {
+    delete Object.prototype.runtimeName;
+    delete Object.prototype.sourceMap;
+  }
+  // A class instance's own fields are read as usual.
+  class O { constructor() { this.sourceType = 'script'; this.filename = 'u.js'; this.runtimeName = '__rt'; } }
+  assert.ok(transform('a.b', new O()).code.includes('__rt.intercept('));
+});
+
+test('unknown option keys are ignored, null is the default', () => {
+  const r = transform('a.b', { ...opts, someFutureOption: { x: [1] }, sourceMap: null, wrapTryCatch: null, _lowering: null });
+  assert.deepEqual(r, transform('a.b', opts));
+});
+
 test('a caught panic prints nothing to stderr', () => {
   const script = `
     const {transform} = require(${JSON.stringify(require.resolve('..'))});

@@ -1,13 +1,3 @@
-export interface RawOptions {
-  /** "script" | "module" */
-  sourceType: string
-  filename: string
-  sourceMap?: boolean
-  wrapTryCatch?: boolean
-  /** Hidden (contract tests): "es5" (default) | "none". */
-  lowering?: string
-}
-
 export interface RawResult {
   code?: string
   map?: string
@@ -18,4 +8,10 @@ export interface RawResult {
   column?: number
 }
 
-export declare function transformRaw(source: string, options: RawOptions): RawResult
+/**
+ * `options` is the options object of `transform` as the caller passed it:
+ * job fields and options in one object, both read through the decoder
+ * shared with `serve` (`taintflow::options`), which reads only the keys it
+ * knows, and only own properties.
+ */
+export declare function transformRaw(source: string, options: object): RawResult

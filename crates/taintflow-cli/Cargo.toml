@@ -9,7 +9,7 @@ name = "taintflow-rs"
 path = "src/main.rs"
 
 [dependencies]
-taintflow = { path = "../taintflow" }
+taintflow = { path = "../taintflow", features = ["json"] }
 mimalloc = "0.1"
 serde = "1"
 serde_json = { version = "1", features = ["raw_value"] }

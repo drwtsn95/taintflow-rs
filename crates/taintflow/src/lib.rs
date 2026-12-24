@@ -9,6 +9,8 @@ use swc_core::ecma::transforms::base::{fixer::fixer, resolver};
 
 mod emit;
 mod lower;
+#[cfg(feature = "json")]
+pub mod options;
 mod parse;
 mod stack;
 mod timing;
@@ -142,8 +144,21 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// What this build supports, for clients that negotiate capabilities
 /// (the `serve` handshake of the CLI): source types, `source-map`,
-/// `wrap-try-catch` and `output-limit` (`max_output_bytes`/`_ratio`).
-pub const FEATURES: &[&str] = &["script", "module", "source-map", "wrap-try-catch", "output-limit"];
+/// `wrap-try-catch`, `output-limit` (`max_output_bytes`/`_ratio`), then one
+/// entry per option (`runtime-name`: [`Options::runtime_name`]).
+pub const FEATURES: &[&str] = &[
+    "script",
+    "module",
+    "source-map",
+    "wrap-try-catch",
+    "output-limit",
+    // Instrumentation options.
+    "runtime-name",
+    // Lowering options.
+    // Pre-pass options.
+    // Post-pass options.
+    // Source options.
+];
 
 /// Instruments `source` for taint analysis.
 ///

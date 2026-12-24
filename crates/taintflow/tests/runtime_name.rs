@@ -1,6 +1,6 @@
 //! `Options::runtime_name` through the whole pipeline.
 
-use taintflow::{transform, Error, Lowering, Options, SourceType};
+use taintflow::{transform, Error, Lowering, Options, SourceType, FEATURES};
 
 fn run(src: &str, name: Option<&str>, lowering: Lowering) -> Result<String, Error> {
     let mut o = Options::new(SourceType::Script, "u.js");
@@ -51,4 +51,9 @@ fn invalid_names_are_transform_errors() {
     }
     // Checked before the source is parsed.
     assert!(matches!(run("a b", Some("1x"), Lowering::Es5), Err(Error::Transform(_))));
+}
+
+#[test]
+fn feature_is_listed() {
+    assert!(FEATURES.contains(&"runtime-name"));
 }

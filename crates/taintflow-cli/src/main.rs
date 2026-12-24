@@ -1,11 +1,12 @@
 //! `taintflow-rs [--module] [--filename URL] [--source-map FILE] [--wrap-try-catch]
-//! [--max-output-bytes N] [--max-output-ratio R] [INPUT|-]`, or
+//! [--max-output-bytes N] [--max-output-ratio R] [--options JSON] [INPUT|-]`, or
 //! `taintflow-rs serve [...]` (`serve`).
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
-use taintflow::{transform, Options, SourceType};
+use taintflow::options::Decoder;
+use taintflow::transform;
 
 mod serve;
 
@@ -18,10 +19,11 @@ mod alloc;
 static GLOBAL: alloc::Capped = alloc::Capped;
 
 const USAGE: &str = "usage: taintflow-rs [--module] [--filename URL] [--source-map FILE] [--wrap-try-catch] \
-[--max-output-bytes BYTES] [--max-output-ratio R] [INPUT|-]
+[--max-output-bytes BYTES] [--max-output-ratio R] [--options JSON] [INPUT|-]
        taintflow-rs serve [--max-output-bytes BYTES] [--max-output-ratio R] [--max-memory BYTES] [--max-frame-bytes BYTES]
        taintflow-rs --version
-BYTES: an integer with an optional K, M or G suffix (powers of 1024); R: a decimal number";
+BYTES: an integer with an optional K, M or G suffix (powers of 1024); R: a decimal number;
+JSON: an options object as in serve requests (applied after the other flags)";
 
 /// A byte count, optionally with a binary suffix `K`, `M` or `G`.
 fn parse_bytes(opt: &str, v: &str) -> Result<usize, String> {
@@ -53,6 +55,7 @@ fn run() -> Result<(), String> {
     let mut input: Option<String> = None;
     let mut max_bytes = None;
     let mut max_ratio = None;
+    let mut options: Option<serde_json::Map<String, serde_json::Value>> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -61,6 +64,14 @@ fn run() -> Result<(), String> {
             }
             "--max-output-ratio" => {
                 max_ratio = Some(parse_ratio(&a, &args.next().ok_or("--max-output-ratio needs a value")?)?);
+            }
+            "--options" => {
+                let v = args.next().ok_or("--options needs a value")?;
+                match serde_json::from_str(&v) {
+                    Ok(serde_json::Value::Object(o)) => options = Some(o),
+                    Ok(_) => return Err("--options must be a JSON object".into()),
+                    Err(e) => return Err(format!("--options: invalid JSON: {e}")),
+                }
             }
             "--module" => module = true,
             "--wrap-try-catch" => wrap = true,
@@ -93,12 +104,18 @@ fn run() -> Result<(), String> {
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     };
-    let mut opts = Options::new(
-        if module { SourceType::Module } else { SourceType::Script },
-        filename.unwrap_or_else(|| if input == "-" { "stdin".into() } else { input.clone() }),
-    );
-    opts.source_map = map_file.is_some();
-    opts.wrap_try_catch = wrap;
+    // The flags as a job description, decoded like a serve request (job
+    // fields, then the options; `--options` keys override the flags).
+    let job = serde_json::json!({
+        "sourceType": if module { "module" } else { "script" },
+        "filename": filename.unwrap_or_else(|| if input == "-" { "stdin".into() } else { input.clone() }),
+    });
+    let mut flags = serde_json::json!({"sourceMap": map_file.is_some(), "wrapTryCatch": wrap});
+    let flags = flags.as_object_mut().expect("an object");
+    flags.extend(options.unwrap_or_default());
+    let job = job.as_object().expect("an object");
+    let mut opts = taintflow::options::job(&Decoder::new(job, "")).map_err(|e| e.to_string())?;
+    taintflow::options::apply(&mut opts, &Decoder::new(&*flags, "options")).map_err(|e| e.to_string())?;
     opts.max_output_bytes = max_bytes;
     opts.max_output_ratio = max_ratio;
     let out = transform(&source, &opts).map_err(|e| e.to_string())?;

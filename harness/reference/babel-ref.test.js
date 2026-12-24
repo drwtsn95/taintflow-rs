@@ -62,3 +62,31 @@ test("options the reference does not implement throw; Rust-only keys are dropped
     assert.deepEqual(referenceOptions({sourceMap: false, _lowering: "none", wrapTryCatch: true, runtimeName: null}), {});
     assert.deepEqual(referenceOptions({runtimeName: "__rt"}), {runtimeName: "__rt"});
 });
+
+// ---- sourceMarkers ----
+const {markersOf, expectedMarkers, sourceMarkersPlugin} = require("./source-markers.js");
+const M = {...S, filename: "u.js", options: {sourceMarkers: {scriptId: "ID"}, runtimeName: "__rt"}};
+const ranges = (code) => markersOf(code).map((m) => [m.start, m.end]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+
+test("sourceMarkers: the vectors of the option", () => {
+    const src = "function f(a) { return a }\nvar g = (x) => x * 2;\nclass C { m() {} }\nclass D extends C { constructor() { super() } }\nvar o = { get p() { return 1 } };";
+    assert.deepEqual(ranges(refTransform(src, M).code), [[0, 26], [35, 47], [49, 67], [59, 65], [68, 115], [126, 146]]);
+    assert.deepEqual(ranges(refTransform("function e() {}\nclass K {}\nvar h = () => {};", M).code), [[0, 15], [16, 26], [35, 43]]);
+    assert.equal(refTransform("let b = () => a", M).code, "/* taintflow:transformed */var b=function b(){return/*tf:ID:8:15*/a};");
+});
+test("sourceMarkers: default constructors, static methods, UTF-16 offsets", () => {
+    const {code} = require("@babel/core").transformSync("class K {} class E extends K {}", {plugins: [sourceMarkersPlugin("ID")],
+        compact: true, babelrc: false, configFile: false});
+    assert.equal(code, "class K{constructor(){/*tf:ID:0:10*/void 0;}}class E extends K{constructor(...args){/*tf:ID:11:31*/super(...args);}}");
+    const src = "class A { static /*c*/ m(){} }";
+    assert.deepEqual(ranges(refTaintOnly(src, M).code), [[0, 30], [23, 28]]);
+    assert.deepEqual(ranges(refTaintOnly("var s='😀'; function f(){}", M).code), [[12, 26]]);
+});
+test("sourceMarkers: nothing for a transformed program; expectedMarkers agrees", () => {
+    const t = "/* taintflow:transformed */var f=function(){/*tf:ID:8:32*/return 1}";
+    assert.deepEqual(ranges(refTaintOnly(t, M).code), [[8, 32]]);
+    const src = "function f(a = () => 1) {} class K { constructor() {} static s() {} } var o = { get p() {}, m: async () => 0 };";
+    assert.deepEqual(expectedMarkers(src, {sourceType: "script", scriptId: "ID"}),
+        ranges(refTaintOnly(src, M).code).map((r) => r.join(":")).sort());
+    assert.throws(() => refTaintOnly("a", {...S, options: {sourceMarkers: {scriptId: "a:b"}}}), /invalid sourceMarkers.scriptId/);
+});

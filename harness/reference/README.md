@@ -36,5 +36,20 @@ reading of the specification.
     contains such members, so this part rests on the unit tests.
   - The name is validated with `t.isValidIdentifier`, and `arguments`, `eval`,
     `undefined`, `NaN`, `Infinity` and `globalThis` are refused, as on the Rust side.
+- `sourceMarkers` (`source-markers.js`): a plugin that runs before preset-env (and before
+  the plugins of `refTaintOnly`) and does its work as one sub-traversal at `Program` enter,
+  so it sees the original program. A class without a constructor gets
+  `constructor() { void 0 }` (`constructor(...args) { super(...args) }` when it extends),
+  then every Babel `Function` gets the block comment `tf:<scriptId>:<start>:<end>`: a
+  leading comment of the first directive or statement of its body, the inner comment of
+  an empty body, a leading comment of an arrow's expression body. The range is the
+  node's (JS string indices are UTF-16 offsets), a constructor's is its class's, and a
+  static method's starts after `static` and the white space and comments that follow it
+  (the text `toString` returns; Babel's node starts at `static`). Nothing happens when the
+  program carries the transformation marker. `scriptId` must match `^[A-Za-z0-9_-]{1,64}$`.
+  `markersOf(code)` lists the markers of an output and `expectedMarkers(source)` the ones a
+  source must get; the contract run compares the lists of both sides, the robustness run
+  Rust's list with `expectedMarkers`. Where the reference prints each marker (lowering
+  moves Babel's comments with the nodes they are attached to) is not compared.
 
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

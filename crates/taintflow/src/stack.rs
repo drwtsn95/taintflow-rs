@@ -56,9 +56,25 @@ pub(crate) const MAX_NESTING: u32 = 10_000;
 /// `try`, `switch`, function bodies: `Parser::set_max_statement_nesting`).
 /// Not for the stack (statements are within [`MAX_NESTING`]) but for time:
 /// block scoping copies the `var`s of every block into each enclosing block,
-/// quadratic in this depth (2 500 nested `for (var a of b)`: about 2 s).
+/// quadratic in this depth (also bounded by [`lowering_work`]).
 /// Babel's own ceiling is about here (`if` 2047; nested `for…of` below 600).
 pub(crate) const MAX_STATEMENT_NESTING: u32 = 2_500;
+
+/// Work budget of the quadratic parts of block scoping (16 units per `var`
+/// copied into an enclosing scope) and of destructuring's fast path (a unit
+/// per node walked): `work_budget` in the vendored `swc_ecma_compat_es2015`.
+/// Both are quadratic in the nesting depth and cost 4–10 ns per unit with
+/// what goes with them (release), so the fixed part is 1–2 s; it lets
+/// through the deepest nested `for (const a of b)` (2 499 levels: 200 M
+/// units). The part per byte of source keeps big files clear of it (the
+/// corpus needs at most 5 units per byte, and 10 M in all). Input that needs
+/// more fails like input nested too deep (2 500 nested blocks of 40 `var`s
+/// each: 1.8 G units).
+pub(crate) fn lowering_work(source_len: usize) -> u64 {
+    LOWERING_WORK_BASE + LOWERING_WORK_PER_BYTE * source_len as u64
+}
+const LOWERING_WORK_BASE: u64 = 210_000_000;
+const LOWERING_WORK_PER_BYTE: u64 = 50;
 
 /// A third limit, with ES5 lowering only, on the nesting of statements
 /// inside generator and async function bodies

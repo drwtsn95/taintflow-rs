@@ -231,3 +231,25 @@ fn deepest_accepted(make: impl Fn(usize) -> String, limit: u32, o: &Options) -> 
     assert!(transform(&s, &opts(Lowering::None)).is_ok());
     assert!(too_deep(transform(&s, &o)));
 }
+
+/// Block scoping's copies of block `var`s and destructuring's walks are
+/// quadratic in the nesting depth and have a work budget (a fixed part and
+/// a part per byte of source): input that needs more is refused like input
+/// nested too deep, wherever it is within the nesting limits.
+#[test] fn lowering_work_budget() {
+    let o = opts(Lowering::Es5);
+    let vars = |i: usize| (0..40).map(|j| format!("var v{i}_{j}=1;")).collect::<String>();
+    let blocks = |n: usize| (0..n).map(|i| format!("{{{}", vars(i))).collect::<String>() + "f();" + &rep("}", n);
+    // Debug builds are slow: the refused input is the deepest allowed.
+    assert!(transform(&blocks(200), &o).is_ok());
+    assert!(too_deep(transform(&blocks(MAX_STATEMENT_NESTING as usize - 10), &o)));
+    let destructuring = |n: usize| (0..n).map(|i| format!("for (const x{i} of a{i}) ")).collect::<String>() + "[a]=b;";
+    assert!(transform(&destructuring(200), &o).is_ok());
+    // Without lowering neither pass runs.
+    assert!(transform(&blocks(MAX_STATEMENT_NESTING as usize - 10), &opts(Lowering::None)).is_ok());
+    // A flat input is far from the budget, whatever its size (a part of it
+    // is per byte; the big bundles of the benchmark corpus need at most 5
+    // units per byte).
+    let flat = rep("var [a, {b}] = c; [a, b] = [b, a]; function f({x} = {}, ...[y]) { let [z] = y; }\n", 2_000);
+    assert!(transform(&flat, &o).is_ok());
+}

@@ -1,18 +1,37 @@
 //! Nested shapes that used to take superlinear time.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use taintflow::{transform, Options, SourceType};
 
 /// Time budget for one transform: release numbers, with room for the slower
-/// unoptimised test build.
+/// unoptimised test build. The release numbers are about twice what an idle
+/// machine needs (docs/perf.md): a loaded one can need that much.
 fn budget(release: Duration) -> Duration {
     if cfg!(debug_assertions) { release * 20 } else { release }
 }
 
+/// The timed tests run one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
 fn timed(src: &str) -> Duration {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let t = Instant::now();
     transform(src, &Options::new(SourceType::Script, "u.js")).expect("transform");
+    t.elapsed()
+}
+
+/// Like [`timed`], but the input may also be refused as too deep (it then
+/// still has to be refused within the time).
+fn timed_or_too_deep(src: &str) -> Duration {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Instant::now();
+    match transform(src, &Options::new(SourceType::Script, "u.js")) {
+        Ok(_) => {}
+        Err(taintflow::Error::Transform(m)) if m == "input nesting too deep" => {}
+        Err(e) => panic!("{e:?}"),
+    }
     t.elapsed()
 }
 
@@ -37,21 +56,28 @@ fn levels(n: usize, level: impl Fn(usize) -> String) -> String {
 /// Block scoping's conflict analysis was cubic in the nesting depth (1 000
 /// nested `for…of`: 98 s), and with a binding of its own per level (`x0`,
 /// `x1`, …) block scoping's renaming was quadratic (2 400 levels: 30 s), as
-/// were the renamer's per-scope id sets. What is left is quadratic with a
-/// small constant (block scoping copies the `var`s of each block into the
-/// enclosing ones), bounded by the statement nesting limit (2 500).
+/// were the renamer's per-scope id sets. What is left is quadratic (block
+/// scoping copies the `var`s of each block into the enclosing ones,
+/// destructuring walks each statement with a pattern once per enclosing
+/// list), bounded by the statement nesting limit (2 500) and by a work
+/// budget: the deepest of these inputs are refused, within the time.
 #[cfg_attr(debug_assertions, ignore = "release timing")]
 #[test] fn nested_for_of() {
     let n = taintflow::MAX_STATEMENT_NESTING as usize - 10;
+    let vars = |i: usize| (0..40).map(|j| format!("var v{i}_{j}=1;")).collect::<String>();
     let cases = [
         ("same names", nested("for (const a of b) ", "x;", "", n)),
         ("block body", nested("for (const a of b) {", "x;", "}", n / 2)),
         ("own names", levels(n, |i| format!("for (const x{i} of a{i}) ")) + "f();"),
         ("var", levels(n, |i| format!("for (var x{i} of a{i}) ")) + "f();"),
+        ("using", levels(n, |i| format!("for (using x{i} of a{i}) ")) + "f();"),
+        ("40 vars a block", levels(n, |i| format!("{{{}", vars(i))) + "f();" + &"}".repeat(n)),
+        ("destructuring", levels(n, |i| format!("for (const [x{i}, {{y{i}}}] of a{i}) ")) + "f();"),
+        ("pattern at the bottom", levels(n, |i| format!("for (const x{i} of a{i}) ")) + "[a]=b;"),
     ];
     for (name, src) in cases {
-        let t = timed(&src);
-        assert!(t < budget(Duration::from_secs(10)), "{name}: {t:?}");
+        let t = timed_or_too_deep(&src);
+        assert!(t < budget(Duration::from_secs(4)), "{name}: {t:?}");
     }
 }
 
@@ -72,7 +98,7 @@ fn levels(n: usize, level: impl Fn(usize) -> String) -> String {
     ];
     for (name, src) in cases {
         let t = timed(&src);
-        assert!(t < budget(Duration::from_secs(10)), "{name}: {t:?}");
+        assert!(t < budget(Duration::from_secs(4)), "{name}: {t:?}");
     }
 }
 

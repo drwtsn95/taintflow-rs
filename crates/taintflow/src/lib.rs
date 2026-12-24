@@ -160,8 +160,14 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         let unresolved_mark = Mark::new();
         let top_level_mark = Mark::new();
         stage("resolver", || program.mutate(resolver(unresolved_mark, top_level_mark, false)));
-        if opts.lowering == Lowering::Es5 {
-            lower::lower(&mut program, unresolved_mark, top_level_mark, &comments);
+        if opts.lowering == Lowering::Es5
+            && lower::lower(&mut program, unresolved_mark, top_level_mark, &comments, fm.src.len()).is_err()
+        {
+            // Too much quadratic work (`stack::lowering_work`), as deep
+            // nesting causes; the output would be wrong.
+            reply.send(Err(Error::Transform(parse::TOO_DEEP.into())));
+            stage("drop", || drop(program));
+            return;
         }
         // Already transformed: Babel's taintflow plugin `stop()`s the whole
         // merged traversal, the assignments visitor included.

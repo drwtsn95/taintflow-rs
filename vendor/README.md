@@ -156,7 +156,8 @@ nested nodes: they need a `deepen()` per step), regenerate the patch with
 Upstream: crates.io `swc_ecma_compat_es2015` **58.0.1** (the version
 `Cargo.lock` has for `swc_ecma_preset_env` with `swc_core = "=86.0.2"`), wired in with
 `[patch.crates-io]` in the root `Cargo.toml`. The crate is unchanged apart from
-`swc_ecma_compat_es2015.patch` (`src/block_scoping/vars.rs`).
+`swc_ecma_compat_es2015.patch` (`src/block_scoping/vars.rs`, `src/destructuring.rs`,
+`src/lib.rs` and a new `src/work_budget.rs`).
 
 What the patch does: the conflict analysis of block scoping (`let`/`const` to
 `var`) was cubic in the nesting depth: nested `for (const a of b)` took 98 s at
@@ -187,18 +188,30 @@ What the patch does: the conflict analysis of block scoping (`let`/`const` to
   then or already was, so each is found once. A `debug_assert` checks the ids
   and their order against the upstream walk.
 
-What stays quadratic in the nesting depth (upstream data structures, not cheap
-to change): every scope here holds the `var`s of all its block descendants
-(2 500 nested `for (var a of b)`: about 2 s), and the resolver walks the
-enclosing scopes for every reference. The statement nesting limit bounds them
-(`docs/perf.md`). Generator lowering (`generator.rs`, unpatched) is quadratic
-too, with a larger constant; the generator statement nesting limit bounds it.
+What stays quadratic in the nesting depth (upstream data structures and
+algorithms, not cheap to change while keeping the output): every scope here
+holds the `var`s of all its block descendants (2 500 nested blocks of 40 `var`s
+each: over 10 s), and destructuring's fast path (`DestructuringVisitor`) walks
+every statement that holds a pattern once per enclosing statement list, top
+down and again in `AssignFolder` (2 500 nested `for…of` with `[a] = b` at the
+bottom: 6 s). Both now spend from a work budget, `work_budget` (new module):
+16 units per `var` copied into the enclosing scope (`with_scope`) and a unit
+per node the visitor walks (spent in `should_handle`). Once it is spent, the
+copies stop and the visitor finds nothing, so the passes end quickly with wrong
+output, and `work_budget::exceeded()` tells the caller to discard it. The
+default budget is unlimited (other users of the crate are unaffected);
+taintflow sets one per transform (`stack::lowering_work`, docs/perf.md) and
+refuses the input as nested too deep. Debug assertions that compare with the
+upstream searches are off once the budget ran out. The resolver also walks
+the enclosing scopes for every reference; the statement nesting limit bounds
+it. Generator lowering (`generator.rs`, unpatched) is quadratic too, with a
+larger constant; the generator statement nesting limit bounds it.
 
 ### Re-applying on an swc upgrade
 
 As for `swc_ecma_transforms_base` above: if the new version still has the
-subtree search in `can_access` (or the subtree walk in `rename_decls`), copy
-it from `~/.cargo/registry/src/*/` to
+subtree search in `can_access` (or the subtree walk in `rename_decls`, or the
+`var` copies in `with_scope` and the fast path of destructuring), copy it from `~/.cargo/registry/src/*/` to
 `vendor/swc_ecma_compat_es2015`, drop `.cargo-ok`, `.cargo_vcs_info.json` and
 `Cargo.lock`, `cd vendor/swc_ecma_compat_es2015 && patch -p1 <
 ../swc_ecma_compat_es2015.patch`, regenerate the patch with `diff -ruN a/src b/src`,

@@ -19,7 +19,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::{Error, Lowering, Options, SourceMarkers, SourceType};
+use crate::{DynamicImport, Error, Lowering, Options, SourceMarkers, SourceType};
 
 /// Fields of the job read by [`job`]: key and announcing feature (`None`:
 /// always accepted).
@@ -45,6 +45,7 @@ pub const OPTION_KEYS: &[(&str, Option<&str>)] = &[
     // Pre-pass options.
     ("sourceMarkers", Some("source-markers")),
     ("coercionMethods", Some("coercion-methods")),
+    ("dynamicImport", Some("dynamic-import")),
     // Post-pass options.
     // Source options.
 ];
@@ -97,6 +98,17 @@ pub fn apply(opts: &mut Options, d: &Decoder) -> Result<(), Error> {
     }
     if let Some(b) = d.bool("coercionMethods")? {
         opts.coercion_methods = b;
+    }
+    if let Some(m) = d.object("dynamicImport")? {
+        let helper = match m.value("helper")? {
+            Some(Raw::String(s)) => s,
+            v => return Err(m.type_error("helper", "a string", v.as_ref())),
+        };
+        let script_url = match m.value("scriptUrl")? {
+            Some(Raw::String(s)) => s,
+            v => return Err(m.type_error("scriptUrl", "a string", v.as_ref())),
+        };
+        opts.dynamic_import = Some(DynamicImport::new(helper, script_url));
     }
 
     // Post-pass options.

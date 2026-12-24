@@ -35,6 +35,15 @@ export interface TransformOptions {
    * `<runtimeName>.coercionResult(…)` (not instrumented). Default false.
    */
   coercionMethods?: boolean;
+  /**
+   * Dynamic import: `import(spec[, opts])` becomes a call of the global
+   * `helper` (an identifier that is not a reserved word, the runtime name nor one of `arguments`,
+   * `eval`, `undefined`, `NaN`, `Infinity`, `globalThis`):
+   * `helper(spec, opts, "<scriptUrl>")` in a script,
+   * `helper(import.meta.resolve(spec), opts)` in a module, with `opts` the
+   * identifier `undefined` when absent; instrumented as any other call.
+   */
+  dynamicImport?: { helper: string; scriptUrl: string };
 
   // Post-pass options.
 

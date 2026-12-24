@@ -168,3 +168,30 @@ fn coercion_methods() {
     assert!(!decode(json!({})).unwrap().coercion_methods);
     assert_eq!(transform_error(decode(json!({"coercionMethods": 1}))), "options.coercionMethods must be a boolean, got a number");
 }
+
+#[test]
+fn dynamic_import() {
+    let o = decode(json!({"dynamicImport": {"helper": "__dyn", "scriptUrl": "https://example.test/a.js", "other": 1}})).unwrap();
+    assert_eq!(o.dynamic_import, Some(taintflow::DynamicImport::new("__dyn", "https://example.test/a.js")));
+    assert!(decode(json!({"dynamicImport": null})).unwrap().dynamic_import.is_none());
+    assert!(decode(json!({})).unwrap().dynamic_import.is_none());
+    assert_eq!(transform_error(decode(json!({"dynamicImport": true}))), "options.dynamicImport must be an object, got a boolean");
+    assert_eq!(
+        transform_error(decode(json!({"dynamicImport": {"scriptUrl": "u"}}))),
+        "options.dynamicImport.helper must be a string, got nothing"
+    );
+    assert_eq!(
+        transform_error(decode(json!({"dynamicImport": {"helper": "h"}}))),
+        "options.dynamicImport.scriptUrl must be a string, got nothing"
+    );
+    assert_eq!(
+        transform_error(decode(json!({"dynamicImport": {"helper": 1, "scriptUrl": "u"}}))),
+        "options.dynamicImport.helper must be a string, got a number"
+    );
+    // The name is checked by `transform`.
+    let o = decode(json!({"dynamicImport": {"helper": "class", "scriptUrl": "u"}})).unwrap();
+    assert_eq!(
+        transform_error(taintflow::transform("a", &o)),
+        r#"invalid dynamic import helper "class": a reserved word"#
+    );
+}

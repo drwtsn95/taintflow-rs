@@ -8,6 +8,7 @@ use swc_core::common::{FileName, Globals, Mark, SourceMap, GLOBALS};
 use swc_core::ecma::transforms::base::{fixer::fixer, resolver};
 
 mod coerce;
+mod dynimport;
 mod emit;
 mod lower;
 mod markers;
@@ -90,6 +91,15 @@ pub struct Options {
     /// calls are not instrumented. Not applied to a program that is already
     /// transformed.
     pub coercion_methods: bool,
+    /// Dynamic import: every `import(spec[, opts])` becomes a call of the
+    /// global `helper`, `helper(spec, opts, "<scriptUrl>")` in a script and
+    /// `helper(import.meta.resolve(spec), opts)` in a module, with `opts`
+    /// the identifier `undefined` when the call has a single argument. The
+    /// call is instrumented as any other. Also applied to a program that is
+    /// already transformed. A spread argument (`import(...a)`) is an
+    /// [`Error::Parse`]. `None`: `import(…)` stays as it is and is not
+    /// intercepted (its arguments are not instrumented either).
+    pub dynamic_import: Option<DynamicImport>,
 
     // Post-pass options.
 
@@ -103,6 +113,26 @@ pub struct SourceMarkers {
     /// Id of the source text in the markers: 1 to 64 characters of
     /// `[A-Za-z0-9_-]`, else the transform fails with [`Error::Transform`].
     pub script_id: String,
+}
+
+/// [`Options::dynamic_import`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DynamicImport {
+    /// Name of the global helper: an identifier that is not a reserved word,
+    /// one of `taintflow_transform::RESERVED_RUNTIME_NAMES` nor the runtime
+    /// name (`taintflow` by default), else the transform fails with
+    /// [`Error::Transform`].
+    pub helper: String,
+    /// URL of the script, the third argument of the helper in a script
+    /// (the base of relative specifiers); not used in a module. Not checked.
+    pub script_url: String,
+}
+
+impl DynamicImport {
+    pub fn new(helper: impl Into<String>, script_url: impl Into<String>) -> Self {
+        DynamicImport { helper: helper.into(), script_url: script_url.into() }
+    }
 }
 
 impl SourceMarkers {
@@ -128,6 +158,7 @@ impl Options {
             // Pre-pass options.
             source_markers: None,
             coercion_methods: false,
+            dynamic_import: None,
             // Post-pass options.
             // Source options.
         }
@@ -183,7 +214,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `wrap-try-catch`, `output-limit` (`max_output_bytes`/`_ratio`), then one
 /// entry per option (`runtime-name`: [`Options::runtime_name`],
 /// `source-markers`: [`Options::source_markers`], `coercion-methods`:
-/// [`Options::coercion_methods`]).
+/// [`Options::coercion_methods`], `dynamic-import`:
+/// [`Options::dynamic_import`]).
 pub const FEATURES: &[&str] = &[
     "script",
     "module",
@@ -196,6 +228,7 @@ pub const FEATURES: &[&str] = &[
     // Pre-pass options.
     "source-markers",
     "coercion-methods",
+    "dynamic-import",
     // Post-pass options.
     // Source options.
 ];
@@ -266,6 +299,10 @@ fn check_pre_passes(opts: &Options) -> Result<(), Error> {
     if let Some(m) = &opts.source_markers {
         markers::check_script_id(&m.script_id).map_err(Error::Transform)?;
     }
+    if let Some(d) = &opts.dynamic_import {
+        let runtime = opts.runtime_name.as_deref().unwrap_or(taintflow_transform::RUNTIME);
+        dynimport::check_helper(&d.helper, runtime).map_err(Error::Transform)?;
+    }
     Ok(())
 }
 
@@ -313,6 +350,13 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         if opts.coercion_methods && !transformed {
             let runtime = opts.runtime_name.as_deref().unwrap_or(taintflow_transform::RUNTIME);
             stage("coercion", || coerce::pre_pass(&mut program, runtime, markers.as_mut()));
+        }
+        // Dynamic import: also when already transformed. The form is that of
+        // the program as parsed (script or module).
+        if let Some(d) = &opts.dynamic_import {
+            if let Err(e) = stage("dynamic_import", || dynimport::pre_pass(&cm, &mut program, &d.helper, &d.script_url)) {
+                return reply.send(Err(e));
+            }
         }
 
         // Comments created by the passes (`/*#__PURE__*/`, the marker added by

@@ -221,6 +221,101 @@ test('coercionMethods: conversions of objects whose methods return tainted value
   assert.throws(() => run(false), /Cannot convert object to primitive value/);
 });
 
+test('dynamicImport: options', () => {
+  const src = "import('./a.js')";
+  const v1 = transform(src, { ...opts, runtimeName: '__rt' }).code;
+  assert.equal(v1, '/* taintflow:transformed */import("./a.js");');
+  for (const v of [undefined, null]) assert.equal(transform(src, { ...opts, runtimeName: '__rt', dynamicImport: v }).code, v1);
+  const dynamicImport = { helper: '__dyn', scriptUrl: 'https://example.test/s.js' };
+  assert.ok(transform(src, { ...opts, runtimeName: '__rt', dynamicImport }).code.includes(
+    'callee:()=>new __rt.Identifier(()=>__dyn),arguments:()=>[new __rt.RValue("./a.js"),new __rt.Identifier(()=>undefined),new __rt.RValue("https://example.test/s.js")]'));
+  for (const [o, msg] of [
+    [{ dynamicImport: 'x' }, 'options.dynamicImport must be an object, got "x"'],
+    [{ dynamicImport: { scriptUrl: 'u' } }, 'options.dynamicImport.helper must be a string, got nothing'],
+    [{ dynamicImport: { helper: '__dyn', scriptUrl: 1 } }, 'options.dynamicImport.scriptUrl must be a string, got a number'],
+    [{ dynamicImport: { helper: 'eval', scriptUrl: 'u' } }, 'invalid dynamic import helper "eval": a global that cannot hold the helper'],
+  ]) {
+    assert.throws(() => transform(src, { ...opts, ...o }), (e) => {
+      assert.equal(e.code, 'Transform');
+      assert.equal(e.message, msg);
+      return true;
+    }, msg);
+  }
+});
+
+// The dynamic-import helper of the runtime contract: `spec` released and converted with
+// `String()`; with a base, a specifier `./x`, `../x` or `/x` is resolved against it; then
+// `import(spec)` or `import(spec, opts)`. Here the import itself is recorded instead.
+const DYN_HELPER = `
+globalThis.calls = [];
+globalThis.__dyn = function (spec, opts, base) {
+  spec = String(__rt.Flow.of(spec).release());
+  if (base !== undefined && /^(\\.{1,2})?\\//.test(spec)) spec = new URL(spec, base).href;
+  calls.push({ spec, opts: opts === undefined ? 'none' : opts, n: arguments.length });
+  return Promise.resolve({ spec });
+};`;
+
+test('dynamicImport: script calls reach the helper with the resolved specifier', async () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = `
+    var p1 = import('./a.js');
+    var p2 = import('../b.json', { with: { type: 'json' } });
+    var s = { secret: '/c.js' };
+    var p3 = (function () { return import(s.secret) })();
+    var p4 = import('https://cdn.test/d.js',);
+    var p5 = import('bare');
+    var names = [];
+    p1.then(function (m) { names.push(m.spec) });`;
+  const { code } = transform(src, { ...opts, runtimeName: '__rt', sourceMap: false,
+    dynamicImport: { helper: '__dyn', scriptUrl: 'https://example.test/dir/s.js' } });
+  const ctx = vm.createContext({ URL });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'fixtures', 'identity-runtime.js'), 'utf8') + TAINT_RUNTIME + DYN_HELPER, ctx);
+  vm.runInContext(code, ctx);
+  await vm.runInContext('p1', ctx);
+  assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify([calls, names])', ctx)), [[
+    { spec: 'https://example.test/dir/a.js', opts: 'none', n: 3 },
+    { spec: 'https://example.test/b.json', opts: { with: { type: 'json' } }, n: 3 },
+    // The specifier came through a tainted read: the helper got the wrapper.
+    { spec: 'https://example.test/c.js', opts: 'none', n: 3 },
+    { spec: 'https://cdn.test/d.js', opts: 'none', n: 3 },
+    { spec: 'bare', opts: 'none', n: 3 },
+  ], ['https://example.test/dir/a.js']]);
+  assert.equal(vm.runInContext('Object.getPrototypeOf(p3) === Promise.prototype', ctx), true);
+});
+
+test('dynamicImport: module calls reach the helper resolved by import.meta.resolve', () => {
+  const path = require('node:path');
+  // vm.SourceTextModule needs --experimental-vm-modules: run in a child process.
+  const script = `
+    const vm = require('node:vm');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { transform } = require(${JSON.stringify(require.resolve('..'))});
+    const src = "var o = {}; var x = { y: 'c' }; export const p = [import('./a.js'), import('../b.js', o), import(x.y)];";
+    const { code } = transform(src, { sourceType: 'module', filename: 'm.js', runtimeName: '__rt', sourceMap: false,
+      dynamicImport: { helper: '__dyn', scriptUrl: 'https://example.test/not-used.js' } });
+    if (code.includes('not-used')) throw new Error('scriptUrl in a module: ' + code);
+    const ctx = vm.createContext({ URL });
+    vm.runInContext(fs.readFileSync(${JSON.stringify(path.join(__dirname, 'fixtures', 'identity-runtime.js'))}, 'utf8') +
+      ${JSON.stringify(TAINT_RUNTIME + DYN_HELPER)}, ctx);
+    const m = new vm.SourceTextModule(code, { context: ctx, identifier: 'https://example.test/dir/m.js',
+      initializeImportMeta(meta) { meta.resolve = (s) => new URL(s, 'https://example.test/dir/m.js').href; } });
+    (async () => {
+      await m.link(() => { throw new Error('no static imports'); });
+      await m.evaluate();
+      process.stdout.write(vm.runInContext('JSON.stringify(calls)', ctx));
+    })().catch((e) => { console.error(e); process.exit(1); });`;
+  const r = require('node:child_process').spawnSync(process.execPath, ['--experimental-vm-modules', '--no-warnings', '-e', script], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), [
+    { spec: 'https://example.test/dir/a.js', opts: 'none', n: 2 },
+    { spec: 'https://example.test/b.js', opts: {}, n: 2 },
+    { spec: 'https://example.test/dir/c', opts: 'none', n: 2 },
+  ]);
+});
+
 test('values that are not JSON are described like the others', () => {
   for (const [o, msg] of [
     [{ runtimeName: () => 1 }, 'options.runtimeName must be a string, got a function'],

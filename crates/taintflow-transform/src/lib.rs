@@ -3,8 +3,9 @@
 //! `taint_pass` implements the taintflow runtime contract (see README): interception of
 //! expressions, release of conditions and the transformation marker.
 
+use swc_core::atoms::Atom;
 use swc_core::common::{comments::Comments, Mark};
-use swc_core::ecma::ast::{Pass, Program};
+use swc_core::ecma::ast::{EsReserved, Ident, Pass, Program};
 use swc_core::ecma::visit::VisitMutWith;
 
 mod assignments;
@@ -18,8 +19,59 @@ pub use assignments::assignments_pass;
 #[cfg(feature = "test-util")]
 pub mod test_util;
 
-/// Name of the runtime global the instrumented code talks to.
+/// Default name of the runtime global the instrumented code talks to.
 pub const RUNTIME: &str = "taintflow";
+
+/// Configuration of [`taint_pass`]. Fields may be added: start from
+/// [`TaintConfig::default`] (the v1 behaviour) and set fields.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct TaintConfig {
+    // Instrumentation options.
+    /// Name of the runtime global in the generated code (`intercept`,
+    /// `Identifier`, `RValue`, `Flow.of(…).release()`). Must be a valid
+    /// identifier ([`check_runtime_name`]). User references to any name,
+    /// `taintflow` included, are instrumented as usual.
+    pub runtime_name: Atom,
+    /// Members of the runtime object are left alone: a member expression whose
+    /// object is an identifier named `runtime_name` (`rt.x`, `rt[k]`, also as
+    /// an assignment target; matched by name, as the reference plugin does)
+    /// is not intercepted, nor is a call or `new` of such a member
+    /// (`rt.f(a)`, `new rt.C(a)`; the arguments are).
+    pub skip_runtime_members: bool,
+}
+
+impl Default for TaintConfig {
+    /// Runtime `taintflow`, every member expression intercepted.
+    fn default() -> Self {
+        TaintConfig { runtime_name: RUNTIME.into(), skip_runtime_members: false }
+    }
+}
+
+impl TaintConfig {
+    /// The runtime under `name`, its members not intercepted: what an
+    /// explicitly given runtime name means (also when it is `taintflow`).
+    pub fn with_runtime_name(name: &str) -> Result<Self, String> {
+        check_runtime_name(name)?;
+        Ok(TaintConfig { runtime_name: name.into(), skip_runtime_members: true, ..TaintConfig::default() })
+    }
+}
+
+/// Whether `name` can name the runtime: an IdentifierName (no escapes) that
+/// is not a reserved word, also in strict code and modules (`let`, `yield`,
+/// `await`, …); `null`, `true` and `false` are reserved too.
+pub fn check_runtime_name(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let ident = chars.next().is_some_and(Ident::is_valid_start) && chars.all(Ident::is_valid_continue);
+    if !ident {
+        return Err(format!("invalid runtime name {name:?}: not an identifier"));
+    }
+    let atom = Atom::from(name);
+    if atom.is_reserved() || atom.is_reserved_in_strict_mode(true) {
+        return Err(format!("invalid runtime name {name:?}: a reserved word"));
+    }
+    Ok(())
+}
 
 /// Text of the block comment marking a transformed program
 /// (emitted as `/* taintflow:transformed */`).
@@ -35,13 +87,14 @@ pub fn is_transformed(comments: &dyn Comments, program: &Program) -> bool {
 ///
 /// A program already carrying the marker among the leading comments of its
 /// top-level statements is left untouched (Babel `Program.enter` → `stop()`).
-pub fn taint_pass(comments: &dyn Comments, unresolved_mark: Mark) -> impl Pass + '_ {
-    TaintPass { comments, unresolved_mark }
+pub fn taint_pass<'a>(comments: &'a dyn Comments, unresolved_mark: Mark, config: &'a TaintConfig) -> impl Pass + 'a {
+    TaintPass { comments, unresolved_mark, config }
 }
 
 struct TaintPass<'a> {
     comments: &'a dyn Comments,
     unresolved_mark: Mark,
+    config: &'a TaintConfig,
 }
 
 impl Pass for TaintPass<'_> {
@@ -49,7 +102,7 @@ impl Pass for TaintPass<'_> {
         if marker::is_transformed(self.comments, program) {
             return;
         }
-        program.visit_mut_with(&mut intercept::Intercept::new(self.unresolved_mark));
+        program.visit_mut_with(&mut intercept::Intercept::new(self.unresolved_mark, self.config));
         marker::add(self.comments, program);
     }
 }

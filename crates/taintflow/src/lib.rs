@@ -56,6 +56,23 @@ pub struct Options {
     /// source passes any ratio. Must be finite and non-negative. Combined
     /// with `max_output_bytes`, both apply. The source map is not counted.
     pub max_output_ratio: Option<f64>,
+
+    // Instrumentation options (the taint pass).
+    /// Name of the runtime global in the generated code; `None` is
+    /// `taintflow`. Must be an identifier that is not a reserved word, else
+    /// the transform fails with [`Error::Transform`]. When given (even as
+    /// `taintflow`), members of the runtime object (`rt.x`, `rt.f(…)`,
+    /// `new rt.C(…)`, with `rt` the identifier of that name) are not intercepted;
+    /// without it every member expression is, as in v1.
+    pub runtime_name: Option<String>,
+
+    // Lowering options.
+
+    // Pre-pass options.
+
+    // Post-pass options.
+
+    // Source options.
 }
 
 impl Options {
@@ -69,6 +86,12 @@ impl Options {
             wrap_try_catch: false,
             max_output_bytes: None,
             max_output_ratio: None,
+            // Instrumentation options.
+            runtime_name: None,
+            // Lowering options.
+            // Pre-pass options.
+            // Post-pass options.
+            // Source options.
         }
     }
 }
@@ -127,8 +150,9 @@ pub const FEATURES: &[&str] = &["script", "module", "source-map", "wrap-try-catc
 /// Runs on a dedicated big-stack thread (deeply nested input recurses deeply
 /// in every pass; see `stack`); a panic becomes `Error::Internal`.
 pub fn transform(source: &str, opts: &Options) -> Result<Output, Error> {
-    // Checked here: an invalid ratio fails without starting a job.
+    // Checked here: invalid options fail without starting a job.
     output_limit(opts, source.len())?;
+    taint_config(opts)?;
     let reuse = source.len() <= stack::REUSE_MAX;
     // The source file owns its text anyway: one copy, made here.
     let source = source.to_string();
@@ -169,9 +193,23 @@ fn output_limit(opts: &Options, source_len: usize) -> Result<emit::Limit, Error>
     Ok(emit::Limit { total: opts.max_output_bytes, body })
 }
 
+/// The configuration of the taint pass for `opts`.
+fn taint_config(opts: &Options) -> Result<taintflow_transform::TaintConfig, Error> {
+    // Instrumentation options.
+    let config = match &opts.runtime_name {
+        Some(name) => taintflow_transform::TaintConfig::with_runtime_name(name).map_err(Error::Transform)?,
+        None => taintflow_transform::TaintConfig::default(),
+    };
+    Ok(config)
+}
+
 fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut stack::Reply<Output>) {
     let limit = match output_limit(opts, source.len()) {
         Ok(l) => l,
+        Err(e) => return reply.send(Err(e)),
+    };
+    let taint = match taint_config(opts) {
+        Ok(c) => c,
         Err(e) => return reply.send(Err(e)),
     };
     GLOBALS.set(&Globals::new(), || {
@@ -186,6 +224,8 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         let transformed = taintflow_transform::is_transformed(&input_comments, &program);
         drop(input_comments);
 
+        // Pre-passes (on the source as parsed).
+
         // Comments created by the passes (`/*#__PURE__*/`, the marker added by
         // `taint_pass`) are not printed: the output carries no comment but the
         // marker, which `emit` writes first (it must precede inlined helpers).
@@ -196,11 +236,13 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         if opts.lowering == Lowering::Es5 {
             lower::lower(&mut program, unresolved_mark, top_level_mark, &comments);
         }
+        // Post-passes (on the lowered program, before instrumentation).
+
         // Already transformed: Babel's taintflow plugin `stop()`s the whole
         // merged traversal, the assignments visitor included.
         if !transformed {
             stage("assignments", || program.mutate(taintflow_transform::assignments_pass(unresolved_mark)));
-            stage("taint", || program.mutate(taintflow_transform::taint_pass(&comments, unresolved_mark)));
+            stage("taint", || program.mutate(taintflow_transform::taint_pass(&comments, unresolved_mark, &taint)));
         }
         stage("fixer", || program.mutate(fixer(None)));
         reply.send(emit::emit(&cm, &mut program, opts, limit));

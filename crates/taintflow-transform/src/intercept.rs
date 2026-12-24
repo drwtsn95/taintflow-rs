@@ -18,9 +18,10 @@ use swc_core::common::{Span, Spanned, SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::visit::{VisitMut, VisitMutWith};
 
-use crate::{release, RUNTIME};
+use crate::{release, TaintConfig};
 
 pub(crate) struct Intercept {
+    config: TaintConfig,
     /// Context for references to the runtime global.
     rt_ctxt: SyntaxContext,
     /// The expression just visited contains `await`/`yield` that is not inside
@@ -29,12 +30,28 @@ pub(crate) struct Intercept {
 }
 
 impl Intercept {
-    pub(crate) fn new(unresolved_mark: swc_core::common::Mark) -> Self {
-        Self { rt_ctxt: SyntaxContext::empty().apply_mark(unresolved_mark), suspends: false }
+    pub(crate) fn new(unresolved_mark: swc_core::common::Mark, config: &TaintConfig) -> Self {
+        Self { config: config.clone(), rt_ctxt: SyntaxContext::empty().apply_mark(unresolved_mark), suspends: false }
     }
 
     fn rt(&self) -> Expr {
-        Ident::new(RUNTIME.into(), DUMMY_SP, self.rt_ctxt).into()
+        Ident::new(self.config.runtime_name.clone(), DUMMY_SP, self.rt_ctxt).into()
+    }
+
+    /// The runtime global itself: an unresolved identifier named like it.
+    fn is_rt(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Ident(i) if i.sym == self.config.runtime_name && i.ctxt == self.rt_ctxt)
+    }
+
+    /// An identifier named like the runtime, bound or not: the object of a
+    /// runtime member.
+    fn is_rt_name(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Ident(i) if i.sym == self.config.runtime_name)
+    }
+
+    /// `rt.x` / `rt[k]` that `skip_runtime_members` leaves alone.
+    fn is_runtime_member(&self, e: &Expr) -> bool {
+        self.config.skip_runtime_members && matches!(e, Expr::Member(m) if self.is_rt_name(&m.obj))
     }
 
     /// `RT.<name>`
@@ -44,7 +61,7 @@ impl Intercept {
 
     /// `E(x)` — Babel `EvaluatedExpression.ast`.
     fn evaluated(&self, e: Box<Expr>) -> Expr {
-        if is_interception(&e, self.rt_ctxt) {
+        if self.is_interception(&e) {
             match *e {
                 Expr::Member(m) => return *m.obj,
                 _ => unreachable!(),
@@ -131,6 +148,9 @@ impl Intercept {
     fn intercept_expr(&self, e: &mut Expr) -> Option<Expr> {
         let span = e.span();
         Some(match e {
+            Expr::Member(_) if self.is_runtime_member(e) => return None,
+            Expr::Call(CallExpr { callee: Callee::Expr(c), .. }) if self.is_runtime_member(c) => return None,
+            Expr::New(n) if self.is_runtime_member(&n.callee) => return None,
             Expr::Member(_) => {
                 let Expr::Member(m) = take(e) else { unreachable!() };
                 self.intercept_member(m)
@@ -238,6 +258,9 @@ impl Intercept {
         }
         if !self.suspends {
             let Some(callee) = callee_slot(e) else { unreachable!() };
+            if self.is_runtime_member(callee) {
+                return;
+            }
             let Expr::Member(m) = take(callee) else { unreachable!() };
             **callee = self.intercept_member(m);
         }
@@ -313,6 +336,9 @@ impl VisitMut for Intercept {
             return;
         }
         if let SimpleAssignTarget::Member(m) = t {
+            if self.config.skip_runtime_members && self.is_rt_name(&m.obj) {
+                return;
+            }
             let m = std::mem::replace(m, MemberExpr::default());
             match self.intercept_member(m) {
                 Expr::Member(out) => *t = SimpleAssignTarget::Member(out),
@@ -325,40 +351,40 @@ impl VisitMut for Intercept {
     // Switch,SwitchCase}.ts`): on exit, after the test was intercepted.
     fn visit_mut_if_stmt(&mut self, n: &mut IfStmt) {
         n.visit_mut_children_with(self);
-        release::release(self.rt_ctxt, &mut n.test);
+        release::release(self.rt(), &mut n.test);
     }
 
     fn visit_mut_cond_expr(&mut self, n: &mut CondExpr) {
         n.visit_mut_children_with(self);
-        release::release(self.rt_ctxt, &mut n.test);
+        release::release(self.rt(), &mut n.test);
     }
 
     fn visit_mut_while_stmt(&mut self, n: &mut WhileStmt) {
         n.visit_mut_children_with(self);
-        release::release(self.rt_ctxt, &mut n.test);
+        release::release(self.rt(), &mut n.test);
     }
 
     fn visit_mut_do_while_stmt(&mut self, n: &mut DoWhileStmt) {
         n.visit_mut_children_with(self);
-        release::release(self.rt_ctxt, &mut n.test);
+        release::release(self.rt(), &mut n.test);
     }
 
     fn visit_mut_for_stmt(&mut self, n: &mut ForStmt) {
         n.visit_mut_children_with(self);
         if let Some(t) = &mut n.test {
-            release::release(self.rt_ctxt, t);
+            release::release(self.rt(), t);
         }
     }
 
     fn visit_mut_switch_stmt(&mut self, n: &mut SwitchStmt) {
         n.visit_mut_children_with(self);
-        release::release(self.rt_ctxt, &mut n.discriminant);
+        release::release(self.rt(), &mut n.discriminant);
     }
 
     fn visit_mut_switch_case(&mut self, n: &mut SwitchCase) {
         n.visit_mut_children_with(self);
         if let Some(t) = &mut n.test {
-            release::release(self.rt_ctxt, t);
+            release::release(self.rt(), t);
         }
     }
 
@@ -369,17 +395,19 @@ impl VisitMut for Intercept {
     }
 }
 
-/// Our own output: `RT.intercept(...).value` (non-computed `value` over a call).
-fn is_interception(e: &Expr, rt_ctxt: SyntaxContext) -> bool {
-    matches!(e, Expr::Member(MemberExpr { obj, prop: MemberProp::Ident(p), .. })
-        if &*p.sym == "value" && matches!(&**obj, Expr::Call(CallExpr {
-            callee: Callee::Expr(c), ..
-        }) if is_rt_intercept(c, rt_ctxt)))
-}
+impl Intercept {
+    /// Our own output: `RT.intercept(...).value` (non-computed `value` over a call).
+    fn is_interception(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Member(MemberExpr { obj, prop: MemberProp::Ident(p), .. })
+            if &*p.sym == "value" && matches!(&**obj, Expr::Call(CallExpr {
+                callee: Callee::Expr(c), ..
+            }) if self.is_rt_intercept(c)))
+    }
 
-fn is_rt_intercept(e: &Expr, rt_ctxt: SyntaxContext) -> bool {
-    matches!(e, Expr::Member(MemberExpr { obj, prop: MemberProp::Ident(p), .. })
-        if &*p.sym == "intercept" && matches!(&**obj, Expr::Ident(i) if &*i.sym == RUNTIME && i.ctxt == rt_ctxt))
+    fn is_rt_intercept(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Member(MemberExpr { obj, prop: MemberProp::Ident(p), .. })
+            if &*p.sym == "intercept" && self.is_rt(obj))
+    }
 }
 
 fn take(e: &mut Expr) -> Expr {

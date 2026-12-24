@@ -4,10 +4,8 @@
 use swc_core::common::{SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::*;
 
-use crate::RUNTIME;
-
-pub(crate) fn release(rt_ctxt: SyntaxContext, test: &mut Box<Expr>) {
-    let rt: Expr = Ident::new(RUNTIME.into(), DUMMY_SP, rt_ctxt).into();
+/// `rt` is the runtime global (an identifier).
+pub(crate) fn release(rt: Expr, test: &mut Box<Expr>) {
     let prop = |obj: Expr, name: &str| -> Expr {
         MemberExpr {
             span: DUMMY_SP,

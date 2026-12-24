@@ -165,6 +165,7 @@ Pre-passes (on the program as parsed, before anything changes it):
 | key | `Options` field | type | default | feature |
 |---|---|---|---|---|
 | `sourceMarkers` | `source_markers` | `{scriptId: string}` | absent | `source-markers` |
+| `coercionMethods` | `coercion_methods` | boolean | `false` | `coercion-methods` |
 
 - `sourceMarkers`: source markers for `Function.prototype.toString`, so that a runtime can
   give back the original text of an instrumented function. Every function of the source
@@ -190,6 +191,29 @@ Pre-passes (on the program as parsed, before anything changes it):
   are kept. Without the option the output is that of v1 (no comment but the transformation
   marker). The source map maps the same code to the same places as without the option
   (columns after a marker shift by its length).
+- `coercionMethods`: the results of the methods the engine and natives call to convert an
+  object (`toString`, `valueOf`, `[Symbol.toPrimitive]`) or to serialise it (`toJSON`) go
+  through `<runtimeName>.coercionResult(…)`, which gives back the plain value of a taint
+  wrapper: a wrapper returned from `toString` would make `String(o)` throw ("Cannot convert
+  object to primitive value"), and `JSON.stringify` would serialise it. A coercion method
+  is a function expression, arrow or method that is the value of the key `toString`,
+  `valueOf`, `toJSON` (an identifier or a string key; computed only as a string literal) or
+  `[Symbol.toPrimitive]`, as an object method or property value, a class method (not a
+  getter, setter or constructor; static or not) or class property value, or the right side
+  of `=` to such a member (`o.toString = function () {…}`, `o["toJSON"] = () => …`,
+  `o[Symbol.toPrimitive] = …`). Each `return e` of its own body (not of nested functions)
+  becomes `return __rt.coercionResult(e)`, and the expression body of an arrow
+  `__rt.coercionResult(e)`. Getters and setters named like a coercion method
+  (`{ get toString() {…} }`) are intentionally not rewritten: such a getter returns the
+  function the engine then calls, so wrapping its result would change nothing. The generated
+  calls are not instrumented (their arguments are). Without `runtimeName` they name
+  `taintflow` and are exempt by name, so a user call `taintflow.coercionResult(x)` is left
+  alone too. Runs after the source markers,
+  which stay where they are; the marker of an arrow with an expression body goes before the
+  original expression, inside the call (`toJSON: () => x` →
+  `toJSON:function toJSON(){return __rt.coercionResult(/*tf:ID:18:25*/x);}`). Not applied to
+  a program that already carries the transformation marker. Without the option the output
+  is unchanged.
 
 Post-passes: none yet.
 
@@ -233,6 +257,8 @@ later versions add entries, so check for the ones you need rather than comparing
 | `source-map`, `wrap-try-catch` | the options `sourceMap`, `wrapTryCatch` |
 | `output-limit` | `--max-output-bytes`, `--max-output-ratio` (error `Limit`) |
 | `runtime-name` | the option `runtimeName` |
+| `source-markers` | the option `sourceMarkers` |
+| `coercion-methods` | the option `coercionMethods` |
 
 Key order in any frame is not significant.
 

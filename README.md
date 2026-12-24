@@ -127,15 +127,19 @@ body is read (so a garbled length cannot make the server swallow later requests)
 ```
 
 `version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
-git commit it was built from), plus `-dirty.<hash>` (8 hex digits of a hash of
-`git diff HEAD`) if tracked files differed from that commit; just the crate version when
-built without git or outside the workspace's own repository (a source tree unpacked
-inside another repository does not take that repository's commit) (an environment variable `TAINTFLOW_BUILD_VERSION` at build time
-overrides it, for packaged builds). E.g. `0.1.0+g654e9e009f4d`. Since any change to the
-code or to an output-affecting option default is a new commit, equal versions mean equal
-output for equal requests, so `version` can serve as a cache key; `-dirty` builds are only
-as unique as their diff (untracked files are not hashed), so do not use them for caches
-that outlive a development session. `protocol` the framing/message format version (bumped on
+git commit it was built from), plus `-dirty.<hash>` (8 hex digits of a hash of the
+uncommitted changes) if files that affect the output differ from that commit. Those are
+the Rust sources and manifests under `crates/` (`*.rs`, `Cargo.toml`), the workspace
+`Cargo.toml` and `Cargo.lock`, `rust-toolchain.toml` and `vendor/`; changes elsewhere
+(npm lockfiles, `node_modules`, the harness, docs) do not make a build dirty, so the
+version does not depend on whether the addon was built first. Without git, or outside the
+workspace's own repository (a source tree unpacked inside another repository does not
+take that repository's commit), the version is the crate version alone; an environment
+variable `TAINTFLOW_BUILD_VERSION` at build time overrides it, for packaged builds.
+E.g. `0.1.0+g654e9e009f4d`. Since any change to the code or to an output-affecting option
+default is a new commit, equal versions mean equal output for equal requests, so `version`
+can serve as a cache key; a `-dirty` build is only as unique as its uncommitted changes,
+so do not use it for caches that outlive a development session. `protocol` the framing/message format version (bumped on
 incompatible changes), `features` the capabilities of this build (`taintflow::FEATURES`;
 later versions add entries, so check for the ones you need rather than comparing lists).
 Key order in any frame is not significant.
@@ -243,8 +247,11 @@ a process is always safe: it holds no state besides the request in progress.
 ```sh
 cargo build --release                      # library and CLI (target/release/taintflow-rs)
 cd crates/taintflow-node
-npm install && npm run build               # napi build --platform --release; linux-x64 only in v1
+npm ci && npm run build                    # napi build --platform --release; linux-x64 only in v1
 ```
+
+Use `npm ci` (not `npm install`) for reproducible builds: it installs exactly what the
+committed `package-lock.json` pins and never rewrites it.
 
 Toolchain: `rust-toolchain.toml`. `swc_core` and `swc_ecma_preset_env` are pinned with `=`;
 change them only together with a re-run of the benchmarks.
@@ -254,7 +261,7 @@ change them only together with a re-run of the benchmarks.
 ```sh
 cargo test --workspace --all-features
 (cd crates/taintflow-node && npm test)     # node --test __test__/node.test.js
-cd harness && npm install
+cd harness && npm ci
 ```
 
 Corpus runs (the corpus, a directory of JS files and HTML pages incl. bundles from real sites, is

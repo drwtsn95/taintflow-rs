@@ -2151,7 +2151,10 @@ dependencies = [
 name = "taintflow-cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "mimalloc",
+ "serde",
+ "serde_json",
  "taintflow",
 ]
 

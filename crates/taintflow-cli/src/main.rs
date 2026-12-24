@@ -1,16 +1,49 @@
-//! `taintflow-rs [--module] [--filename URL] [--source-map FILE] [--wrap-try-catch] [INPUT|-]`
+//! `taintflow-rs [--module] [--filename URL] [--source-map FILE] [--wrap-try-catch]
+//! [--max-output-bytes N] [--max-output-ratio R] [INPUT|-]`, or
+//! `taintflow-rs serve [...]` (`serve`).
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
 use taintflow::{transform, Options, SourceType};
 
-// mimalloc v3 here: the addon is on v2 only because v3 crashes a Node worker
-// that loads it after another worker exited; a plain process is unaffected.
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+mod serve;
 
-const USAGE: &str = "usage: taintflow-rs [--module] [--filename URL] [--source-map FILE] [--wrap-try-catch] [INPUT|-]";
+/// This build: crate version, git commit and dirty state (`build.rs`).
+pub const BUILD_VERSION: &str = env!("TAINTFLOW_BUILD_VERSION");
+
+mod alloc;
+
+#[global_allocator]
+static GLOBAL: alloc::Capped = alloc::Capped;
+
+const USAGE: &str = "usage: taintflow-rs [--module] [--filename URL] [--source-map FILE] [--wrap-try-catch] \
+[--max-output-bytes BYTES] [--max-output-ratio R] [INPUT|-]
+       taintflow-rs serve [--max-output-bytes BYTES] [--max-output-ratio R] [--max-memory BYTES] [--max-frame-bytes BYTES]
+       taintflow-rs --version
+BYTES: an integer with an optional K, M or G suffix (powers of 1024); R: a decimal number";
+
+/// A byte count, optionally with a binary suffix `K`, `M` or `G`.
+fn parse_bytes(opt: &str, v: &str) -> Result<usize, String> {
+    let (num, mul) = match v.as_bytes().last() {
+        Some(b'K' | b'k') => (&v[..v.len() - 1], 1usize << 10),
+        Some(b'M' | b'm') => (&v[..v.len() - 1], 1 << 20),
+        Some(b'G' | b'g') => (&v[..v.len() - 1], 1 << 30),
+        _ => (v, 1),
+    };
+    num.parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(mul))
+        .ok_or_else(|| format!("{opt}: invalid byte count {v:?}"))
+}
+
+/// A finite, non-negative ratio.
+fn parse_ratio(opt: &str, v: &str) -> Result<f64, String> {
+    match v.parse::<f64>() {
+        Ok(r) if r.is_finite() && r >= 0.0 => Ok(r),
+        _ => Err(format!("{opt}: invalid ratio {v:?}")),
+    }
+}
 
 fn run() -> Result<(), String> {
     let mut module = false;
@@ -18,15 +51,27 @@ fn run() -> Result<(), String> {
     let mut filename: Option<String> = None;
     let mut map_file: Option<String> = None;
     let mut input: Option<String> = None;
+    let mut max_bytes = None;
+    let mut max_ratio = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--max-output-bytes" => {
+                max_bytes = Some(parse_bytes(&a, &args.next().ok_or("--max-output-bytes needs a value")?)?);
+            }
+            "--max-output-ratio" => {
+                max_ratio = Some(parse_ratio(&a, &args.next().ok_or("--max-output-ratio needs a value")?)?);
+            }
             "--module" => module = true,
             "--wrap-try-catch" => wrap = true,
             "--filename" => filename = Some(args.next().ok_or("--filename needs a value")?),
             "--source-map" => map_file = Some(args.next().ok_or("--source-map needs a file")?),
             "-h" | "--help" => {
                 println!("{USAGE}");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("taintflow-rs {BUILD_VERSION}");
                 return Ok(());
             }
             s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}")),
@@ -54,6 +99,8 @@ fn run() -> Result<(), String> {
     );
     opts.source_map = map_file.is_some();
     opts.wrap_try_catch = wrap;
+    opts.max_output_bytes = max_bytes;
+    opts.max_output_ratio = max_ratio;
     let out = transform(&source, &opts).map_err(|e| e.to_string())?;
     if let (Some(f), Some(m)) = (&map_file, &out.map) {
         std::fs::write(f, m).map_err(|e| format!("{f}: {e}"))?;
@@ -63,10 +110,34 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("serve") {
+        return serve_main();
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(m) => {
             eprintln!("taintflow-rs: {m}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Exit codes: 0 at end of input, 2 after a protocol error (an error frame
+/// without id was sent), 1 on an I/O error or bad arguments.
+fn serve_main() -> ExitCode {
+    let cfg = match serve::parse_args(std::env::args().skip(2)) {
+        Ok(Some(c)) => c,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(m) => {
+            eprintln!("taintflow-rs serve: {m}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match serve::run(&cfg) {
+        serve::Stop::Eof => ExitCode::SUCCESS,
+        serve::Stop::Protocol => ExitCode::from(serve::EXIT_PROTOCOL),
+        serve::Stop::Io(e) => {
+            eprintln!("taintflow-rs serve: {e}");
             ExitCode::FAILURE
         }
     }

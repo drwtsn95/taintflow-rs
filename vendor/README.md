@@ -29,6 +29,20 @@ into nested class expressions, which do the same: `class extends class extends
 super class out of the class for the duration of the inner visit and puts it
 back. Verified byte-identical on a sample of corpus files with `class … extends`.
 
+Part 3 (resolver hoisting): every statement list (block, function body,
+`case`) first runs a `Hoister` over its statements, which also walks the
+nested blocks and `switch`es for `var`s and sloppy-mode function
+declarations. A block nested `n` deep was walked once per enclosing statement
+list: quadratic (`{{{…}}}`, nested `try`/`switch`). The hoister only acts on
+identifiers whose syntax context is still empty, so the patch records (by
+address, in `Resolver::hoisted`, while one script or module is visited) each
+nested block or `switch` whose walk found no such identifier left, and later
+walks skip it. A walk inside a catch body never skips (there it also records
+names in `excluded_from_catch`), and the parameter of a catch clause whose
+body declares nothing does not count as unresolved (every walk leaves it
+alone). Not used with `handle_types`. Debug builds re-run every skipped walk
+and assert that it resolves no identifier and leaves none unresolved.
+
 Verified: Rust output (code + map) is byte-identical with and without the
 patch on every unit of the benchmark corpus.
 
@@ -39,9 +53,10 @@ patch on every unit of the benchmark corpus.
    version in `Cargo.lock`. If you temporarily remove `[patch.crates-io]`
    first, the lockfile shows the registry version.
 2. If that version already contains equivalent fixes (look for
-   `can_rename` in `src/rename/analyzer/scope.rs` and `visit_mut_class_expr`
-   in `src/resolver/mod.rs`), delete this directory and the
-   `[patch.crates-io]` entry. If only one is fixed, drop that part of the patch.
+   `can_rename` in `src/rename/analyzer/scope.rs`, and `visit_mut_class_expr`
+   and the `Hoister` in `src/resolver/mod.rs`), delete this directory and the
+   `[patch.crates-io]` entry. If only some are fixed, drop those parts of the
+   patch.
 3. Otherwise copy the new version's crate from `~/.cargo/registry/src/*/` to
    `vendor/swc_ecma_transforms_base`, drop `.cargo-ok`,
    `.cargo_vcs_info.json` and `Cargo.lock`, and apply the patch:
@@ -60,6 +75,11 @@ Upstream: crates.io `swc_ecma_parser` **48.1.1** (the version `swc_core = "=86.0
 depends on), wired in with `[patch.crates-io]` in the root `Cargo.toml`. The crate
 is unchanged apart from `swc_ecma_parser.patch` (`src/error.rs`, `src/parser/{mod,expr,stmt,pat}.rs`).
 
+Besides the nesting limit below, `parse_if_stmt` links an `else if` chain once
+at its end instead of walking the chain to append each link (upstream
+`adjust_if_else_clause`, quadratic in the length of the chain); every `if`
+gets the same span as before.
+
 What the patch does: a **nesting limit**. Every pass of the pipeline (the parser
 itself, the visitors, codegen, even dropping the AST) recurses as deep as the input
 nests, and a stack overflow cannot be caught: it kills the process, in Node every
@@ -75,6 +95,12 @@ speculative parse swallowed that error. A level is counted:
 - per step of the chains the parser builds iteratively, without recursing: binary
   operators (`parse_bin_op_recursively`), member/call/tagged-template chains
   (`parse_postfix_chain`), and `else if` (`parse_if_stmt`).
+
+`Parser::set_max_statement_nesting(n)` is a second, separate limit with the same
+error, on statements alone (`parse_stmt_like` inside `parse_stmt_like`: each
+statement, block and function body inside another). taintflow sets it to 2 500
+(`MAX_STATEMENT_NESTING`): not for the stack but for time, see
+`swc_ecma_compat_es2015` below.
 
 So the depth of the AST, and with it the recursion depth of every later pass, is at
 most a constant times the limit. The default is unlimited (other users of the crate
@@ -94,3 +120,45 @@ nested nodes: they need a `deepen()` per step), regenerate the patch with
 `deep` tests), re-run the calibration (every shape must report `refused=Deep`, none
 `UNBOUNDED` except the flat `template_flat`), and `node harness/contract.js`, `node harness/robustness.js` and
 `node harness/behaviour.js`.
+
+## swc_ecma_compat_es2015 58.0.1
+
+Upstream: crates.io `swc_ecma_compat_es2015` **58.0.1** (the version
+`Cargo.lock` has for `swc_ecma_preset_env` with `swc_core = "=86.0.2"`), wired in with
+`[patch.crates-io]` in the root `Cargo.toml`. The crate is unchanged apart from
+`swc_ecma_compat_es2015.patch` (`src/block_scoping/vars.rs`).
+
+What the patch does: the conflict analysis of block scoping (`let`/`const` to
+`var`) was cubic in the nesting depth: nested `for (const a of b)` took 98 s at
+1 000 levels. Three changes, same result:
+
+- `Scope::collect_candidates` runs once per scope; `Scope::rename` used to run
+  it on the whole subtree once per enclosing scope, finding nothing after the
+  first time (it clears the usages it looks at).
+- `Scope::can_access` searched the whole subtree for a `var` reachable through
+  block scopes, looking up the enclosing scopes again at each scope of it.
+  `with_scope` copies the `var`s of a block scope into its parent, so the search
+  can only succeed through the scope's own `vars`; it now looks there only. A
+  `debug_assert` checks every answer against the upstream search (now
+  `Scope::can_access_here`).
+- The lookup of a usage in all enclosing scopes (`ParentScope::get_var`) was
+  quadratic: `Scope::mark_in_parents` answers it for every usage in one walk
+  from the root, counting per id the enclosing scopes that have it (a block's
+  `var`s are already counted in its parent). A `debug_assert` checks every
+  answer against `get_var`.
+
+What stays quadratic in the nesting depth (upstream data structures, not cheap
+to change): every scope here holds the `var`s of all its block descendants. The
+renamer holds the ids of a subtree per scope, and the resolver walks the
+enclosing scopes for every reference. The statement nesting limit bounds them
+(`docs/perf.md`).
+
+### Re-applying on an swc upgrade
+
+As for `swc_ecma_transforms_base` above: if the new version still has the
+subtree search in `can_access`, copy it from `~/.cargo/registry/src/*/` to
+`vendor/swc_ecma_compat_es2015`, drop `.cargo-ok`, `.cargo_vcs_info.json` and
+`Cargo.lock`, `cd vendor/swc_ecma_compat_es2015 && patch -p1 <
+../swc_ecma_compat_es2015.patch`, regenerate the patch with `diff -ruN a/src b/src`,
+run `cargo test --workspace --all-features` (debug: the `debug_assert`), the
+harness runs and `bench.js --compare`.

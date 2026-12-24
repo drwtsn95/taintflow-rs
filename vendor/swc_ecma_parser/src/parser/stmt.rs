@@ -686,17 +686,6 @@ impl<I: Tokens> Parser<I> {
     ///
     /// THis function is recursive, but it is very cheap so stack overflow will
     /// not occur.
-    fn adjust_if_else_clause(&mut self, cur: &mut IfStmt, alt: Box<Stmt>) {
-        cur.span = self.span(cur.span.lo);
-
-        if let Some(Stmt::If(prev_alt)) = cur.alt.as_deref_mut() {
-            self.adjust_if_else_clause(prev_alt, alt)
-        } else {
-            debug_assert_eq!(cur.alt, None);
-            cur.alt = Some(alt);
-        }
-    }
-
     fn parse_if_stmt(&mut self) -> PResult<IfStmt> {
         let start = self.cur_pos();
 
@@ -746,7 +735,10 @@ impl<I: Tokens> Parser<I> {
         {
             None
         } else {
-            let mut cur = None;
+            // taintflow patch: the `else if`s, linked below. Appending each to
+            // the end of the chain as it was parsed (upstream's
+            // `adjust_if_else_clause`) was quadratic in the length of the chain.
+            let mut chain: Vec<IfStmt> = vec![];
 
             // taintflow patch: each `else` nests the chain one level deeper.
             let last = self.keep_nesting(|p| loop {
@@ -776,27 +768,26 @@ impl<I: Tokens> Parser<I> {
                     Self::parse_if_stmt,
                 )?;
 
-                match &mut cur {
-                    Some(cur) => {
-                        p.adjust_if_else_clause(cur, Box::new(alt.into()));
-                    }
-                    _ => {
-                        cur = Some(alt);
-                    }
-                }
+                chain.push(alt);
             })?;
 
-            match cur {
-                Some(mut cur) => {
-                    if let Some(last) = last {
-                        self.adjust_if_else_clause(&mut cur, Box::new(last));
-                    }
-                    Some(cur.into())
+            // taintflow patch: as upstream did, every `if` of
+            // the chain that got an alternate ends where the chain ends.
+            let has_last = last.is_some();
+            let n = chain.len();
+            for (i, s) in chain.iter_mut().enumerate() {
+                if i + 1 < n || has_last {
+                    s.span = self.span(s.span.lo);
                 }
-                _ => last,
             }
-        }
-        .map(Box::new);
+            let mut tail = last.map(Box::new);
+            while let Some(mut s) = chain.pop() {
+                debug_assert_eq!(s.alt, None);
+                s.alt = tail;
+                tail = Some(Box::new(s.into()));
+            }
+            tail
+        };
 
         let span = self.span(start);
         Ok(IfStmt {
@@ -1936,8 +1927,8 @@ impl<I: Tokens> Parser<I> {
         grammar: StatementGrammar,
         handle_import_export: impl Fn(&mut Self, Vec<Decorator>) -> PResult<Type>,
     ) -> PResult<Type> {
-        // taintflow patch: one level of nesting.
-        self.nest(|p| p.parse_stmt_like_unnested(grammar, handle_import_export))
+        // taintflow patch: one level of nesting, and of statement nesting.
+        self.nest_stmt(|p| p.parse_stmt_like_unnested(grammar, handle_import_export))
     }
 
     #[inline(always)]

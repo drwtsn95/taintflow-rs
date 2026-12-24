@@ -151,14 +151,19 @@ diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
 diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
 --- a/src/parser/mod.rs	2026-12-12 16:22:08.690281605 +0000
 +++ b/src/parser/mod.rs	2026-12-12 16:22:08.697419348 +0000
-@@ -161,9 +161,66 @@
+@@ -161,9 +161,93 @@
      program_parse_mode: ProgramParseMode,
      #[cfg(feature = "flow")]
      allow_super_call: bool,
 +    /// taintflow patch: nesting of the AST being built (see [`Parser::nest`]).
 +    nesting: u32,
 +    max_nesting: u32,
-+    /// Sticky: set once `nesting` exceeded `max_nesting`.
++    /// taintflow patch: nesting of statements (see
++    /// [`Parser::set_max_statement_nesting`]).
++    stmt_nesting: u32,
++    max_stmt_nesting: u32,
++    /// Sticky: set once `nesting` exceeded `max_nesting`, or `stmt_nesting`
++    /// `max_stmt_nesting`.
 +    too_deep: bool,
  }
  
@@ -173,6 +178,13 @@ diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
 +    /// AST, is proportional to this limit. Default: unlimited.
 +    pub fn set_max_nesting(&mut self, max: u32) {
 +        self.max_nesting = max;
++    }
++
++    /// taintflow patch: like [`Parser::set_max_nesting`], a second, separate
++    /// limit on the nesting of statements alone (each statement, block and
++    /// function body inside another one is one level). Default: unlimited.
++    pub fn set_max_statement_nesting(&mut self, max: u32) {
++        self.max_stmt_nesting = max;
 +    }
 +
 +    /// taintflow patch: whether the input exceeded the nesting limit (even if
@@ -205,6 +217,21 @@ diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
 +        r
 +    }
 +
++    /// taintflow patch: runs `f` one level deeper, also as a statement.
++    #[inline(always)]
++    pub(crate) fn nest_stmt<R>(&mut self, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
++        let saved = self.stmt_nesting;
++        self.stmt_nesting += 1;
++        let r = if self.stmt_nesting > self.max_stmt_nesting {
++            self.too_deep = true;
++            Err(Error::new(self.input.cur_span(), SyntaxError::NestingTooDeep))
++        } else {
++            self.nest(f)
++        };
++        self.stmt_nesting = saved;
++        r
++    }
++
 +    /// taintflow patch: runs `f`, which may [`Parser::deepen`] once per step
 +    /// of an iterative chain, and restores the nesting afterwards.
 +    #[inline(always)]
@@ -218,12 +245,14 @@ diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
      #[inline(always)]
      pub fn input(&self) -> &Buffer<I> {
          &self.input
-@@ -394,6 +451,9 @@
+@@ -394,6 +478,11 @@
              program_parse_mode: ProgramParseMode::None,
              #[cfg(feature = "flow")]
              allow_super_call: false,
 +            nesting: 0,
 +            max_nesting: u32::MAX,
++            stmt_nesting: 0,
++            max_stmt_nesting: u32::MAX,
 +            too_deep: false,
          };
  
@@ -247,13 +276,38 @@ diff -ruN a/src/parser/pat.rs b/src/parser/pat.rs
 diff -ruN a/src/parser/stmt.rs b/src/parser/stmt.rs
 --- a/src/parser/stmt.rs	2026-12-12 16:22:08.691246051 +0000
 +++ b/src/parser/stmt.rs	2026-12-12 16:22:08.698477271 +0000
-@@ -748,14 +748,16 @@
-         } else {
-             let mut cur = None;
+@@ -686,17 +686,6 @@
+     ///
+     /// THis function is recursive, but it is very cheap so stack overflow will
+     /// not occur.
+-    fn adjust_if_else_clause(&mut self, cur: &mut IfStmt, alt: Box<Stmt>) {
+-        cur.span = self.span(cur.span.lo);
+-
+-        if let Some(Stmt::If(prev_alt)) = cur.alt.as_deref_mut() {
+-            self.adjust_if_else_clause(prev_alt, alt)
+-        } else {
+-            debug_assert_eq!(cur.alt, None);
+-            cur.alt = Some(alt);
+-        }
+-    }
+-
+     fn parse_if_stmt(&mut self) -> PResult<IfStmt> {
+         let start = self.cur_pos();
  
+@@ -746,16 +735,21 @@
+         {
+             None
+         } else {
+-            let mut cur = None;
+-
 -            let last = loop {
 -                if !self.input_mut().eat(Token::Else) {
 -                    break None;
++            // taintflow patch: the `else if`s, linked below. Appending each to
++            // the end of the chain as it was parsed (upstream's
++            // `adjust_if_else_clause`) was quadratic in the length of the chain.
++            let mut chain: Vec<IfStmt> = vec![];
++
 +            // taintflow patch: each `else` nests the chain one level deeper.
 +            let last = self.keep_nesting(|p| loop {
 +                if !p.input_mut().eat(Token::Else) {
@@ -269,7 +323,7 @@ diff -ruN a/src/parser/stmt.rs b/src/parser/stmt.rs
                          StatementContext::IgnoreElseClause,
                          |p| {
                              p.do_outside_of_boundary_context(
-@@ -764,25 +766,25 @@
+@@ -764,37 +758,36 @@
                              )
                          },
                      )?;
@@ -285,27 +339,54 @@ diff -ruN a/src/parser/stmt.rs b/src/parser/stmt.rs
                      Self::parse_if_stmt,
                  )?;
  
-                 match &mut cur {
-                     Some(cur) => {
+-                match &mut cur {
+-                    Some(cur) => {
 -                        self.adjust_if_else_clause(cur, Box::new(alt.into()));
-+                        p.adjust_if_else_clause(cur, Box::new(alt.into()));
-                     }
-                     _ => {
-                         cur = Some(alt);
-                     }
-                 }
+-                    }
+-                    _ => {
+-                        cur = Some(alt);
+-                    }
+-                }
 -            };
++                chain.push(alt);
 +            })?;
  
-             match cur {
-                 Some(mut cur) => {
-@@ -1933,6 +1935,16 @@
+-            match cur {
+-                Some(mut cur) => {
+-                    if let Some(last) = last {
+-                        self.adjust_if_else_clause(&mut cur, Box::new(last));
+-                    }
+-                    Some(cur.into())
++            // taintflow patch: as upstream did, every `if` of
++            // the chain that got an alternate ends where the chain ends.
++            let has_last = last.is_some();
++            let n = chain.len();
++            for (i, s) in chain.iter_mut().enumerate() {
++                if i + 1 < n || has_last {
++                    s.span = self.span(s.span.lo);
+                 }
+-                _ => last,
+             }
+-        }
+-        .map(Box::new);
++            let mut tail = last.map(Box::new);
++            while let Some(mut s) = chain.pop() {
++                debug_assert_eq!(s.alt, None);
++                s.alt = tail;
++                tail = Some(Box::new(s.into()));
++            }
++            tail
++        };
+ 
+         let span = self.span(start);
+         Ok(IfStmt {
+@@ -1933,6 +1926,16 @@
          &mut self,
          grammar: StatementGrammar,
          handle_import_export: impl Fn(&mut Self, Vec<Decorator>) -> PResult<Type>,
 +    ) -> PResult<Type> {
-+        // taintflow patch: one level of nesting.
-+        self.nest(|p| p.parse_stmt_like_unnested(grammar, handle_import_export))
++        // taintflow patch: one level of nesting, and of statement nesting.
++        self.nest_stmt(|p| p.parse_stmt_like_unnested(grammar, handle_import_export))
 +    }
 +
 +    #[inline(always)]

@@ -102,7 +102,64 @@ diff -ruN a/src/rename/analyzer/scope.rs b/src/rename/analyzer/scope.rs
 diff -ruN a/src/resolver/mod.rs b/src/resolver/mod.rs
 --- a/src/resolver/mod.rs	2026-12-24 11:21:11.451869851 +0000
 +++ b/src/resolver/mod.rs	2026-12-24 11:21:11.489118774 +0000
-@@ -774,6 +774,10 @@
+@@ -1,4 +1,7 @@
+-use std::cell::Cell;
++use std::{
++    cell::{Cell, RefCell},
++    rc::Rc,
++};
+ 
+ use rustc_hash::{FxHashMap, FxHashSet};
+ use swc_atoms::Atom;
+@@ -159,6 +162,7 @@
+         decl_kind: DeclKind::Lexical,
+         strict_mode: false,
+         namespace_state: Default::default(),
++        hoisted: None,
+         config: InnerConfig {
+             handle_types: typescript,
+             unresolved_mark,
+@@ -244,9 +248,23 @@
+     // without reconstructing lexical scopes or looking up names again.
+     namespace_state: typescript::NamespaceLookupStateRef<'a>,
+ 
++    /// taintflow-rs patch: see [HoistedBlocks].
++    hoisted: Option<HoistedBlocks>,
++
+     config: InnerConfig,
+ }
+ 
++/// taintflow-rs patch. Every statement list runs a [Hoister], which walks
++/// the nested blocks too (for `var`s and sloppy-mode functions), so nested
++/// blocks were walked once per enclosing statement list: quadratic in the
++/// nesting depth. The hoister only changes identifiers whose syntax context
++/// is still empty, so a nested block (or switch) whose walk found none left
++/// is recorded here (by address; the AST does not move while the resolver
++/// runs) and later hoisters skip it, unless they are inside a catch body,
++/// where a walk also records names in `excluded_from_catch`. Only used
++/// while visiting a whole script or module, never with `handle_types`.
++type HoistedBlocks = Rc<RefCell<FxHashSet<usize>>>;
++
+ #[derive(Debug, Clone, Copy)]
+ struct InnerConfig {
+     handle_types: bool,
+@@ -278,6 +296,7 @@
+             decl_kind: DeclKind::Lexical,
+             strict_mode: false,
+             namespace_state: Default::default(),
++            hoisted: None,
+         }
+     }
+ 
+@@ -304,6 +323,7 @@
+             namespace_state: typescript::NamespaceLookupStateRef::Borrowed(
+                 self.namespace_state.get(),
+             ),
++            hoisted: self.hoisted.clone(),
+         };
+ 
+         op(&mut child);
+@@ -774,6 +794,10 @@
  
          n.class.super_class.visit_mut_with(self);
  
@@ -113,7 +170,7 @@ diff -ruN a/src/resolver/mod.rs b/src/resolver/mod.rs
          self.with_child(ScopeKind::Fn, |child| {
              child.ident_type = IdentType::Binding;
              n.ident.visit_mut_with(child);
-@@ -781,6 +785,7 @@
+@@ -781,6 +805,7 @@
  
              n.class.visit_mut_with(child);
          });
@@ -121,3 +178,260 @@ diff -ruN a/src/resolver/mod.rs b/src/resolver/mod.rs
      }
  
      fn visit_mut_class_method(&mut self, m: &mut ClassMethod) {
+@@ -988,6 +1013,10 @@
+                     in_catch_body: false,
+                     catch_param_decls: Default::default(),
+                     excluded_from_catch: Default::default(),
++                    unresolved: false,
++                    modified: false,
++                    catch_body_pats: false,
++                    catch_params_fixed: false,
+                 };
+                 v.visit_mut_with(&mut hoister)
+             }
+@@ -1182,7 +1211,12 @@
+         self.namespace_state.get().reset();
+         self.strict_mode = true;
+         self.is_module = true;
++        let old_hoisted = self.hoisted.take();
++        if !self.config.handle_types {
++            self.hoisted = Some(Default::default());
++        }
+         module.visit_mut_children_with(self);
++        self.hoisted = old_hoisted;
+         if self.namespace_state.get().needs_lookup() {
+             typescript::resolve(
+                 module,
+@@ -1206,6 +1240,10 @@
+                 in_catch_body: false,
+                 catch_param_decls: Default::default(),
+                 excluded_from_catch: Default::default(),
++                unresolved: false,
++                modified: false,
++                catch_body_pats: false,
++                catch_params_fixed: false,
+             };
+             stmts.visit_mut_with(&mut hoister)
+         }
+@@ -1283,7 +1321,12 @@
+             .first()
+             .map(|stmt| stmt.is_use_strict())
+             .unwrap_or(false);
++        let old_hoisted = self.hoisted.take();
++        if !self.config.handle_types {
++            self.hoisted = Some(Default::default());
++        }
+         script.visit_mut_children_with(self);
++        self.hoisted = old_hoisted;
+         if self.namespace_state.get().needs_lookup() {
+             typescript::resolve(
+                 script,
+@@ -1317,6 +1360,10 @@
+                 in_catch_body: false,
+                 catch_param_decls: Default::default(),
+                 excluded_from_catch: Default::default(),
++                unresolved: false,
++                modified: false,
++                catch_body_pats: false,
++                catch_params_fixed: false,
+             };
+             stmts.visit_mut_with(&mut hoister)
+         }
+@@ -1799,11 +1846,103 @@
+ 
+     excluded_from_catch: FxHashSet<Atom>,
+     catch_param_decls: FxHashSet<Atom>,
++
++    /// taintflow-rs patch: this walk left an identifier unresolved (see
++    /// [HoistedBlocks]).
++    unresolved: bool,
++    /// taintflow-rs patch: this walk resolved an identifier (debug check of
++    /// [HoistedBlocks]).
++    modified: bool,
++    /// taintflow-rs patch: the current catch body has binding patterns.
++    catch_body_pats: bool,
++    /// taintflow-rs patch: visiting the parameter of a catch clause whose
++    /// body has no binding patterns, so `excluded_from_catch` is empty and
++    /// a parameter skipped below is skipped by every walk; it does not
++    /// count as unresolved.
++    catch_params_fixed: bool,
+ }
+ 
+ impl Hoister<'_, '_> {
+     fn add_pat_id(&mut self, id: &mut BindingIdent) {
+         if self.in_catch_body {
++            self.catch_body_pats = true;
++        }
++        let fixed = self.catch_params_fixed
++            && !self.in_catch_body
++            && self.catch_param_decls.contains(&id.sym)
++            && !self.excluded_from_catch.contains(&id.sym);
++        let was_empty = id.ctxt == SyntaxContext::empty();
++        self.add_pat_id_inner(id);
++        if id.ctxt == SyntaxContext::empty() {
++            if !fixed {
++                self.unresolved = true;
++            }
++        } else if was_empty {
++            self.modified = true;
++        }
++    }
++
++    /// taintflow-rs patch: walks `n` (a nested block or switch, `key` its
++    /// address) with `walk`, or skips it if an earlier walk resolved
++    /// everything in it (see [HoistedBlocks]).
++    fn walk_nested<N>(&mut self, n: &mut N, walk: impl FnOnce(&mut Self, &mut N)) {
++        let key = n as *const N as usize;
++        let Some(hoisted) = self.resolver.hoisted.clone() else {
++            return walk(self, n);
++        };
++        if !self.in_catch_body && hoisted.borrow().contains(&key) {
++            // Debug builds check that the skipped walk would have done
++            // nothing: it resolves no identifier and leaves none unresolved.
++            #[cfg(debug_assertions)]
++            {
++                let (old_unresolved, old_modified) = (self.unresolved, self.modified);
++                self.unresolved = false;
++                self.modified = false;
++                walk(self, n);
++                assert!(!self.unresolved && !self.modified, "skipped hoisting walk was not a no-op");
++                self.unresolved = old_unresolved;
++                self.modified = old_modified;
++            }
++            return;
++        }
++        let old_unresolved = self.unresolved;
++        self.unresolved = false;
++        walk(self, n);
++        if !self.unresolved {
++            hoisted.borrow_mut().insert(key);
++        }
++        self.unresolved |= old_unresolved;
++    }
++
++    fn fn_decl(&mut self, node: &mut FnDecl) {
++        if node.declare && !self.resolver.config.handle_types {
++            return;
++        }
++
++        if self.catch_param_decls.contains(&node.ident.sym) {
++            return;
++        }
++
++        if self.in_block {
++            // function declaration is block scoped in strict mode
++            if self.resolver.strict_mode {
++                return;
++            }
++            // If we are in nested block, and variable named `foo` is lexically
++            // declared or a parameter, we should ignore function foo while
++            // handling upper scopes.
++            if let Some(DeclKind::Lexical | DeclKind::Param) =
++                self.resolver.current.is_declared(&node.ident.sym)
++            {
++                return;
++            }
++        }
++
++        self.resolver.modify(&mut node.ident, DeclKind::Function);
++    }
++
++    fn add_pat_id_inner(&mut self, id: &mut BindingIdent) {
++        if self.in_catch_body {
+             // If we have a binding, it's different variable.
+             if self.resolver.scope_for_ref_inner(&id.sym, true).is_some()
+                 && self.catch_param_decls.contains(&id.sym)
+@@ -1840,7 +1979,7 @@
+     fn visit_mut_block_stmt(&mut self, n: &mut BlockStmt) {
+         let old_in_block = self.in_block;
+         self.in_block = true;
+-        n.visit_mut_children_with(self);
++        self.walk_nested(n, |h, n| n.visit_mut_children_with(h));
+         self.in_block = old_in_block;
+     }
+ 
+@@ -1892,7 +2031,12 @@
+             .extend(params.into_iter().map(|v| v.0));
+ 
+         self.in_catch_body = true;
++        let old_body_pats = std::mem::take(&mut self.catch_body_pats);
+         c.body.visit_mut_with(self);
++        let body_pats = self.catch_body_pats;
++        self.catch_body_pats = old_body_pats || body_pats;
++        let old_params_fixed = self.catch_params_fixed;
++        self.catch_params_fixed = !body_pats;
+ 
+         // let mut excluded = find_ids::<_, Id>(&c.body);
+ 
+@@ -1905,6 +2049,7 @@
+ 
+         self.in_catch_body = false;
+         c.param.visit_mut_with(self);
++        self.catch_params_fixed = old_params_fixed;
+ 
+         self.catch_param_decls = orig;
+ 
+@@ -1936,6 +2081,14 @@
+     fn visit_mut_decl(&mut self, decl: &mut Decl) {
+         decl.visit_mut_children_with(self);
+ 
++        if matches!(
++            decl,
++            Decl::TsInterface(..) | Decl::TsTypeAlias(..) | Decl::TsEnum(..) | Decl::TsModule(..)
++        ) {
++            // taintflow-rs patch: never skip a walk over these.
++            self.unresolved = true;
++        }
++
+         match decl {
+             Decl::TsInterface(i) if self.resolver.config.handle_types => {
+                 if self.in_block {
+@@ -2003,32 +2156,16 @@
+     fn visit_mut_expr(&mut self, _: &mut Expr) {}
+ 
+     fn visit_mut_fn_decl(&mut self, node: &mut FnDecl) {
+-        if node.declare && !self.resolver.config.handle_types {
+-            return;
+-        }
+-
+-        if self.catch_param_decls.contains(&node.ident.sym) {
+-            return;
++        let was_empty = node.ident.ctxt == SyntaxContext::empty();
++        self.fn_decl(node);
++        if node.ident.ctxt == SyntaxContext::empty() {
++            self.unresolved = true;
++        } else if was_empty {
++            self.modified = true;
+         }
+-
+-        if self.in_block {
+-            // function declaration is block scoped in strict mode
+-            if self.resolver.strict_mode {
+-                return;
+-            }
+-            // If we are in nested block, and variable named `foo` is lexically
+-            // declared or a parameter, we should ignore function foo while
+-            // handling upper scopes.
+-            if let Some(DeclKind::Lexical | DeclKind::Param) =
+-                self.resolver.current.is_declared(&node.ident.sym)
+-            {
+-                return;
+-            }
+-        }
+-
+-        self.resolver.modify(&mut node.ident, DeclKind::Function);
+     }
+ 
++
+     #[inline]
+     fn visit_mut_function(&mut self, _: &mut Function) {}
+ 
+@@ -2092,7 +2229,7 @@
+ 
+         let old_in_block = self.in_block;
+         self.in_block = true;
+-        s.cases.visit_mut_with(self);
++        self.walk_nested(&mut s.cases, |h, cases| cases.visit_mut_with(h));
+         self.in_block = old_in_block;
+     }
+ 

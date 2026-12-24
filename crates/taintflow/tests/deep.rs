@@ -1,4 +1,4 @@
-use taintflow::{transform, Error, Lowering, Options, SourceType, MAX_NESTING};
+use taintflow::{transform, Error, Lowering, Options, SourceType, MAX_NESTING, MAX_STATEMENT_NESTING};
 
 fn opts(lowering: Lowering) -> Options {
     let mut o = Options::new(SourceType::Script, "u.js");
@@ -115,8 +115,8 @@ fn rep(s: &str, n: usize) -> String {
 
 /// The deepest accepted `n` of `make(n)`, by bisection (acceptance is
 /// monotonic in `n`), checking that `n + 1` is refused.
-fn deepest_accepted(make: impl Fn(usize) -> String, o: &Options) -> usize {
-    let (mut ok, mut bad) = (0, MAX_NESTING as usize + 64);
+fn deepest_accepted(make: impl Fn(usize) -> String, limit: u32, o: &Options) -> usize {
+    let (mut ok, mut bad) = (0, limit as usize + 64);
     assert!(too_deep(transform(&make(bad), o)));
     while bad - ok > 1 {
         let mid = (ok + bad) / 2;
@@ -131,25 +131,55 @@ fn deepest_accepted(make: impl Fn(usize) -> String, o: &Options) -> usize {
     ok
 }
 
-/// The limit is 10 000 levels: more than Babel handles (300–2 500), few
-/// enough to bound the time of shapes SWC handles in quadratic time. Just
+/// The limit is 10 000 levels: more than Babel handles (300–2 500). Just
 /// under it is accepted, just over it refused.
 #[test] fn limit_boundaries() {
     assert_eq!(MAX_NESTING, 10_000);
     let o = opts(Lowering::Es5);
     type Make = fn(usize) -> String;
-    let shapes: [(&str, Make, usize); 6] = [
+    let shapes: [(&str, Make, usize); 4] = [
         ("a+", |n| format!("x={}1;", rep("a+", n)), 1),
-        ("blocks", |n| format!("{}x;{}", rep("{", n), rep("}", n)), 1),
-        ("if", |n| format!("{}x;", rep("if(a)", n)), 1),
         ("else if", |n| format!("if(a)x;{}", rep("else if(a)x;", n)), 1),
-        ("for in", |n| format!("{}x;", rep("for (a in b) ", n)), 1),
+        ("unary", |n| format!("x={}a;", rep("!", n)), 1),
         ("parentheses", |n| format!("x={}1{};", rep("(", n), rep(")", n)), 4),
     ];
     for (name, make, cost) in shapes {
-        let n = deepest_accepted(make, &o);
+        let n = deepest_accepted(make, MAX_NESTING, &o);
         eprintln!("{name}: deepest accepted {n}");
         let levels = n * cost;
         assert!(levels <= MAX_NESTING as usize && levels + 8 * cost > MAX_NESTING as usize, "{name}: {n}");
     }
+}
+
+/// Statements (and functions, whose bodies are statements) have a lower
+/// limit of their own, 2 500 levels (Babel's own ceiling is about there):
+/// nested statements take quadratic time in some SWC passes. Just under it is accepted, just over it refused.
+#[test] fn statement_limit_boundaries() {
+    assert_eq!(MAX_STATEMENT_NESTING, 2_500);
+    let o = opts(Lowering::Es5);
+    type Make = fn(usize) -> String;
+    let shapes: [(&str, Make, usize); 7] = [
+        ("blocks", |n| format!("{}x;{}", rep("{", n), rep("}", n)), 1),
+        ("if", |n| format!("{}x;", rep("if(a)", n)), 1),
+        ("for in", |n| format!("{}x;", rep("for (a in b) ", n)), 1),
+        ("for of", |n| format!("{}x;", rep("for (const a of b) ", n)), 1),
+        ("for of {}", |n| format!("{}x;{}", rep("for (const a of b) {", n), rep("}", n)), 2),
+        ("try", |n| format!("{}x;{}", rep("try{", n), rep("}catch(e){}", n)), 1),
+        ("functions", |n| format!("{}x;{}", rep("function f(){", n), rep("}", n)), 1),
+    ];
+    for (name, make, cost) in shapes {
+        // Lowered `for…of` is slow in debug builds, whose debug assertions
+        // re-run the upstream (quadratic) searches.
+        if cfg!(debug_assertions) && name.starts_with("for of") {
+            continue;
+        }
+        let n = deepest_accepted(make, MAX_STATEMENT_NESTING, &o);
+        eprintln!("{name}: deepest accepted {n}");
+        let levels = n * cost;
+        let max = MAX_STATEMENT_NESTING as usize;
+        assert!(levels <= max && levels + 4 * cost > max, "{name}: {n}");
+    }
+    // Statement nesting inside an expression counts too.
+    let s = format!("x=function(){{{}}}", rep("{", MAX_STATEMENT_NESTING as usize));
+    assert!(too_deep(transform(&s, &o)));
 }

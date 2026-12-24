@@ -18,13 +18,17 @@ swc_ecma_preset_env = "=69.0.4"
 lto = "fat"
 codegen-units = 1
 
-# swc_ecma_transforms_base 52.0.4 (the version swc_core =86.0.2 pins) with one
+# swc_ecma_transforms_base 52.0.4 (the version swc_core =86.0.2 pins) with a
 # patch: the renamer's normal-mode clash test (`Scope::can_rename_normal`) is
 # indexed instead of quadratic — same result, ~half of the time on big
-# minified bundles (docs/perf.md). Must be re-applied when swc_core is updated.
+# minified bundles (docs/perf.md) — and the resolver no longer revisits nested
+# class heritages and blocks. Must be re-applied when swc_core is updated.
 [patch.crates-io]
 swc_ecma_transforms_base = { path = "vendor/swc_ecma_transforms_base" }
 # swc_ecma_parser 48.1.1 with a nesting limit (`Parser::set_max_nesting`), so
 # that deeply nested input fails with an error instead of overflowing the
 # stack (vendor/README.md).
 swc_ecma_parser = { path = "vendor/swc_ecma_parser" }
+# swc_ecma_compat_es2015 58.0.1: block scoping's conflict analysis no longer
+# cubic in the nesting depth (vendor/README.md).
+swc_ecma_compat_es2015 = { path = "vendor/swc_ecma_compat_es2015" }

@@ -1616,8 +1616,6 @@ dependencies = [
 [[package]]
 name = "swc_ecma_compat_es2015"
 version = "58.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeeefa02e2df7dc26246bca8a16f89aae6d63d15f0c068a4eacc3e45b225cf2a"
 dependencies = [
  "arrayvec",
  "indexmap",

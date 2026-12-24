@@ -1,0 +1,17 @@
+[package]
+name = "taintflow-prof"
+edition.workspace = true
+license = "MIT"
+version.workspace = true
+publish = false
+
+# Profiling tool: per-stage timings + SIGPROF sampling (pprof; Linux perf is not
+# required) with an inferno flamegraph. Not part of the product.
+[[bin]]
+name = "taintflow-prof"
+path = "src/main.rs"
+
+[dependencies]
+taintflow = { path = "../taintflow", features = ["stage-timings"] }
+mimalloc = "0.1"
+pprof = { version = "0.15", features = ["flamegraph"] }

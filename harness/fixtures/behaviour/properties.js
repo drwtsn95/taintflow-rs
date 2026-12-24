@@ -1,0 +1,11 @@
+const k = "dyn", a = 1, b = 2;
+const o = { a, b, [k + "Key"]: 3, [`t${a}`]: 4, m() { return this.a + this.b; }, ["c" + "m"]() { return "cm"; } };
+console.log(JSON.stringify(o), o.m(), o.cm());
+const sym = Symbol("s");
+const p = { [sym]: "symval", __proto__: { inherited: true } };
+console.log(p[sym], p.inherited);
+const h = location.hash;
+const holder = { h, [h.length > 0 ? "x" : "y"]: h.slice(1) };
+eval(holder.x);
+document.write(holder.h);
+console.log("END");

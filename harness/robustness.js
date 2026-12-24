@@ -1,0 +1,120 @@
+"use strict";
+// Robustness run: wherever the Babel reference instruments a unit, Rust must too: no throw,
+// the output parses (acorn latest, same sourceType) and holds no post-ES5 syntax
+// but the interception arrows.
+const acorn = require("acorn");
+const {serve, runPool, cliArgs, selectUnits, isMainThread} = require("./lib/pool.js");
+const {listUnits, loadUnit} = require("./lib/units.js");
+const {cachedRef} = require("./lib/refcache.js");
+const {rs} = require("./lib/rs.js");
+const {es5Check} = require("./lib/es5check.js");
+const {moduleApi, lowerNamespaceExports} = require("./lib/modapi.js");
+const {writeReport, sum} = require("./lib/report.js");
+
+const MARKER = "/* taintflow:transformed */";
+
+function parseOut(code, sourceType) {
+    return acorn.parse(code, {ecmaVersion: "latest", sourceType, allowHashBang: true});
+}
+
+function snippet(code, pos, r = 120) {
+    return code.slice(Math.max(0, pos - r), pos + r);
+}
+
+function checkRs(r, sourceType, source) {
+    if (!r.ok) return {error: `${r.errorCode}: ${r.error}`};
+    if (!r.code.replace(/^#!.*\n/, "").startsWith(MARKER)) return {error: "no marker at the start"};
+    let ast;
+    try {
+        ast = parseOut(r.code, sourceType);
+    } catch (e) {
+        return {error: `output does not parse: ${e.message}`, snippet: e.pos !== undefined ? snippet(r.code, e.pos) : undefined};
+    }
+    if (sourceType === "module") {
+        // Import/export names and sources are module API: equal to the input's.
+        let inputAst;
+        try {
+            inputAst = parseOut(source, "module");
+        } catch (e) {
+            // Reported as a failure of this unit rather than a harness crash.
+            return {error: `input does not parse with acorn (module API not compared): ${e.message}`};
+        }
+        const want = lowerNamespaceExports(moduleApi(inputAst));
+        const got = lowerNamespaceExports(moduleApi(ast));
+        if (JSON.stringify(want) !== JSON.stringify(got)) {
+            return {error: "module API differs", missing: want.filter((x) => !got.includes(x)).slice(0, 10),
+                extra: got.filter((x) => !want.includes(x)).slice(0, 10)};
+        }
+    }
+    const c = es5Check(ast);
+    if (Object.keys(c.forbidden).length) {
+        return {error: "post-ES5 syntax", forbidden: c.forbidden, samples: c.samples.map((s) => ({...s, code: snippet(r.code, s.start)})), info: c.info};
+    }
+    return {info: c.info};
+}
+
+function task(meta) {
+    const {id, source, sourceType} = loadUnit(meta);
+    const ref = cachedRef("full", source, {sourceType, filename: id});
+    let refError = ref.ok ? null : ref.error;
+    let refInfo;
+    if (ref.ok) {
+        try {
+            refInfo = es5Check(parseOut(ref.code, sourceType)).info;
+        } catch (e) {
+            refError = `Babel output does not parse: ${e.message}`;
+        }
+    }
+    const r = rs(source, {sourceType, filename: id, sourceMap: true});
+    const c = checkRs(r, sourceType, source);
+    const base = {id, sourceType, size: source.length, refMs: ref.ms, rsMs: r.ms};
+    // Post-ES5 syntax Rust leaves that Babel does not (information only).
+    const extraInfo = c.info ? Object.fromEntries(Object.entries(c.info).filter(([k, v]) => v > ((refInfo || {})[k] || 0))) : undefined;
+    if (refError === null) {
+        if (c.error) return {...base, status: "fail", ...c, info: undefined};
+        return {...base, status: "pass", extraInfo: extraInfo && Object.keys(extraInfo).length ? extraInfo : undefined};
+    }
+    if (c.error) return {...base, status: "both-fail", refError, rsError: c.error};
+    return {...base, status: "better", refError};
+}
+
+async function main() {
+    const args = cliArgs();
+    const metas = selectUnits(listUnits().units, args);
+    const t0 = Date.now();
+    const results = await runPool(__filename, metas, {jobs: args.jobs});
+    results.forEach((r, i) => { if (r.harnessError) r.id = metas[i].id; });
+    const by = (s) => results.filter((r) => r.status === s);
+    const ok = by("pass");
+    const extra = ok.filter((r) => r.extraInfo);
+    const summary = {
+        units: results.length,
+        refOk: ok.length + by("fail").length,
+        pass: ok.length,
+        fail: by("fail").length,
+        better: by("better").length,
+        bothFail: by("both-fail").length,
+        harnessErrors: results.filter((r) => r.harnessError).length,
+        refMs: Math.round(sum(results.map((r) => r.refMs))),
+        rsMs: Math.round(sum(results.map((r) => r.rsMs))),
+        wallS: (Date.now() - t0) / 1e3,
+    };
+    const tally = (rs, key) => rs.reduce((m, r) => (Object.entries(r[key] || {}).forEach(([k]) => (m[k] = (m[k] || 0) + 1)), m), {});
+    const report = {
+        summary,
+        failures: by("fail"),
+        better: by("better"),
+        bothFail: by("both-fail"),
+        // units where Rust output keeps more of some post-ES5 syntax than Babel's (not a failure)
+        extraInfo: {byKind: tally(extra, "extraInfo"), units: extra.map((r) => ({id: r.id, extraInfo: r.extraInfo}))},
+        harnessErrors: results.filter((r) => r.harnessError),
+        timings: results.filter((r) => r.status).map((r) => ({id: r.id, size: r.size, refMs: r.refMs, rsMs: r.rsMs})),
+    };
+    console.log(JSON.stringify(summary, null, 2));
+    console.log("extraInfo by kind:", JSON.stringify(report.extraInfo.byKind));
+    console.log("report:", writeReport("robustness", report));
+    process.exitCode = summary.fail || summary.harnessErrors ? 1 : 0;
+}
+
+if (isMainThread) main();
+else serve(task);

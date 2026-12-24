@@ -1,0 +1,51 @@
+"use strict";
+// Babel reference pipeline: @babel/preset-env {modules:false}, then the taintflow babel plugin
+// with the assignment transform; the reference does not wrap in try/catch.
+const babel = require("@babel/core");
+const tfPlugin = require("@taintflow/babel-plugin-transform").default;
+const assignmentsPlugin = require("./plugin-transform-assignments.js").default;
+
+function refTransform(source, {sourceType, filename}) {
+    const es5 = babel.transformSync(source, {
+        filename,
+        sourceMaps: false,
+        sourceType,
+        compact: true,
+        minified: true,
+        babelrc: false,
+        configFile: false,
+        presets: [[require.resolve("@babel/preset-env"), {modules: false}]],
+        cwd: __dirname,
+        code: false,
+        ast: true,
+    });
+    if (!es5 || !es5.ast) throw new Error("AST after ES5 transpilation is null or undefined");
+    const result = babel.transformFromAstSync(es5.ast, undefined, {
+        plugins: [assignmentsPlugin, tfPlugin],
+        filename,
+        sourceMaps: true,
+        sourceType,
+        compact: true,
+        minified: true,
+        babelrc: false,
+        configFile: false,
+        cloneInputAst: false,
+    });
+    if (typeof result?.code !== "string") throw new Error("non-string code in transformFromAstSync result");
+    return {code: result.code, map: result.map};
+}
+
+function refTaintOnly(source, {sourceType}) {
+    const result = babel.transformSync(source, {
+        plugins: [assignmentsPlugin, tfPlugin],
+        sourceType,
+        compact: true,
+        minified: true,
+        babelrc: false,
+        configFile: false,
+    });
+    if (typeof result?.code !== "string") throw new Error("non-string code in transformSync result");
+    return {code: result.code};
+}
+
+module.exports = {refTransform, refTaintOnly};

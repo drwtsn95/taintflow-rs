@@ -29,6 +29,12 @@ export interface TransformOptions {
    * a class constructor). `scriptId`: 1 to 64 of `[A-Za-z0-9_-]`.
    */
   sourceMarkers?: { scriptId: string };
+  /**
+   * Coercion methods: the results of `toString`, `valueOf`, `toJSON` and
+   * `[Symbol.toPrimitive]` methods of the source go through
+   * `<runtimeName>.coercionResult(…)` (not instrumented). Default false.
+   */
+  coercionMethods?: boolean;
 
   // Post-pass options.
 

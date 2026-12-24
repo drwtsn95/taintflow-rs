@@ -7,6 +7,7 @@ use swc_core::common::sync::Lrc;
 use swc_core::common::{FileName, Globals, Mark, SourceMap, GLOBALS};
 use swc_core::ecma::transforms::base::{fixer::fixer, resolver};
 
+mod coerce;
 mod emit;
 mod lower;
 mod markers;
@@ -80,6 +81,15 @@ pub struct Options {
     /// without a constructor gets the default one written out). `None`: no
     /// markers, the output carries no comment but the transformation marker.
     pub source_markers: Option<SourceMarkers>,
+    /// Coercion methods: in every function that is the value of a key
+    /// `toString`, `valueOf`, `toJSON` or `[Symbol.toPrimitive]` (object
+    /// method or property, class method or property, right side of `=` to
+    /// such a member; not getters or setters), each `return e` of its own
+    /// body becomes `return rt.coercionResult(e)`, and the expression body of
+    /// an arrow `rt.coercionResult(e)`, with `rt` the runtime name. Those
+    /// calls are not instrumented. Not applied to a program that is already
+    /// transformed.
+    pub coercion_methods: bool,
 
     // Post-pass options.
 
@@ -117,6 +127,7 @@ impl Options {
             // Lowering options.
             // Pre-pass options.
             source_markers: None,
+            coercion_methods: false,
             // Post-pass options.
             // Source options.
         }
@@ -171,7 +182,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (the `serve` handshake of the CLI): source types, `source-map`,
 /// `wrap-try-catch`, `output-limit` (`max_output_bytes`/`_ratio`), then one
 /// entry per option (`runtime-name`: [`Options::runtime_name`],
-/// `source-markers`: [`Options::source_markers`]).
+/// `source-markers`: [`Options::source_markers`], `coercion-methods`:
+/// [`Options::coercion_methods`]).
 pub const FEATURES: &[&str] = &[
     "script",
     "module",
@@ -183,6 +195,7 @@ pub const FEATURES: &[&str] = &[
     // Lowering options.
     // Pre-pass options.
     "source-markers",
+    "coercion-methods",
     // Post-pass options.
     // Source options.
 ];
@@ -239,10 +252,12 @@ fn output_limit(opts: &Options, source_len: usize) -> Result<emit::Limit, Error>
 /// The configuration of the taint pass for `opts`.
 fn taint_config(opts: &Options) -> Result<taintflow_transform::TaintConfig, Error> {
     // Instrumentation options.
-    let config = match &opts.runtime_name {
+    let mut config = match &opts.runtime_name {
         Some(name) => taintflow_transform::TaintConfig::with_runtime_name(name).map_err(Error::Transform)?,
         None => taintflow_transform::TaintConfig::default(),
     };
+    // Pre-pass options.
+    config.skip_coercion_results = opts.coercion_methods;
     Ok(config)
 }
 
@@ -294,6 +309,11 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
             });
         }
         drop(input_comments);
+        // Coercion methods: skipped when already transformed.
+        if opts.coercion_methods && !transformed {
+            let runtime = opts.runtime_name.as_deref().unwrap_or(taintflow_transform::RUNTIME);
+            stage("coercion", || coerce::pre_pass(&mut program, runtime, markers.as_mut()));
+        }
 
         // Comments created by the passes (`/*#__PURE__*/`, the marker added by
         // `taint_pass`) are not printed: the output carries no comment but the

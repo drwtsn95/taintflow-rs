@@ -79,6 +79,9 @@ struct Marker {
     func: Option<BytePos>,
     /// An arrow with an expression body.
     expr: bool,
+    /// Its expression went into a call (`coercionResult(e)`): the marker
+    /// goes before `e`, inside the call.
+    coerced: bool,
     /// `first` tags a `void 0` put into an empty constructor body (class
     /// lowering builds a new function for the constructor, and only the
     /// statements carry over); removed again by `place`.
@@ -239,6 +242,14 @@ impl Markers {
         Some(new)
     }
 
+    /// The arrow tagged `func` (an expression body) had its expression
+    /// wrapped in a call by a later pre-pass.
+    pub(crate) fn coerced(&mut self, func: BytePos) {
+        if let Some(&i) = self.by_func.get(&func) {
+            self.list[i].coerced = self.list[i].expr;
+        }
+    }
+
     /// The markers as a comment store for the codegen.
     pub(crate) fn comments(&self) -> SingleThreadedComments {
         let comments = SingleThreadedComments::default();
@@ -388,7 +399,7 @@ struct Pre<'a> {
 impl Pre<'_> {
     fn push(&mut self, lo: BytePos, hi: BytePos) -> usize {
         self.ranges.push((lo, hi));
-        self.m.list.push(Marker { text: String::new(), block: None, first: None, func: None, expr: false, placeholder: false, placed: false, anchor: None });
+        self.m.list.push(Marker { text: String::new(), block: None, first: None, func: None, expr: false, coerced: false, placeholder: false, placed: false, anchor: None });
         self.m.list.len() - 1
     }
 
@@ -624,7 +635,7 @@ impl Markers {
     fn place_body(&mut self, func: BytePos, body: &mut FunctionBody) {
         let Some(i) = self.find(func, body) else { return };
         self.claim(i);
-        let (block, mut first, expr) = (self.list[i].block, self.list[i].first, self.list[i].expr);
+        let (block, mut first, expr, coerced) = (self.list[i].block, self.list[i].first, self.list[i].expr, self.list[i].coerced);
         if self.list[i].placeholder {
             if let Some(k) = body.stmts.iter().position(|s| stmt_span(s).map(|s| s.lo) == first) {
                 body.stmts.remove(k);
@@ -646,8 +657,9 @@ impl Markers {
                 // The lowered arrow `function(){return e}`: before `e`. Not
                 // before an assignment, which the codegen would parenthesize.
                 let returned = match s {
-                    Stmt::Return(ReturnStmt { arg: Some(arg), .. }) if expr && !matches!(&**arg, Expr::Assign(_)) => {
-                        expr_span_mut(arg)
+                    Stmt::Return(ReturnStmt { arg: Some(arg), .. }) if expr => {
+                        let arg = if coerced { call_arg_mut(arg) } else { Some(&mut **arg) };
+                        arg.filter(|e| coerced || !matches!(e, Expr::Assign(_))).and_then(expr_span_mut)
                     }
                     _ => None,
                 };
@@ -670,7 +682,8 @@ impl Markers {
             return;
         }
         self.claim(i);
-        self.list[i].anchor = expr_span_mut(e).and_then(|span| self.retag(span));
+        let e = if self.list[i].coerced { call_arg_mut(e) } else { Some(e) };
+        self.list[i].anchor = e.and_then(expr_span_mut).and_then(|span| self.retag(span));
     }
 }
 
@@ -788,6 +801,18 @@ fn expr_span_mut(e: &mut Expr) -> Option<&mut Span> {
         Expr::PrivateName(n) => &mut n.span,
         _ => return None,
     })
+}
+
+/// The argument of the call `e` (`f(arg)`), the expression a pre-pass
+/// wrapped.
+fn call_arg_mut(e: &mut Expr) -> Option<&mut Expr> {
+    match e {
+        Expr::Call(CallExpr { args, .. }) => match args.as_mut_slice() {
+            [ExprOrSpread { spread: None, expr }] => Some(&mut **expr),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Where the codegen prints the leading comments of `s`: its own span,

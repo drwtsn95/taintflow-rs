@@ -167,11 +167,12 @@ use a 4 GiB stack: the costliest shape there is 34 KiB per level (async function
 the same shapes on Node's default stack (`a+` 511, parentheses 831, `if` 2047).
 
 Not stack, but time: SWC handles some nestings in superlinear time (pre-existing,
-not changed here): `class extends class extends …` is exponential in the resolver
-(the heritage of a class expression is visited twice per level: 26 levels 4 s),
-nested `for…of` about cubic (1024 levels 90 s), nested `if (a) {…}` blocks about
-n^2.6. Real code does not nest these that deep; a hostile page can make one
-transform slow but not crash it.
+not changed here): nested `for…of` about cubic (1024 levels 90 s), nested
+`if (a) {…}` blocks about n^2.6. Real code does not nest these that deep; a hostile
+page can make one transform slow but not crash it. `class extends class extends …`
+was exponential in the resolver (the heritage of a class expression was visited
+twice per level: 24 levels 1.5 s); the vendored resolver visits it once (200
+levels: 25 ms).
 
 Overhead (bench, limit build vs the previous one, six alternating pairs): bundle-5mb 2.23–2.45 s vs 2.26–2.34 s, no
 difference beyond noise (measurements are noisy to a few percent); new-function-10k 493–579 ms vs 544–637 ms (mean 543 → 585 ms,

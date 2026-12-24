@@ -7,9 +7,10 @@ The vendored swc crates are Apache-2.0 by their authors (the swc project) and ar
 Upstream: crates.io `swc_ecma_transforms_base` **52.0.4**, the exact version that
 `swc_core = "=86.0.2"` depends on. It is wired in with `[patch.crates-io]` in the
 root `Cargo.toml`. The crate is unchanged apart from
-`swc_ecma_transforms_base.patch` (two files under `src/rename/analyzer/`).
+`swc_ecma_transforms_base.patch` (two files under `src/rename/analyzer/`, and
+`src/resolver/mod.rs`).
 
-What the patch does: in the renamer's normal (non-mangle) mode,
+What the patch does, part 1 (renamer): in the renamer's normal (non-mangle) mode,
 `Scope::can_rename` scans every binding already given the candidate name
 anywhere in the program. That is quadratic in minified code, where thousands
 of parameters are called `e`/`t`/`n`. On `perf/bundle-5mb` it took 48 % of
@@ -18,6 +19,15 @@ index of the already-assigned ids in `data.all`. The index is built lazily,
 once a name has more than 32 holders. A `debug_assert` checks every answer
 against the original scan, and debug test builds run it. `ReverseMap::flat_len`
 supports it. Mangle mode is untouched. See `docs/perf.md`.
+
+Part 2 (resolver): `Resolver::visit_mut_class_expr` resolves the super class in
+the enclosing scope and then calls `visit_mut_class` in the class's own scope,
+which visits the super class a second time. The second visit finds only
+identifiers that are already resolved and changes nothing, but it recurses
+into nested class expressions, which do the same: `class extends class extends
+…` took time exponential in the depth (24 levels: 1.5 s). The patch takes the
+super class out of the class for the duration of the inner visit and puts it
+back. Verified byte-identical on a sample of corpus files with `class … extends`.
 
 Verified: Rust output (code + map) is byte-identical with and without the
 patch on every unit of the benchmark corpus.
@@ -28,9 +38,10 @@ patch on every unit of the benchmark corpus.
    `cargo update -p swc_core`. Then look up the `swc_ecma_transforms_base`
    version in `Cargo.lock`. If you temporarily remove `[patch.crates-io]`
    first, the lockfile shows the registry version.
-2. If that version already contains an equivalent fix (look for
-   `can_rename` in `src/rename/analyzer/scope.rs`), delete this directory and
-   the `[patch.crates-io]` entry.
+2. If that version already contains equivalent fixes (look for
+   `can_rename` in `src/rename/analyzer/scope.rs` and `visit_mut_class_expr`
+   in `src/resolver/mod.rs`), delete this directory and the
+   `[patch.crates-io]` entry. If only one is fixed, drop that part of the patch.
 3. Otherwise copy the new version's crate from `~/.cargo/registry/src/*/` to
    `vendor/swc_ecma_transforms_base`, drop `.cargo-ok`,
    `.cargo_vcs_info.json` and `Cargo.lock`, and apply the patch:

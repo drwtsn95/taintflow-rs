@@ -99,3 +99,25 @@ diff -ruN a/src/rename/analyzer/scope.rs b/src/rename/analyzer/scope.rs
      fn can_rename(&self, id: &Id, symbol: &Atom, reverse: &ReverseMap) -> bool {
          // We can optimize this
          // We only need to check the current scope and parents (ignoring `a`
+diff -ruN a/src/resolver/mod.rs b/src/resolver/mod.rs
+--- a/src/resolver/mod.rs	2026-12-24 11:21:11.451869851 +0000
++++ b/src/resolver/mod.rs	2026-12-24 11:21:11.489118774 +0000
+@@ -774,6 +774,10 @@
+ 
+         n.class.super_class.visit_mut_with(self);
+ 
++        // taintflow-rs patch: without this, `visit_mut_class` visits the
++        // already resolved super class again, so each level visits it twice:
++        // exponential in `class extends class extends …`.
++        let super_class = n.class.super_class.take();
+         self.with_child(ScopeKind::Fn, |child| {
+             child.ident_type = IdentType::Binding;
+             n.ident.visit_mut_with(child);
+@@ -781,6 +785,7 @@
+ 
+             n.class.visit_mut_with(child);
+         });
++        n.class.super_class = super_class;
+     }
+ 
+     fn visit_mut_class_method(&mut self, m: &mut ClassMethod) {

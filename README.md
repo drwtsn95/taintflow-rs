@@ -158,7 +158,9 @@ Details and numbers: [docs/perf.md](docs/perf.md).
 ## Vendored swc patches
 
 `swc_ecma_transforms_base` 52.0.4 is vendored with a patch that replaces a quadratic
-name-clash scan in the renamer with a per-scope index. Output is byte-identical.
+name-clash scan in the renamer with a per-scope index, and stops the resolver from
+visiting a class expression's super class twice (exponential in nested `class extends`).
+Output is byte-identical.
 `swc_ecma_parser` 48.1.1 is vendored with the nesting limit described above; accepted
 input parses exactly as before. See [vendor/README.md](vendor/README.md).
 

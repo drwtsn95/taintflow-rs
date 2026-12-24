@@ -774,6 +774,10 @@ impl VisitMut for Resolver<'_> {
 
         n.class.super_class.visit_mut_with(self);
 
+        // taintflow-rs patch: without this, `visit_mut_class` visits the
+        // already resolved super class again, so each level visits it twice:
+        // exponential in `class extends class extends …`.
+        let super_class = n.class.super_class.take();
         self.with_child(ScopeKind::Fn, |child| {
             child.ident_type = IdentType::Binding;
             n.ident.visit_mut_with(child);
@@ -781,6 +785,7 @@ impl VisitMut for Resolver<'_> {
 
             n.class.visit_mut_with(child);
         });
+        n.class.super_class = super_class;
     }
 
     fn visit_mut_class_method(&mut self, m: &mut ClassMethod) {

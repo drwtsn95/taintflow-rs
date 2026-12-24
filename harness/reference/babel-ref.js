@@ -25,7 +25,7 @@ function refTransform(source, {sourceType, filename, options}) {
     });
     if (!es5 || !es5.ast) throw new Error("AST after ES5 transpilation is null or undefined");
     const result = babel.transformFromAstSync(es5.ast, undefined, {
-        plugins: [assignmentsPlugin, p.taintflow],
+        plugins: [assignmentsPlugin, p.taintflowItem(source, sourceType)],
         filename,
         sourceMaps: true,
         sourceType,
@@ -42,7 +42,7 @@ function refTransform(source, {sourceType, filename, options}) {
 function refTaintOnly(source, {sourceType, options}) {
     const p = pipelineFor(options);
     const result = babel.transformSync(source, {
-        plugins: [assignmentsPlugin, p.taintflow],
+        plugins: [assignmentsPlugin, p.taintflowItem(source, sourceType)],
         sourceType,
         compact: true,
         minified: true,

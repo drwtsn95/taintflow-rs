@@ -32,3 +32,6 @@ swc_ecma_parser = { path = "vendor/swc_ecma_parser" }
 # swc_ecma_compat_es2015 58.0.1: block scoping's conflict analysis no longer
 # cubic in the nesting depth (vendor/README.md).
 swc_ecma_compat_es2015 = { path = "vendor/swc_ecma_compat_es2015" }
+# swc_ecma_compat_es2022 56.0.3: `(a?.b)()` keeps `this` = `a`, as in Babel
+# (vendor/README.md).
+swc_ecma_compat_es2022 = { path = "vendor/swc_ecma_compat_es2022" }

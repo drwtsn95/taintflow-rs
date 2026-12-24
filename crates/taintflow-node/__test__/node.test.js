@@ -172,3 +172,68 @@ test('TLA: this of a suspended call through an intercepted callee', () => {
   assert.equal(run(out.code), original);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+// Runs `code` (a script or a module) in a child process with the identity
+// runtime and returns what it prints.
+function runIdentity(code, sourceType) {
+  const cp = require('node:child_process');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const runtime = path.join(__dirname, 'fixtures', 'identity-runtime.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-identity-'));
+  try {
+    const file = path.join(dir, sourceType === 'module' ? 'u.mjs' : 'u.js');
+    fs.writeFileSync(file, code);
+    const load = sourceType === 'module'
+      ? `import(${JSON.stringify(require('node:url').pathToFileURL(file).href)}).catch((e) => console.log('THROW', e.message));`
+      : `require(${JSON.stringify(file)});`;
+    const r = cp.spawnSync(process.execPath, ['-e', `require(${JSON.stringify(runtime)}); ${load}`], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// `(o?.m)()` calls `o.m` with `this` = `o`, as `o.m()` does; the lowered
+// callee must keep it (Babel binds it the same way).
+test('optional member in parentheses as callee keeps this', () => {
+  const body = `
+    var o = { m: function (x) { return this === o && x; }, p: { m: function () { return this === o.p; } } };
+    var a = { b: { c: function () { return this === a.b; } } };
+    var n = null, k = "m", log = [];
+    log.push((o?.m)(1), ((o?.m))(2), (o?.[k])(3), (o.p?.m)(), (a?.b.c)(), (a?.b?.c)(), (o?.p.m)());
+    log.push((o?.m)?.(4), (a?.b)?.c());
+    o.t = function () { return this === o; }; log.push((o?.t)\`x\`);
+    try { (n?.m)(log.push("arg")); } catch (e) { log.push(e.constructor.name); }
+    log.push(typeof (n?.m), (o?.m).call(o, 5));`;
+  const cases = [
+    ['script', body + '\nconsole.log(log.join());'],
+    ['module', body + '\nlog.push((o?.m)(await 6), (o?.m)?.(await 7));\nconsole.log(log.join());'],
+  ];
+  for (const [sourceType, src] of cases) {
+    const original = runIdentity(src, sourceType);
+    assert.ok(original.startsWith('1,2,3,true,true,true,true,4,true,true,arg,TypeError,undefined,5'), original);
+    const out = transform(src, { sourceType, filename: 'u.js', sourceMap: false });
+    assert.ok(!out.code.includes('?.'), out.code);
+    assert.equal(runIdentity(out.code, sourceType), original, sourceType);
+  }
+});
+
+// `delete (o?.p.v)` deletes `o.p.v`, like `delete o?.p.v` (the parentheses
+// keep the reference).
+test('delete of an optional chain in parentheses', () => {
+  const src = `
+    var o = { p: { v: 1, w: 2 }, q: 3 }, n = null, k = "q";
+    console.log([delete (o?.p.v), "v" in o.p, delete ((o?.p.w)), "w" in o.p, delete (o?.[k]), k in o,
+      delete (n?.x), delete (n?.x.y)].join());`;
+  for (const sourceType of ['script', 'module']) {
+    const original = runIdentity(src, sourceType);
+    assert.equal(original, 'true,false,true,false,true,false,true,true\n', sourceType);
+    const out = transform(src, { sourceType, filename: 'u.js', sourceMap: false });
+    assert.ok(!out.code.includes('?.'), out.code);
+    assert.equal(runIdentity(out.code, sourceType), original, sourceType);
+  }
+});
+

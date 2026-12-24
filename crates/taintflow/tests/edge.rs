@@ -104,3 +104,28 @@ fn assert_reparses(code: &str, st: SourceType) {
     let c = es5m("export * as class from 'm'").code;
     assert!(c.contains("export*as class from\"m\"") || c.contains("export{_class as class}"), "{c}");
 }
+
+/// `(o?.m)()` calls `o.m` with `this` = `o`: the lowered callee binds it
+/// (as Babel does), and `(a?.b)?.()` calls it with `.call(_a)`.
+#[test] fn parenthesized_optional_member_callee_keeps_this() {
+    for src in ["(o?.m)(1)", "((o?.m))(1)", "(o?.[k])(1)", "(a?.b.c)()", "(a?.b?.c)()", "(o?.m)`t`"] {
+        let code = es5(src).code;
+        assert!(code.contains(r#"property:()=>new taintflow.RValue("bind")"#), "{src}: {code}");
+    }
+    let code = es5m("(o?.m)(await x)").code;
+    assert!(code.contains(r#"RValue("bind")"#), "{code}");
+    let code = es5("(a?.b)?.()").code;
+    assert!(code.contains(r#"property:()=>new taintflow.RValue("call")"#), "{code}");
+    // Not a method call: no `this` to keep.
+    for src in ["(o?.m())()", "new (o?.m)()", "(o?.m).call(o)", "(c ? void 0 : o.m)()"] {
+        let code = es5(src).code;
+        assert!(!code.contains("\"bind\""), "{src}: {code}");
+    }
+}
+
+/// `delete (o?.p)` is lowered like `delete o?.p`.
+#[test] fn delete_parenthesized_optional_chain() {
+    for (src, same) in [("delete (o?.p)", "delete o?.p"), ("delete ((o?.p.v))", "delete o?.p.v"), ("delete (o?.[k])", "delete o?.[k]")] {
+        assert_eq!(es5(src).code, es5(same).code, "{src}");
+    }
+}

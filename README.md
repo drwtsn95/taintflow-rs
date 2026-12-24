@@ -20,7 +20,7 @@ the `/* taintflow:transformed */` marker, a source map, and the optional
 | `crates/taintflow-cli` | CLI `taintflow-rs` |
 | `crates/taintflow-prof` | profiling tool (per-stage timings, flamegraph) |
 | `harness/` | equivalence and speed harness against the Babel reference |
-| `vendor/` | patched `swc_ecma_transforms_base`, `swc_ecma_parser` and `swc_ecma_compat_es2015` ([vendor/README.md](vendor/README.md)) |
+| `vendor/` | patched `swc_ecma_transforms_base`, `swc_ecma_parser`, `swc_ecma_compat_es2015` and `swc_ecma_compat_es2022` ([vendor/README.md](vendor/README.md)) |
 
 ## API
 
@@ -157,6 +157,8 @@ Details and numbers: [docs/perf.md](docs/perf.md).
 - Regex `v` flag is kept verbatim; regexes with `s`, `u` or `y` become `new RegExp(...)`.
 - User top-level names are never renamed; generated helpers get fresh names instead.
 - A marker after a directive prologue counts as "already transformed".
+- `(o?.m)(f())` is lowered to `(… : o.m.bind(o))(f())`, as Babel does: if `o.m` is
+  not a function, the `TypeError` (reading `bind`) comes before `f()` is evaluated.
 
 ## Vendored swc patches
 
@@ -167,7 +169,8 @@ and from re-walking nested blocks while hoisting (quadratic).
 `swc_ecma_parser` 48.1.1 is vendored with the nesting limit described above and a linear
 `else if` chain; accepted input parses exactly as before. `swc_ecma_compat_es2015` 58.0.1
 is vendored with a block-scoping conflict analysis that is no longer cubic in the nesting
-depth. Output is byte-identical. See [vendor/README.md](vendor/README.md).
+depth. Output is byte-identical. `swc_ecma_compat_es2022` 56.0.3 is vendored so that
+`(a?.b)()` keeps `this` = `a` when the optional chain is lowered, as in Babel. See [vendor/README.md](vendor/README.md).
 
 ## License
 

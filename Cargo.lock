@@ -1727,8 +1727,6 @@ dependencies = [
 [[package]]
 name = "swc_ecma_compat_es2022"
 version = "56.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeb7260d3d48d5ce20d04b641987b00d5100d46cdd7c94af8aefefbe0b9975bb"
 dependencies = [
  "rustc-hash",
  "swc_atoms",

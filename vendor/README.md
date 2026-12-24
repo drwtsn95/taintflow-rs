@@ -162,3 +162,32 @@ subtree search in `can_access`, copy it from `~/.cargo/registry/src/*/` to
 ../swc_ecma_compat_es2015.patch`, regenerate the patch with `diff -ruN a/src b/src`,
 run `cargo test --workspace --all-features` (debug: the `debug_assert`), the
 harness runs and `bench.js --compare`.
+
+## swc_ecma_compat_es2022 56.0.3
+
+Upstream: crates.io `swc_ecma_compat_es2022` **56.0.3** (the version `Cargo.lock` has
+for `swc_ecma_preset_env` with `swc_core = "=86.0.2"`), wired in with
+`[patch.crates-io]` in the root `Cargo.toml`. The crate is unchanged apart from
+`swc_ecma_compat_es2022.patch` (`src/optional_chaining_impl.rs`).
+
+What the patch does: `(a?.b)()` calls `a.b` with `this` = `a`, like `a.b()`
+(a parenthesized member reference keeps its base). Upstream lowered the callee on
+its own, `(a == null ? void 0 : a.b)()`, which calls it with `this` undefined
+(the global object in sloppy mode). The patch lowers a parenthesized optional
+chain that ends in a member access and is the callee of a call or the tag of a
+tagged template to `(… ? void 0 : _a.b.bind(_a))()`, as Babel does, and treats
+`(a?.b)?.()` as `a?.b?.()` (`_a_b.call(_a)`). `(a?.b())()`, `new (a?.b)()` and
+`(a?.b).call(…)` have no `this` to keep and are unchanged. Also,
+`delete (a?.b)` deletes `a.b` like `delete a?.b` (upstream only lowered an
+unparenthesized chain under `delete`, so the parenthesized one deleted nothing). On the corpus this
+changes the output of one unit (a computed member in parentheses, called).
+
+### Re-applying on an swc upgrade
+
+As for the crates above: check whether the new version handles a parenthesized
+callee in `OptionalChaining::visit_mut_expr`; if not, copy it from
+`~/.cargo/registry/src/*/` to `vendor/swc_ecma_compat_es2022`, drop `.cargo-ok`,
+`.cargo_vcs_info.json` and `Cargo.lock`, `cd vendor/swc_ecma_compat_es2022 && patch -p1 <
+../swc_ecma_compat_es2022.patch`, regenerate the patch with `diff -ruN a/src b/src`,
+and run `cargo test --workspace --all-features` and the addon's `npm test`
+(`optional member in parentheses as callee keeps this`).

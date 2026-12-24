@@ -157,7 +157,8 @@ Upstream: crates.io `swc_ecma_compat_es2015` **58.0.1** (the version
 `Cargo.lock` has for `swc_ecma_preset_env` with `swc_core = "=86.0.2"`), wired in with
 `[patch.crates-io]` in the root `Cargo.toml`. The crate is unchanged apart from
 `swc_ecma_compat_es2015.patch` (`src/block_scoping/vars.rs`, `src/destructuring.rs`,
-`src/lib.rs` and a new `src/work_budget.rs`): performance changes and one fix (below).
+`src/generator.rs`, `src/lib.rs` and a new `src/work_budget.rs`): performance
+changes and one fix (below).
 
 What the patch does: the conflict analysis of block scoping (`let`/`const` to
 `var`) was cubic in the nesting depth: nested `for (const a of b)` took 98 s at
@@ -188,6 +189,18 @@ What the patch does: the conflict analysis of block scoping (`let`/`const` to
   then or already was, so each is found once. A `debug_assert` checks the ids
   and their order against the upstream walk.
 
+Generator lowering (`generator.rs`, also used for async functions) was
+quadratic in the number of labels of one function body (a label per loop,
+`try`, jump target: flat code too, 8 000 sibling `for…of` in a generator took
+17 s): `try_enter_label` scanned every label for each operation it wrote, and
+`InvalidToLit` scanned every label reference for each one it replaced. The
+first now looks the operation up in `labels_at` (the labels of each operation,
+built from `label_offsets` when needed and dropped whenever a label is defined
+or marked: same labels, same order); the second takes the first reference of
+the label directly (every reference in `label_exprs[i]` is at position `i`, so
+it is the one the scan found first). `debug_assert`s check both against the
+upstream scans.
+
 What stays quadratic in the nesting depth (upstream data structures and
 algorithms, not cheap to change while keeping the output): every scope here
 holds the `var`s of all its block descendants (2 500 nested blocks of 40 `var`s
@@ -204,8 +217,9 @@ taintflow sets one per transform (`stack::lowering_work`, docs/perf.md) and
 refuses the input as nested too deep. Debug assertions that compare with the
 upstream searches are off once the budget ran out. The resolver also walks
 the enclosing scopes for every reference; the statement nesting limit bounds
-it. Generator lowering (`generator.rs`, unpatched) is quadratic too, with a
-larger constant; the generator statement nesting limit bounds it.
+it. Generator lowering is quadratic in the nesting depth too (`contains_yield`
+walks every statement it compiles), with a larger constant; the generator
+statement nesting limit bounds it.
 
 Also a fix (`src/destructuring.rs`, `impl_for_for_stmt`): upstream lowered every
 for-in/for-of head that is not a declaration or an identifier to
@@ -223,8 +237,8 @@ a member expression head.
 
 As for `swc_ecma_transforms_base` above: if the new version still has the
 subtree search in `can_access` (or the subtree walk in `rename_decls`, or the
-`var` copies in `with_scope` and the fast path of destructuring, or the
-undeclared `ref` of a for-in/for-of head), copy it from `~/.cargo/registry/src/*/` to
+`var` copies in `with_scope` and the fast path of destructuring, or the label
+scans of the generator, or the undeclared `ref` of a for-in/for-of head), copy it from `~/.cargo/registry/src/*/` to
 `vendor/swc_ecma_compat_es2015`, drop `.cargo-ok`, `.cargo_vcs_info.json` and
 `Cargo.lock`, `cd vendor/swc_ecma_compat_es2015 && patch -p1 <
 ../swc_ecma_compat_es2015.patch`, regenerate the patch with `diff -ruN a/src b/src`,

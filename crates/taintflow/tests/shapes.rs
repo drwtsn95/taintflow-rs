@@ -102,6 +102,23 @@ fn levels(n: usize, level: impl Fn(usize) -> String) -> String {
     }
 }
 
+/// Generator lowering searched all labels for every operation it wrote, and
+/// all label references for every jump: quadratic in the number of loops,
+/// `try`s and jumps of one generator or async function, nested or not
+/// (4 000 sibling `for…of`: 5 s, 8 000: 17 s).
+#[cfg_attr(debug_assertions, ignore = "release timing")]
+#[test] fn flat_generators() {
+    let cases = [
+        ("function*", format!("function* f(){{{}}}", "for (const a of x) yield a;".repeat(4000))),
+        ("async function", format!("async function f(){{{}}}", "for (const [a, b] of x) await a;".repeat(4000))),
+        ("labels", format!("function* f(){{{}}}", levels(4000, |i| format!("l{i}: for (const a of x) {{ if (a) continue l{i}; yield a; }}")))),
+    ];
+    for (name, src) in cases {
+        let t = timed(&src);
+        assert!(t < budget(Duration::from_secs(4)), "{name}: {t:?}");
+    }
+}
+
 /// The resolver's hoisting walked nested blocks once per enclosing
 /// statement list (quadratic), and the parser appended each `else if` by
 /// walking the chain (quadratic).

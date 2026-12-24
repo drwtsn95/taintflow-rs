@@ -123,6 +123,25 @@ fn assert_reparses(code: &str, st: SourceType) {
     }
 }
 
+/// A lowered class method is a named function expression: when the method
+/// is named like an outer binding it uses, the function gets another name,
+/// so that the body still sees the outer binding (behaviour: the addon's
+/// `npm test`).
+#[test] fn class_method_named_like_outer_binding() {
+    let cases = [
+        ("var k = 1; class A { k() { return k; } }", SourceType::Script),
+        ("var k = 1; class A { k() { return k; } }", SourceType::Module),
+        ("var k = 1; var A = class { static k() { return k; } }", SourceType::Script),
+        ("var k = 1; class A { get k() { return k; } }", SourceType::Script),
+        ("let k = 1; class A { ['k']() { return k; } }", SourceType::Script),
+    ];
+    for (src, st) in cases {
+        let code = run(src, st).code;
+        assert!(!code.contains("function k(){"), "{src}: {code}");
+        assert!(code.contains("return k;"), "{src}: {code}");
+    }
+}
+
 /// `delete (o?.p)` is lowered like `delete o?.p`.
 #[test] fn delete_parenthesized_optional_chain() {
     for (src, same) in [("delete (o?.p)", "delete o?.p"), ("delete ((o?.p.v))", "delete o?.p.v"), ("delete (o?.[k])", "delete o?.[k]")] {

@@ -237,3 +237,36 @@ test('delete of an optional chain in parentheses', () => {
   }
 });
 
+// Lowered class methods become named function expressions; a method named
+// like an outer binding it uses (`k() { return k; }`) must still see the
+// outer binding, not its own function (a known pitfall of class lowering).
+test('class method named like an outer binding it references', () => {
+  const src = `
+    var k = 1, get = 2, set = 3, log = [];
+    class A { k() { return k; } static s() { return k; } }
+    log.push(new A().k() === 1, A.s() === 1);
+    var B = class { k() { return k; } };
+    var C = class C2 { k() { return k; } static k() { return k; } };
+    log.push(new B().k() === 1, new C().k() === 1, C.k() === 1);
+    class D { static k() { return k; } get k() { return k; } set k(v) { log.push(v + k === 2); } }
+    log.push(D.k() === 1, new D().k === 1); new D().k = 1;
+    class E { get g() { return get; } set s(v) { log.push(set === 3); } }
+    log.push(new E().g === 2); new E().s = 0;
+    class F { [k]() { return k; } ["k"]() { return k; } static [get]() { return get; } }
+    log.push(new F()[1]() === 1, new F().k() === 1, F[2]() === 2);
+    function outer(p) { class H { p() { return p; } } return new H().p() === 4; }
+    log.push(outer(4));
+    class I extends A { k() { return k + super.k(); } }
+    log.push(new I().k() === 2);
+    let m = 5; class G { m() { return m; } *g() { yield m; } }
+    log.push(new G().m() === 5, new G().g().next().value === 5);
+    var N = 6; var Q = class N { N() { return N; } }; log.push(new Q().N() === Q, N === 6);
+    console.log(log.join());`;
+  for (const sourceType of ['script', 'module']) {
+    const original = runIdentity(src, sourceType);
+    assert.equal(original, Array(19).fill('true').join() + '\n', sourceType);
+    const out = transform(src, { sourceType, filename: 'u.js', sourceMap: false });
+    assert.ok(out.code.includes('_create_class'), out.code);
+    assert.equal(runIdentity(out.code, sourceType), original, sourceType);
+  }
+});

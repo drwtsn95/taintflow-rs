@@ -1,0 +1,106 @@
+//! Code generation: compact/minified code, the marker as the only comment
+//! (written first, before inlined helpers),
+//! sourcemap v3 to the original source, optional `try {…} catch` wrapper.
+
+use swc_core::common::source_map::SourceMapGenConfig;
+use swc_core::common::sync::Lrc;
+use swc_core::common::{BytePos, FileName, LineCol, SourceMap, Span, DUMMY_SP};
+use swc_core::ecma::ast::{EsVersion, Program};
+use swc_core::ecma::codegen::{text_writer::JsWriter, Config, Emitter};
+use swc_core::ecma::visit::{VisitMut, VisitMutWith};
+
+use taintflow_transform::MARKER;
+
+use crate::timing::stage;
+use crate::{Error, Options};
+
+const TRY_OPEN: &str = "try {";
+const TRY_CLOSE: &str = "\n} catch(e) {console.log(e.stack);}";
+
+pub(crate) fn emit(
+    cm: &Lrc<SourceMap>,
+    program: &mut Program,
+    opts: &Options,
+) -> Result<crate::Output, Error> {
+    // The hashbang must stay the very first line, before the marker and
+    // `try {`, so it is printed here rather than by the emitter.
+    let shebang = match program {
+        Program::Script(s) => s.shebang.take(),
+        Program::Module(m) => m.shebang.take(),
+    };
+    // Pure-flagged spans (`PURE_SP`) would print `/*#__PURE__*/` even
+    // without a comments store.
+    stage("strip_pure", || program.visit_mut_with(&mut StripPure));
+    let mut buf = vec![];
+    let mut mappings: Vec<(BytePos, LineCol)> = vec![];
+    {
+        let srcmap = opts.source_map.then_some(&mut mappings);
+        let mut emitter = Emitter {
+            cfg: Config::default()
+                .with_minify(true)
+                // ES5 output: `\u{…}` escapes and binary/octal literals lowered.
+                .with_target(EsVersion::Es5)
+                .with_ascii_only(false),
+            cm: cm.clone(),
+            comments: None,
+            wr: JsWriter::new(cm.clone(), "\n", &mut buf, srcmap),
+        };
+        stage("codegen", || emitter.emit_program(&*program)).map_err(|e| Error::Internal(format!("codegen: {e}")))?;
+    }
+    let code = String::from_utf8(buf).map_err(|e| Error::Internal(format!("codegen: {e}")))?;
+
+    let (open, close) = if opts.wrap_try_catch { (TRY_OPEN, TRY_CLOSE) } else { ("", "") };
+    let prefix = format!("{open}/*{MARKER}*/");
+    let hashbang = shebang.map(|s| format!("#!{s}\n")).unwrap_or_default();
+    let code = format!("{hashbang}{prefix}{code}{close}");
+    // The hashbang line moves every line down by one; the prefix precedes the
+    // first line of the program (UTF-16 columns; it is ASCII).
+    let shift_lines = u32::from(!hashbang.is_empty());
+    for (_, lc) in &mut mappings {
+        if lc.line == 0 {
+            lc.col += prefix.len() as u32;
+        }
+        lc.line += shift_lines;
+    }
+
+    let map = if opts.source_map {
+        let sm = stage("sourcemap_build", || cm.build_source_map(&mappings, None, MapConfig));
+        let mut out = vec![];
+        stage("sourcemap_write", || sm.to_writer(&mut out)).map_err(|e| Error::Internal(format!("sourcemap: {e}")))?;
+        Some(String::from_utf8(out).map_err(|e| Error::Internal(format!("sourcemap: {e}")))?)
+    } else {
+        None
+    };
+    Ok(crate::Output { code, map })
+}
+
+/// Replaces pure-flagged spans with `DUMMY_SP` (real spans are untouched,
+/// so the sourcemap keeps every original position).
+struct StripPure;
+
+impl VisitMut for StripPure {
+    fn visit_mut_span(&mut self, span: &mut Span) {
+        if span.is_pure() {
+            *span = DUMMY_SP;
+        }
+    }
+}
+
+struct MapConfig;
+
+impl SourceMapGenConfig for MapConfig {
+    fn file_name_to_source(&self, f: &FileName) -> String {
+        match f {
+            FileName::Custom(name) => name.clone(),
+            other => other.to_string(),
+        }
+    }
+
+    fn inline_sources_content(&self, _: &FileName) -> bool {
+        false
+    }
+
+    fn ignore_list(&self, _: &FileName) -> bool {
+        false
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "taintflow"
+edition.workspace = true
+license = "MIT"
+version.workspace = true
+
+[features]
+# Records per-stage timings (`take_stage_timings`); profiling only.
+stage-timings = []
+# `transform_on_stack`: calibration of the nesting limit (examples/depth_calibrate.rs).
+calibrate = []
+
+[dependencies]
+# Fast hashing for the passes' identifier sets (already a dependency of SWC).
+rustc-hash = "2"
+swc_core = { workspace = true, features = ["common_sourcemap", "ecma_helpers_inline", "ecma_transforms_proposal"] }
+swc_ecma_preset_env = { workspace = true, features = ["es3"] }
+taintflow-transform = { path = "../taintflow-transform" }
+
+[dev-dependencies]
+serde_json = "1"
+
+[[example]]
+name = "depth_calibrate"
+required-features = ["calibrate"]

@@ -1,0 +1,166 @@
+//! The taintflow instrumentation pipeline (v1 steps):
+//! parse → ES5 lowering (+ inline helpers) → `a op= b` → taintflow pass →
+//! compact code + sourcemap v3 → optional `try {…} catch` wrapper.
+
+use swc_core::common::comments::SingleThreadedComments;
+use swc_core::common::sync::Lrc;
+use swc_core::common::{FileName, Globals, Mark, SourceMap, GLOBALS};
+use swc_core::ecma::transforms::base::{fixer::fixer, resolver};
+
+mod emit;
+mod lower;
+mod parse;
+mod stack;
+mod timing;
+
+#[cfg(feature = "stage-timings")]
+pub use timing::take_stage_timings;
+use timing::stage;
+
+/// How the source is parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceType {
+    Script,
+    Module,
+}
+
+/// Syntax lowering applied before instrumentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lowering {
+    /// `@babel/preset-env` `{modules:false}` without targets: everything down to ES5.
+    Es5,
+    /// No lowering and no helpers (contract tests, input that is already ES5).
+    None,
+}
+
+/// Construct with [`Options::new`] (fields may be added after v1), then set
+/// the public fields.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Options {
+    pub source_type: SourceType,
+    /// `sources[0]` of the sourcemap.
+    pub filename: String,
+    pub lowering: Lowering,
+    pub source_map: bool,
+    /// Wraps the output in `try {…\n} catch(e) {console.log(e.stack);}`.
+    pub wrap_try_catch: bool,
+}
+
+impl Options {
+    /// ES5 lowering, sourcemap on, no `try`/`catch` wrapper.
+    pub fn new(source_type: SourceType, filename: impl Into<String>) -> Self {
+        Options {
+            source_type,
+            filename: filename.into(),
+            lowering: Lowering::Es5,
+            source_map: true,
+            wrap_try_catch: false,
+        }
+    }
+}
+
+impl Default for Options {
+    /// A script with an empty filename; see [`Options::new`].
+    fn default() -> Self {
+        Options::new(SourceType::Script, String::new())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Output {
+    pub code: String,
+    /// Sourcemap v3 JSON (`sources = [filename]`, no `sourcesContent`).
+    pub map: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// `line` is 1-based, `column` 0-based (in chars), as in Babel.
+    Parse { message: String, line: u32, column: u32 },
+    /// The input cannot be instrumented; also input nested deeper than the
+    /// parser's limit (message `input nesting too deep`).
+    Transform(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Parse { message, line, column } => write!(f, "{message} ({line}:{column})"),
+            Error::Transform(m) => write!(f, "transform error: {m}"),
+            Error::Internal(m) => write!(f, "internal error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Instruments `source` for taint analysis.
+///
+/// Runs on a dedicated big-stack thread (deeply nested input recurses deeply
+/// in every pass; see `stack`); a panic becomes `Error::Internal`.
+pub fn transform(source: &str, opts: &Options) -> Result<Output, Error> {
+    let reuse = source.len() <= stack::REUSE_MAX;
+    // The source file owns its text anyway: one copy, made here.
+    let source = source.to_string();
+    let opts = opts.clone();
+    stack::run_big_stack(reuse, move |max_nesting, reply| transform_inner(source, &opts, max_nesting, reply))
+}
+
+/// Calibration of the nesting limit (`examples/depth_calibrate.rs`):
+/// [`transform`] on a new thread with a stack of `stack_size` bytes and the
+/// given parser nesting limit. Not for production use: a stack too small
+/// for the limit overflows.
+#[cfg(feature = "calibrate")]
+#[doc(hidden)]
+pub fn transform_on_stack(source: &str, opts: &Options, stack_size: usize, max_nesting: u32) -> Result<Output, Error> {
+    let source = source.to_string();
+    let opts = opts.clone();
+    stack::run_on_stack(stack_size, move |reply| transform_inner(source, &opts, max_nesting, reply))
+}
+
+/// Nesting limit of the parser: input that nests deeper (counted per
+/// statement, assignment/unary expression, operand of a binary operator,
+/// step of a member/call chain, `else if`, binding pattern) fails with
+/// `Error::Transform("input nesting too deep")` instead of overflowing the
+/// stack. Babel fails with a stack overflow far earlier (a few hundred to a
+/// few thousand levels on Node's default stack).
+pub const MAX_NESTING: u32 = stack::MAX_NESTING;
+
+fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut stack::Reply<Output>) {
+    GLOBALS.set(&Globals::new(), || {
+        let cm: Lrc<SourceMap> = Default::default();
+        let fm = cm.new_source_file(Lrc::new(FileName::Custom(opts.filename.clone())), source);
+        // Comments of the input are only needed to detect the marker.
+        let input_comments = SingleThreadedComments::default();
+        let mut program = match stage("parse", || parse::parse(&cm, &fm, opts.source_type, &input_comments, max_nesting)) {
+            Ok(p) => p,
+            Err(e) => return reply.send(Err(e)),
+        };
+        let transformed = taintflow_transform::is_transformed(&input_comments, &program);
+        drop(input_comments);
+
+        // Comments created by the passes (`/*#__PURE__*/`, the marker added by
+        // `taint_pass`) are not printed: the output carries no comment but the
+        // marker, which `emit` writes first (it must precede inlined helpers).
+        let comments = SingleThreadedComments::default();
+        let unresolved_mark = Mark::new();
+        let top_level_mark = Mark::new();
+        stage("resolver", || program.mutate(resolver(unresolved_mark, top_level_mark, false)));
+        if opts.lowering == Lowering::Es5 {
+            lower::lower(&mut program, unresolved_mark, top_level_mark, &comments);
+        }
+        // Already transformed: Babel's taintflow plugin `stop()`s the whole
+        // merged traversal, the assignments visitor included.
+        if !transformed {
+            stage("assignments", || program.mutate(taintflow_transform::assignments_pass(unresolved_mark)));
+            stage("taint", || program.mutate(taintflow_transform::taint_pass(&comments, unresolved_mark)));
+        }
+        stage("fixer", || program.mutate(fixer(None)));
+        reply.send(emit::emit(&cm, &mut program, opts));
+        // The caller has its result: the AST is freed after that.
+        stage("drop", || drop(program));
+    })
+}

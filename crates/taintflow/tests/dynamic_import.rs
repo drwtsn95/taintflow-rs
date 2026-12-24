@@ -263,3 +263,37 @@ fn helper_is_not_the_runtime_name() {
     o.dynamic_import = Some(DynamicImport::new("__rt", URL));
     assert!(transform("import(a)", &o).is_ok());
 }
+
+/// `new import(x)` is a syntax error (an import call is not a
+/// MemberExpression), with or without the option; `new import.meta` and
+/// `new (import(x))` are not.
+#[test]
+fn new_import_is_a_parse_error() {
+    let want = |line, column| Error::Parse { message: "Cannot use new with import(...).".into(), line, column };
+    let mut off = opts(SourceType::Script);
+    off.dynamic_import = None;
+    for o in [opts(SourceType::Script), off] {
+        for (src, line, column) in [
+            ("new import(x)", 1, 4),
+            ("new import(x)(y)", 1, 4),
+            ("new import(x).y", 1, 4),
+            ("new import(x)`t`", 1, 4),
+            ("a;\nf(new  import('a', o))", 2, 7),
+            ("new (new import(x))", 1, 9),
+            ("function f() { return new import(x) }", 1, 26),
+        ] {
+            assert_eq!(transform(src, &o).unwrap_err(), want(line, column), "{src}");
+        }
+        for src in ["new (import(x))", "new (import(x).y)", "new a[import(x)]", "new f(import(x))", "new (import(x))(y)"] {
+            assert!(transform(src, &o).is_ok(), "{src}");
+        }
+    }
+    let mut m = opts(SourceType::Module);
+    assert_eq!(transform("new import(x); export {}", &m).unwrap_err(), want(1, 4));
+    for src in ["new import.meta; export {}", "new import.meta.resolve(x); export {}", "new import.meta.x(y); export {}"] {
+        assert!(transform(src, &m).is_ok(), "{src}");
+        m.dynamic_import = None;
+        assert!(transform(src, &m).is_ok(), "{src}");
+        m = opts(SourceType::Module);
+    }
+}

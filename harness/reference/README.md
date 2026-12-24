@@ -138,4 +138,21 @@ fixture (`crates/taintflow/tests/fixtures/parser_conformance.json`, which the Ru
 `parser_conformance` runs through `transform`) against V8 (`vm.Script`,
 `vm.SourceTextModule`) and Babel's parser.
 
+- `lowering` (`{exclude: [names]}`; default: absent, full lowering). Implemented names:
+  `block-scoping` (another name throws).
+  - preset-env's own `exclude` option, with `transform-<name>`.
+  - With `block-scoping`: `generator-body-scoping.js`, a plugin run together with
+    preset-env (plugins come before presets in the same traversal), applies
+    `@babel/plugin-transform-block-scoping` (the copy preset-env depends on) to the
+    body of each generator and async function when the traversal enters it, before
+    preset-env's plugins change anything inside, skipping the functions nested in it;
+    a nested generator or async function gets its own run when the traversal reaches
+    it. Regenerator hoists the declarations of those bodies to `var`s without renaming
+    them, so without this a block-level `let` would shadow a parameter or outer binding
+    in the whole function, and loop closures would share one binding.
+  - Known difference from the Rust side: preset-env's `transform-block-scoped-functions`
+    still turns a function declared in a block into a `let` everywhere, so in sloppy
+    mode `if (a) { function f() {} } f()` throws; the Rust side applies it only inside
+    generator and async bodies and otherwise keeps the declaration.
+
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

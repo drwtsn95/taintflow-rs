@@ -12,7 +12,7 @@ const {serve, runPool, cliArgs, selectUnits, isMainThread} = require("./lib/pool
 const {listUnits, loadUnit} = require("./lib/units.js");
 const {cachedRef} = require("./lib/refcache.js");
 const {rs} = require("./lib/rs.js");
-const {es5Check} = require("./lib/es5check.js");
+const {es5Check, allowedBy} = require("./lib/es5check.js");
 const {RUNTIME} = require("./lib/normalize.js");
 const {moduleApi, lowerNamespaceExports} = require("./lib/modapi.js");
 const {writeReport, sum} = require("./lib/report.js");
@@ -91,7 +91,7 @@ function checkRs(r, sourceType, source, runtime, options = {}) {
         const m = checkMarkers(r.code, source, sourceType, options.sourceMarkers.scriptId);
         if (m.error) return m;
     }
-    const c = es5Check(ast, runtime);
+    const c = es5Check(ast, runtime, allowedBy(options));
     if (Object.keys(c.forbidden).length) {
         return {error: "post-ES5 syntax", forbidden: c.forbidden, samples: c.samples.map((s) => ({...s, code: snippet(r.code, s.start)})), info: c.info};
     }
@@ -115,13 +115,14 @@ function helperCounts(helper, refCode, rsCode) {
 
 function task(meta, {options}) {
     const runtime = options.runtimeName ?? RUNTIME;
+    const allow = allowedBy(options);
     const {id, source, sourceType} = loadUnit(meta);
     const ref = cachedRef("full", source, {sourceType, filename: id, options});
     let refError = ref.ok ? null : ref.error;
     let refInfo;
     if (ref.ok) {
         try {
-            refInfo = es5Check(parseOut(ref.code, sourceType), runtime).info;
+            refInfo = es5Check(parseOut(ref.code, sourceType), runtime, allow).info;
         } catch (e) {
             refError = `Babel output does not parse: ${e.message}`;
         }

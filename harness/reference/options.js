@@ -3,7 +3,8 @@
 //
 // The plugin in `taintflow-babel-plugin-transform-v0.0.0.tgz` takes no options. Each option
 // below is implemented here, on top of that plugin, as described next to it.
-// `pipelineFor(options)` → {pre, taintflow: <plugin>, taintflowItem(source, sourceType), parserOpts}; the
+// `pipelineFor(options)` → {pre, taintflow: <plugin>, taintflowItem(source, sourceType), parserOpts,
+// envExclude: [<preset-env plugin>], lowering: [<plugin run with preset-env>]}; the
 // item is the plugin, or `[plugin, pluginOptions]` when an option needs the source;
 // `parserOpts` are Babel's parser options for the source (`undefined`: the defaults). Options the reference does not implement
 // throw (`referenceOptions`), so that a run never compares against a reference that
@@ -30,6 +31,7 @@ const IMPLEMENTED = new Set([
     "classicScript",
     "forIn",
     // Lowering options.
+    "lowering",
     // Pre-pass options.
     "sourceMarkers",
     "coercionMethods",
@@ -73,6 +75,7 @@ function pipelineFor(options) {
     const forIn = o.forIn ?? false;
     if (typeof forIn !== "boolean") throw new Error(`reference: invalid forIn ${JSON.stringify(forIn)}`);
     // Lowering options.
+    const {envExclude, lowering} = loweringFor(o.lowering);
     // Pre-pass options (plugins that run before everything else, on the original program).
     const pre = [];
     if (o.sourceMarkers !== undefined) {
@@ -93,7 +96,32 @@ function pipelineFor(options) {
     // `strictContext`: the source is parsed as strict code, so what only sloppy code
     // allows is a syntax error.
     const parserOpts = strictContext ? {strictMode: true} : undefined;
-    return {pre, taintflow: plugin, taintflowItem, parserOpts};
+    return {pre, taintflow: plugin, taintflowItem, parserOpts, envExclude, lowering};
+}
+
+// ---- lowering ----
+//
+// `lowering: {exclude: [names]}`: preset-env's own `exclude` (`transform-<name>`). With
+// `block-scoping` excluded, generator and async function bodies are still block scoped
+// (`generator-body-scoping.js`, run with preset-env, before its plugins in the same
+// traversal).
+
+// Names implemented (as on the Rust side; another name throws).
+const EXCLUDABLE = new Set(["block-scoping"]);
+
+function loweringFor(lowering) {
+    const exclude = lowering?.exclude ?? [];
+    if ((lowering !== undefined && (typeof lowering !== "object" || Array.isArray(lowering))) || !Array.isArray(exclude)) {
+        throw new Error(`reference: invalid lowering ${JSON.stringify(lowering)}`);
+    }
+    for (const n of exclude) {
+        if (!EXCLUDABLE.has(n)) throw new Error(`reference: lowering.exclude ${JSON.stringify(n)} is not implemented`);
+    }
+    const names = [...new Set(exclude)].sort();
+    return {
+        envExclude: names.map((n) => `transform-${n}`),
+        lowering: names.includes("block-scoping") ? [require("./generator-body-scoping.js")] : [],
+    };
 }
 
 // ---- runtimeName ----

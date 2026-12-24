@@ -385,3 +385,59 @@ test("assignLocation: a top-level var location of a classic script is the global
     assert.equal(al("try {} catch (location) { var location = 2 } location = 3;"), "try{}catch(location){var location=2}location=3;");
     assert.equal(al("var location = u;", "script", {runtimeName: "__rt"}), "var location=u;");
 });
+
+// ---- lowering ----
+const vm = require("node:vm");
+const acorn = require("acorn");
+const {es5Check, allowedBy} = require("../lib/es5check.js");
+const BS = {runtimeName: "__rt", lowering: {exclude: ["block-scoping"]}};
+
+/** Runs lowered code (taint pass included) in a fresh context with an identity `__rt`. */
+async function runRef(src, options = BS) {
+    const {code} = refTransform(src, {sourceType: "script", filename: "u.js", options});
+    const log = [];
+    const ctx = vm.createContext({console: {log: (...a) => log.push(a.join(" "))}});
+    vm.runInContext(`globalThis.__rt = {
+        intercept(n) { throw new Error("not instrumented here"); },
+        Identifier: class { constructor(f) { this.f = f; } }, RValue: class { constructor(v) { this.v = v; } },
+        Flow: {of: (v) => ({release: () => v})}};`, ctx);
+    vm.runInContext(code, ctx);
+    if (ctx.done) await ctx.done;
+    return {log: log.join("\n"), ctx, code};
+}
+
+test("lowering.exclude block-scoping: let/const and classes kept", () => {
+    const {code} = refTransform("let a = 1; const b = () => a; { let a = 2; } class K {}", {sourceType: "script", filename: "u.js", options: BS});
+    assert.ok(code.includes("let a=1;const b=function b(){return a};{let a=2;}"), code);
+    assert.ok(code.includes("let K=/*#__PURE__*/"), code);
+    assert.deepEqual(referenceOptions(BS), BS);
+    assert.throws(() => refTransform("a", {sourceType: "script", filename: "u.js", options: {lowering: {exclude: ["function-name"]}}}), /not implemented/);
+});
+
+test("lowering.exclude block-scoping: generator and async bodies are block scoped", async () => {
+    // Without the generator body scoping the first one fails ("t is not a function").
+    const shadow = "var x = true; async function f(e, t) { if (x) { let t = 1 } return t() } var done = f(0, () => 7).then((v) => console.log(v));";
+    const gen = "function* g() { const fs = []; for (let i = 0; i < 3; i++) { fs.push(() => i); yield } return fs }" +
+        "var it = g(), s; while (!(s = it.next()).done); console.log(s.value.map((f) => f()).join());";
+    const nested = "function* g() { for (let i = 0; i < 2; i++) { yield function () { let r = []; for (let j = 0; j < 2; j++) r.push(() => i + j); return r; } } }" +
+        "console.log([...g()].map((f) => f().map((h) => h()).join()).join('|'));";
+    // `__rt.intercept` throws: run the lowering alone (no instrumentation) by marking the input as transformed.
+    const M = "/* taintflow:transformed */";
+    assert.equal((await runRef(M + shadow)).log, "7");
+    assert.equal((await runRef(M + gen)).log, "0,1,2");
+    const n = await runRef(M + nested);
+    assert.equal(n.log, "0,1|1,2");
+    // The nested ordinary function keeps its `let`.
+    assert.ok(/let r=\[\];for\(let j=0;/.test(n.code), n.code);
+});
+
+test("es5Check: let/const allowed only with block-scoping excluded", () => {
+    const ast = acorn.parse("let a = 1; const b = 2; var c;", {ecmaVersion: "latest"});
+    assert.deepEqual(es5Check(ast, "taintflow").forbidden, {"VariableDeclaration(let)": 1, "VariableDeclaration(const)": 1});
+    const allowed = es5Check(ast, "taintflow", allowedBy(BS));
+    assert.deepEqual(allowed.forbidden, {});
+    assert.deepEqual(allowed.info, {"VariableDeclaration(let)": 1, "VariableDeclaration(const)": 1});
+    assert.deepEqual(allowedBy({}), {lexical: false});
+    const using = acorn.parse("{ using x = y; }", {ecmaVersion: "latest"});
+    assert.deepEqual(es5Check(using, "taintflow", allowedBy(BS)).forbidden, {"VariableDeclaration(using)": 1});
+});

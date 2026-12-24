@@ -5,6 +5,8 @@ const {visit, RUNTIME} = require("./normalize.js");
 
 // Name of the runtime global of the output being checked (option `runtimeName`).
 let runtime = RUNTIME;
+// `let`/`const` are kept (option `lowering.exclude` with `block-scoping`).
+let lexical = false;
 
 const isRuntimeMember = (n) => n.type === "MemberExpression" && n.object.type === "Identifier" && n.object.name === runtime;
 
@@ -59,6 +61,7 @@ function forbidden(n, parent) {
         case "RestElement": case "ObjectPattern": case "ArrayPattern": case "ForOfStatement": case "ChainExpression":
             return n.type;
         case "VariableDeclaration":
+            if (lexical && (n.kind === "let" || n.kind === "const")) return null;
             return n.kind !== "var" ? `VariableDeclaration(${n.kind})` : null;
         case "FunctionDeclaration": case "FunctionExpression": case "ArrowFunctionExpression":
             if (n.async) return `async ${n.type}`;
@@ -76,6 +79,7 @@ function forbidden(n, parent) {
 function informational(n, parent, key) {
     switch (n.type) {
         case "MetaProperty": return `${n.meta.name}.${n.property.name}`;
+        case "VariableDeclaration": return lexical && n.kind !== "var" ? `VariableDeclaration(${n.kind})` : null;
         case "ImportExpression": return "import()";
         case "Super": case "YieldExpression": case "AwaitExpression": case "TaggedTemplateExpression":
         case "AssignmentPattern": case "ImportDeclaration": case "ExportNamedDeclaration":
@@ -97,9 +101,19 @@ function informational(n, parent, key) {
     }
 }
 
-/** → {forbidden: {kind: count}, samples: [{kind, start}], info: {kind: count}} */
-function es5Check(ast, runtimeName = RUNTIME) {
+/** What the options keep of post-ES5 syntax: `{lexical}` (`let`/`const`). */
+function allowedBy(options) {
+    const exclude = options?.lowering?.exclude;
+    return {lexical: Array.isArray(exclude) && exclude.includes("block-scoping")};
+}
+
+/**
+ * → {forbidden: {kind: count}, samples: [{kind, start}], info: {kind: count}}.
+ * `allow` (`allowedBy`): kept syntax that is information, not a failure.
+ */
+function es5Check(ast, runtimeName = RUNTIME, allow = {}) {
     runtime = runtimeName;
+    lexical = !!allow.lexical;
     const out = {forbidden: {}, samples: [], info: {}};
     const temporaries = forInTemporaries(ast);
     visit(ast, (n, parent, key) => {
@@ -118,4 +132,4 @@ function es5Check(ast, runtimeName = RUNTIME) {
     return out;
 }
 
-module.exports = {es5Check};
+module.exports = {es5Check, allowedBy};

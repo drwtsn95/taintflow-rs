@@ -194,9 +194,10 @@ nested nodes: they need a `deepen()` per step), regenerate the patch with
 Upstream: crates.io `swc_ecma_compat_es2015` **58.0.1** (the version
 `Cargo.lock` has for `swc_ecma_preset_env` with `swc_core = "=86.0.2"`), wired in with
 `[patch.crates-io]` in the root `Cargo.toml`. The crate is unchanged apart from
-`swc_ecma_compat_es2015.patch` (`src/block_scoping/vars.rs`, `src/destructuring.rs`,
-`src/generator.rs`, `src/lib.rs` and a new `src/work_budget.rs`): performance
-changes and one fix (below).
+`swc_ecma_compat_es2015.patch` (`src/block_scoped_fn.rs`,
+`src/block_scoping/{mod,vars}.rs`, `src/destructuring.rs`, `src/generator.rs`,
+`src/lib.rs` and a new `src/work_budget.rs`): performance changes, one fix and
+generator-only block scoping (below).
 
 What the patch does: the conflict analysis of block scoping (`let`/`const` to
 `var`) was cubic in the nesting depth: nested `for (const a of b)` took 98 s at
@@ -273,6 +274,32 @@ declared temporary, `for (var ref in obj) { ({x: o.y} = ref); … }`, as Babel
 does. (For-of heads were not affected: for-of lowering runs first and assigns
 the head itself.) On the corpus this changes the output of two units, both with
 a member expression head.
+
+Part 2: block scoping of generator function bodies only, for
+`lowering.exclude: ["block-scoping"]`, where `let`/`const` are kept but
+regenerator (`generator.rs`, run next) still hoists every declaration of a
+generator body to `var`s without renaming. Two new entry points, exported
+from `lib.rs`; `block_scoping()` and `block_scoped_functions()` are unchanged
+(the new fields are off for them, and their visitors take the same paths):
+
+- `generator_block_scoping(unresolved_mark)`: both visitors of
+  `block_scoping` with `only_generators` set. Outside a generator function
+  body (the program, ordinary functions, arrows, constructors, also when
+  nested in a generator) the code is *frozen*: `BlockScoping` changes no
+  declaration and no loop there, and pushes no loop scope, but still visits
+  it, so a closure there that captures a loop binding of the enclosing
+  generator still turns that loop's body into a function.
+  `BlockScopedVars` still records every scope and usage (they decide which
+  names clash), but a frozen scope's declarations are never renamed (left
+  out of `DeclIndex`, and of the upstream walk its debug check compares
+  with).
+- `generator_block_scoped_functions()`: `block_scoped_functions` (a function
+  declared in a block becomes `let f = function f() {}`) inside generator
+  bodies only. Elsewhere the declaration is kept: with the `let` kept, a
+  sloppy-mode block function would no longer also be a `var` of the
+  enclosing function (Annex B).
+
+Both expect async functions to be generators already (async-to-generator).
 
 ### Re-applying on an swc upgrade
 

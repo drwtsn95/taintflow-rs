@@ -42,6 +42,36 @@ pub fn block_scoping(unresolved_mark: Mark) -> impl Pass {
             scope: Default::default(),
             vars: Vec::new(),
             var_decl_kind: VarDeclKind::Var,
+            only_generators: false,
+            frozen: false,
+        }),
+    )
+}
+
+/// taintflow-rs patch: [block_scoping] applied to the bodies of generator
+/// functions only, for a pipeline that keeps `let`/`const` and runs
+/// [generator](crate::generator::generator) next (it hoists every declaration
+/// of the body to the function level, as `var`s, without renaming). Async
+/// functions must already be generators (async-to-generator), arrows,
+/// classes and methods already lowered to functions.
+///
+/// Inside such a body, block-scoped declarations become `var`s, renamed
+/// where they would clash, and loops whose bindings a closure captures get
+/// their body moved into a function, exactly as [block_scoping] does. The
+/// rest of the program, ordinary functions nested in a generator included,
+/// is left as it is (it is still walked: a closure there may capture a loop
+/// binding of the generator, and its names count for the clashes). A
+/// generator nested in an ordinary function is a body of its own.
+pub fn generator_block_scoping(unresolved_mark: Mark) -> impl Pass {
+    (
+        visit_mut_pass(self::vars::generator_block_scoped_vars()),
+        visit_mut_pass(BlockScoping {
+            unresolved_mark,
+            scope: Default::default(),
+            vars: Vec::new(),
+            var_decl_kind: VarDeclKind::Var,
+            only_generators: true,
+            frozen: true,
         }),
     )
 }
@@ -78,6 +108,12 @@ struct BlockScoping {
     scope: ScopeStack,
     vars: Vec<VarDeclarator>,
     var_decl_kind: VarDeclKind,
+    /// taintflow-rs patch: see [generator_block_scoping].
+    only_generators: bool,
+    /// taintflow-rs patch: outside a generator function body, with
+    /// `only_generators`: declarations and loops are left as they are, only
+    /// captures are recorded ([BlockScoping::mark_as_used]).
+    frozen: bool,
 }
 
 impl BlockScoping {
@@ -88,6 +124,7 @@ impl BlockScoping {
         T: VisitMutWith<Self>,
     {
         let remove = !matches!(kind, ScopeKind::Loop { .. });
+        debug_assert!(remove || !self.frozen);
         self.scope.push(kind);
 
         node.visit_mut_with(self);
@@ -447,12 +484,27 @@ impl BlockScoping {
     }
 }
 
+impl BlockScoping {
+    /// taintflow-rs patch: visits a function with `frozen` set as
+    /// [generator_block_scoping] wants it (unchanged for [block_scoping]).
+    fn with_fn<T>(&mut self, is_generator: bool, node: &mut T, op: impl FnOnce(&mut Self, &mut T)) {
+        let old = self.frozen;
+        if self.only_generators {
+            self.frozen = !is_generator;
+        }
+        op(self, node);
+        self.frozen = old;
+    }
+}
+
 impl VisitMut for BlockScoping {
     noop_visit_mut_type!(fail);
 
     fn visit_mut_arrow_expr(&mut self, n: &mut ArrowExpr) {
-        n.params.visit_mut_with(self);
-        self.visit_mut_with_scope(ScopeKind::Fn, &mut n.body);
+        self.with_fn(false, n, |v, n| {
+            n.params.visit_mut_with(v);
+            v.visit_mut_with_scope(ScopeKind::Fn, &mut n.body);
+        });
     }
 
     fn visit_mut_block_stmt(&mut self, n: &mut BlockStmt) {
@@ -464,12 +516,17 @@ impl VisitMut for BlockScoping {
     }
 
     fn visit_mut_constructor(&mut self, f: &mut Constructor) {
-        f.key.visit_mut_with(self);
-        f.params.visit_mut_with(self);
-        self.visit_mut_with_scope(ScopeKind::Fn, &mut f.body);
+        self.with_fn(false, f, |v, f| {
+            f.key.visit_mut_with(v);
+            f.params.visit_mut_with(v);
+            v.visit_mut_with_scope(ScopeKind::Fn, &mut f.body);
+        });
     }
 
     fn visit_mut_do_while_stmt(&mut self, node: &mut DoWhileStmt) {
+        if self.frozen {
+            return node.visit_mut_children_with(self);
+        }
         self.visit_mut_with_scope(ScopeKind::new_loop(), &mut node.body);
 
         node.test.visit_mut_with(self);
@@ -477,6 +534,9 @@ impl VisitMut for BlockScoping {
     }
 
     fn visit_mut_for_in_stmt(&mut self, node: &mut ForInStmt) {
+        if self.frozen {
+            return node.visit_mut_children_with(self);
+        }
         let blockifyed = self.blockify_for_stmt_body(&mut node.body);
         let lexical_var = if let ForHead::VarDecl(decl) = &node.left {
             find_lexical_vars(decl)
@@ -502,6 +562,9 @@ impl VisitMut for BlockScoping {
     }
 
     fn visit_mut_for_of_stmt(&mut self, node: &mut ForOfStmt) {
+        if self.frozen {
+            return node.visit_mut_children_with(self);
+        }
         let blockifyed = self.blockify_for_stmt_body(&mut node.body);
         let vars = if let ForHead::VarDecl(decl) = &node.left {
             find_lexical_vars(decl)
@@ -528,6 +591,9 @@ impl VisitMut for BlockScoping {
     }
 
     fn visit_mut_for_stmt(&mut self, node: &mut ForStmt) {
+        if self.frozen {
+            return node.visit_mut_children_with(self);
+        }
         let blockifyed = self.blockify_for_stmt_body(&mut node.body);
         let lexical_var = if let Some(VarDeclOrExpr::VarDecl(decl)) = &node.init {
             find_lexical_vars(decl)
@@ -553,9 +619,11 @@ impl VisitMut for BlockScoping {
     }
 
     fn visit_mut_function(&mut self, f: &mut Function) {
-        f.params.visit_mut_with(self);
-        f.decorators.visit_mut_with(self);
-        self.visit_mut_with_scope(ScopeKind::Fn, &mut f.body);
+        self.with_fn(f.is_generator, f, |v, f| {
+            f.params.visit_mut_with(v);
+            f.decorators.visit_mut_with(v);
+            v.visit_mut_with_scope(ScopeKind::Fn, &mut f.body);
+        });
     }
 
     fn visit_mut_ident(&mut self, node: &mut Ident) {
@@ -579,6 +647,9 @@ impl VisitMut for BlockScoping {
     }
 
     fn visit_mut_var_decl(&mut self, var: &mut VarDecl) {
+        if self.frozen {
+            return var.visit_mut_children_with(self);
+        }
         let old = self.var_decl_kind;
         self.var_decl_kind = var.kind;
         if let Some(ScopeKind::Loop { lexical_var, .. }) = self.scope.last_mut() {
@@ -595,7 +666,7 @@ impl VisitMut for BlockScoping {
     fn visit_mut_var_declarator(&mut self, var: &mut VarDeclarator) {
         var.visit_mut_children_with(self);
 
-        if self.in_loop_body() && var.init.is_none() {
+        if !self.frozen && self.in_loop_body() && var.init.is_none() {
             if self.var_decl_kind == VarDeclKind::Var {
                 var.init = None
             } else {
@@ -605,6 +676,9 @@ impl VisitMut for BlockScoping {
     }
 
     fn visit_mut_while_stmt(&mut self, node: &mut WhileStmt) {
+        if self.frozen {
+            return node.visit_mut_children_with(self);
+        }
         self.visit_mut_with_scope(ScopeKind::new_loop(), &mut node.body);
 
         node.test.visit_mut_with(self);

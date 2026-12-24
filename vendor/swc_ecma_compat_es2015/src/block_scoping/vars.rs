@@ -10,12 +10,29 @@ pub(super) fn block_scoped_vars() -> impl VisitMut {
     BlockScopedVars::default()
 }
 
+/// taintflow-rs patch: [block_scoped_vars] that renames only declarations of
+/// generator function bodies (see `generator_block_scoping`); usages are
+/// still collected everywhere.
+pub(super) fn generator_block_scoped_vars() -> impl VisitMut {
+    BlockScopedVars {
+        scope: Scope {
+            frozen: true,
+            ..Default::default()
+        },
+        only_generators: true,
+        ..Default::default()
+    }
+}
+
 #[derive(Default)]
 struct BlockScopedVars {
     scope: Scope,
 
     var_decl_kind: Option<VarDeclKind>,
     is_param: bool,
+
+    /// taintflow-rs patch: see [generator_block_scoped_vars].
+    only_generators: bool,
 }
 
 #[derive(Debug, Default)]
@@ -43,6 +60,11 @@ struct Scope {
     /// [DeclIndex].
     pre: u32,
     end: u32,
+
+    /// taintflow-rs patch: the declarations of this scope are kept as they
+    /// are (outside generator function bodies, with
+    /// [generator_block_scoped_vars]): never renamed.
+    frozen: bool,
 }
 
 /// taintflow-rs patch: the `vars` of every scope, by symbol, in the order
@@ -174,8 +196,25 @@ impl BlockScopedVars {
     }
 
     fn with_scope(&mut self, kind: ScopeKind, op: impl FnOnce(&mut Self)) {
+        let frozen = self.scope.frozen;
+        self.with_scope_frozen(kind, frozen, op)
+    }
+
+    /// taintflow-rs patch: the scope of a function: frozen unless it is a
+    /// generator, with [generator_block_scoped_vars].
+    fn with_fn_scope(&mut self, is_generator: bool, op: impl FnOnce(&mut Self)) {
+        let frozen = if self.only_generators {
+            !is_generator
+        } else {
+            self.scope.frozen
+        };
+        self.with_scope_frozen(ScopeKind::Fn, frozen, op)
+    }
+
+    fn with_scope_frozen(&mut self, kind: ScopeKind, frozen: bool, op: impl FnOnce(&mut Self)) {
         let scope = Scope {
             kind,
+            frozen,
             ..Default::default()
         };
 
@@ -252,7 +291,7 @@ impl Scope {
         self.pre = *next;
         *next += 1;
         for (i, id) in self.vars.keys().enumerate() {
-            if candidates.contains(&id.0) {
+            if !self.frozen && candidates.contains(&id.0) {
                 index
                     .by_sym
                     .entry(id.0.clone())
@@ -446,7 +485,7 @@ impl Scope {
         out: &mut Vec<Id>,
     ) {
         for (id, _) in &self.vars {
-            if !symbols.contains(&id.0) {
+            if self.frozen || !symbols.contains(&id.0) {
                 continue;
             }
             if rename_map.contains_key(id) || out.contains(id) {
@@ -475,7 +514,7 @@ impl VisitMut for BlockScopedVars {
     noop_visit_mut_type!(fail);
 
     fn visit_mut_arrow_expr(&mut self, n: &mut ArrowExpr) {
-        self.with_scope(ScopeKind::Fn, |v| {
+        self.with_fn_scope(false, |v| {
             let old = v.is_param;
             v.is_param = true;
             n.params.visit_mut_with(v);
@@ -523,7 +562,7 @@ impl VisitMut for BlockScopedVars {
     }
 
     fn visit_mut_constructor(&mut self, n: &mut Constructor) {
-        self.with_scope(ScopeKind::Fn, |v| {
+        self.with_fn_scope(false, |v| {
             n.params.visit_mut_with(v);
             n.body.visit_mut_with(v);
         });
@@ -624,7 +663,7 @@ impl VisitMut for BlockScopedVars {
     fn visit_mut_function(&mut self, n: &mut Function) {
         n.decorators.visit_mut_with(self);
 
-        self.with_scope(ScopeKind::Fn, |v| {
+        self.with_fn_scope(n.is_generator, |v| {
             n.params.visit_mut_with(v);
             n.body.visit_mut_with(v);
         });

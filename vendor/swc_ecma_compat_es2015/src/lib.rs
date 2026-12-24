@@ -13,6 +13,10 @@ pub use self::{
     parameters::parameters, shorthand_property::shorthand, spread::spread,
     sticky_regex::sticky_regex, template_literal::template_literal, typeof_symbol::typeof_symbol,
 };
+// taintflow-rs patch.
+pub use self::{
+    block_scoped_fn::generator_block_scoped_functions, block_scoping::generator_block_scoping,
+};
 
 mod arrow;
 mod block_scoped_fn;

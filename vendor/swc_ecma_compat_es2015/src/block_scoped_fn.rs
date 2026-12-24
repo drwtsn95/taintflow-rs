@@ -4,17 +4,69 @@ use swc_ecma_utils::IdentUsageFinder;
 use swc_ecma_visit::{noop_visit_mut_type, visit_mut_pass, VisitMut, VisitMutWith};
 
 pub fn block_scoped_functions() -> impl Pass {
-    visit_mut_pass(BlockScopedFns)
+    visit_mut_pass(BlockScopedFns {
+        only_generators: false,
+        frozen: false,
+    })
+}
+
+/// taintflow-rs patch: [block_scoped_functions] inside the bodies of
+/// generator functions only (not in ordinary functions nested in them), for
+/// a pipeline that keeps `let` and runs `generator_block_scoping` next: the
+/// `let` it makes becomes a `var` there. Elsewhere a function declared in a
+/// block is left to the engine (in sloppy mode it is also a `var` of the
+/// enclosing function, which a `let` would not be). Async functions must
+/// already be generators.
+pub fn generator_block_scoped_functions() -> impl Pass {
+    visit_mut_pass(BlockScopedFns {
+        only_generators: true,
+        frozen: true,
+    })
 }
 
 #[derive(Clone, Copy)]
-struct BlockScopedFns;
+struct BlockScopedFns {
+    /// taintflow-rs patch: see [generator_block_scoped_functions].
+    only_generators: bool,
+    /// taintflow-rs patch: outside a generator function body, with
+    /// `only_generators`.
+    frozen: bool,
+}
+
+impl BlockScopedFns {
+    /// taintflow-rs patch: visits a function's children with `frozen` set
+    /// as [generator_block_scoped_functions] wants it.
+    fn with_fn<T: VisitMutWith<Self>>(&mut self, is_generator: bool, n: &mut T) {
+        let old = self.frozen;
+        if self.only_generators {
+            self.frozen = !is_generator;
+        }
+        n.visit_mut_children_with(self);
+        self.frozen = old;
+    }
+}
 
 impl VisitMut for BlockScopedFns {
     noop_visit_mut_type!(fail);
 
+    fn visit_mut_function(&mut self, n: &mut Function) {
+        let is_generator = n.is_generator;
+        self.with_fn(is_generator, n);
+    }
+
+    fn visit_mut_arrow_expr(&mut self, n: &mut ArrowExpr) {
+        self.with_fn(false, n);
+    }
+
+    fn visit_mut_constructor(&mut self, n: &mut Constructor) {
+        self.with_fn(false, n);
+    }
+
     fn visit_mut_block_stmt(&mut self, n: &mut BlockStmt) {
         n.visit_mut_children_with(self);
+        if self.frozen {
+            return;
+        }
 
         let mut stmts = Vec::with_capacity(n.stmts.len());
         let mut extra_stmts = Vec::with_capacity(n.stmts.len());

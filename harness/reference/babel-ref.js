@@ -1,11 +1,15 @@
 "use strict";
 // Babel reference pipeline: @babel/preset-env {modules:false}, then the taintflow babel plugin
 // with the assignment transform; the reference does not wrap in try/catch.
+//
+// Options (camelCase, as the Node addon takes them) are applied by `options.js`: the
+// taintflow plugin instance and any extra passes for a given options object.
 const babel = require("@babel/core");
-const tfPlugin = require("@taintflow/babel-plugin-transform").default;
+const {pipelineFor} = require("./options.js");
 const assignmentsPlugin = require("./plugin-transform-assignments.js").default;
 
-function refTransform(source, {sourceType, filename}) {
+function refTransform(source, {sourceType, filename, options}) {
+    const p = pipelineFor(options);
     const es5 = babel.transformSync(source, {
         filename,
         sourceMaps: false,
@@ -21,7 +25,7 @@ function refTransform(source, {sourceType, filename}) {
     });
     if (!es5 || !es5.ast) throw new Error("AST after ES5 transpilation is null or undefined");
     const result = babel.transformFromAstSync(es5.ast, undefined, {
-        plugins: [assignmentsPlugin, tfPlugin],
+        plugins: [assignmentsPlugin, p.taintflow],
         filename,
         sourceMaps: true,
         sourceType,
@@ -35,9 +39,10 @@ function refTransform(source, {sourceType, filename}) {
     return {code: result.code, map: result.map};
 }
 
-function refTaintOnly(source, {sourceType}) {
+function refTaintOnly(source, {sourceType, options}) {
+    const p = pipelineFor(options);
     const result = babel.transformSync(source, {
-        plugins: [assignmentsPlugin, tfPlugin],
+        plugins: [assignmentsPlugin, p.taintflow],
         sourceType,
         compact: true,
         minified: true,

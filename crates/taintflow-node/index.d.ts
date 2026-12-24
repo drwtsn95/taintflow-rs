@@ -40,7 +40,7 @@ export interface TransformOptions {
    * `helper` (an identifier that is not a reserved word, the runtime name nor one of `arguments`,
    * `eval`, `undefined`, `NaN`, `Infinity`, `globalThis`):
    * `helper(spec, opts, "<scriptUrl>")` in a script,
-   * `helper(import.meta.resolve(spec), opts)` in a module, with `opts` the
+   * `helper(spec, opts, import.meta.resolve)` in a module, with `opts` the
    * identifier `undefined` when absent; instrumented as any other call.
    */
   dynamicImport?: { helper: string; scriptUrl: string };

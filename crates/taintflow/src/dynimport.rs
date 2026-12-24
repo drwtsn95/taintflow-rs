@@ -3,7 +3,9 @@
 //! global helper that resolves the specifier and imports it:
 //!
 //! - classic script: `<helper>(spec, opts, "<scriptUrl>")`;
-//! - module: `<helper>(import.meta.resolve(spec), opts)`.
+//! - module: `<helper>(spec, opts, import.meta.resolve)`: the module's
+//!   resolver itself, not called (the helper resolves, and an unresolvable
+//!   specifier gives a rejected promise as `import()` does, not a throw).
 //!
 //! `opts` is the second argument as written, or the identifier `undefined`
 //! when there is none (the helper tells `import(spec)` from
@@ -39,8 +41,8 @@ pub(crate) fn check_helper(name: &str, runtime: &str) -> Result<(), String> {
 }
 
 /// Rewrites every `import(…)` of `program`: `script_url` is the third
-/// argument in a classic script; in a module the specifier is resolved
-/// with `import.meta.resolve` instead. Fails on a spread argument (the
+/// argument in a classic script; in a module it is `import.meta.resolve`.
+/// Fails on a spread argument (the
 /// first one in the source).
 pub(crate) fn pre_pass(cm: &SourceMap, program: &mut Program, helper: &str, script_url: &str) -> Result<(), Error> {
     let script_url = matches!(program, Program::Script(_)).then(|| Atom::from(script_url));
@@ -70,13 +72,10 @@ fn ident(sym: Atom, span: Span) -> Expr {
     Expr::Ident(Ident::new_no_ctxt(sym, span))
 }
 
-/// `import.meta.resolve(spec)`
-fn resolve(spec: ExprOrSpread) -> Expr {
-    use swc_core::common::Spanned;
-    let span = spec.expr.span();
+/// `import.meta.resolve`
+fn resolver() -> Expr {
     let meta = Expr::MetaProp(MetaPropExpr { span: DUMMY_SP, kind: MetaPropKind::ImportMeta });
-    let callee = MemberExpr { span: DUMMY_SP, obj: Box::new(meta), prop: MemberProp::Ident(IdentName::new("resolve".into(), DUMMY_SP)) };
-    Expr::Call(CallExpr { span, callee: Callee::Expr(Box::new(Expr::Member(callee))), args: vec![spec], ..Default::default() })
+    Expr::Member(MemberExpr { span: DUMMY_SP, obj: Box::new(meta), prop: MemberProp::Ident(IdentName::new("resolve".into(), DUMMY_SP)) })
 }
 
 impl VisitMut for DynImport {
@@ -95,10 +94,11 @@ impl VisitMut for DynImport {
         let mut args = std::mem::take(&mut call.args).into_iter();
         let spec = args.next().expect("one argument");
         let opts = args.next().unwrap_or_else(|| arg(ident("undefined".into(), DUMMY_SP)));
-        call.args = match &self.script_url {
-            Some(url) => vec![spec, opts, arg(Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: url.clone().into(), raw: None })))],
-            None => vec![arg(resolve(spec)), opts],
+        let base = match &self.script_url {
+            Some(url) => Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: url.clone().into(), raw: None })),
+            None => resolver(),
         };
+        call.args = vec![spec, opts, arg(base)];
         call.callee = Callee::Expr(Box::new(ident(self.helper.clone(), keyword)));
     }
 }

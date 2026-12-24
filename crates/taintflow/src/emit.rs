@@ -1,5 +1,5 @@
 //! Code generation: compact/minified code, the marker as the only comment
-//! (written first, before inlined helpers),
+//! (written first, before inlined helpers) besides the source markers,
 //! sourcemap v3 to the original source, optional `try {…} catch` wrapper.
 
 use swc_core::common::source_map::SourceMapGenConfig;
@@ -11,6 +11,7 @@ use swc_core::ecma::visit::{VisitMut, VisitMutWith};
 
 use taintflow_transform::MARKER;
 
+use crate::markers::Markers;
 use crate::timing::stage;
 use crate::{Error, Options};
 
@@ -22,6 +23,7 @@ pub(crate) fn emit(
     program: &mut Program,
     opts: &Options,
     limit: Limit,
+    markers: Option<&Markers>,
 ) -> Result<crate::Output, Error> {
     // The hashbang must stay the very first line, before the marker and
     // `try {`, so it is printed here rather than by the emitter.
@@ -47,6 +49,8 @@ pub(crate) fn emit(
     let mut buf = vec![];
     let mut mappings: Vec<(BytePos, LineCol)> = vec![];
     let mut over = false;
+    // Without markers no comment store: the codegen prints no comment.
+    let marker_comments = markers.map(Markers::comments);
     {
         let srcmap = opts.source_map.then_some(&mut mappings);
         let mut emitter = Emitter {
@@ -56,7 +60,7 @@ pub(crate) fn emit(
                 .with_target(EsVersion::Es5)
                 .with_ascii_only(false),
             cm: cm.clone(),
-            comments: None,
+            comments: marker_comments.as_ref().map(|c| c as &dyn swc_core::common::comments::Comments),
             wr: JsWriter::new(cm.clone(), "\n", Bounded { buf: &mut buf, budget, over: &mut over }, srcmap),
         };
         let r = stage("codegen", || emitter.emit_program(&*program));
@@ -64,6 +68,9 @@ pub(crate) fn emit(
             return Err(limit.exceeded(by_body < by_total));
         }
         r.map_err(|e| Error::Internal(format!("codegen: {e}")))?;
+    }
+    if let Some(m) = markers {
+        m.fix_mappings(&mut mappings);
     }
     let code = String::from_utf8(buf).map_err(|e| Error::Internal(format!("codegen: {e}")))?;
 

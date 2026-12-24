@@ -23,6 +23,12 @@ export interface TransformOptions {
   // Lowering options.
 
   // Pre-pass options.
+  /**
+   * Source markers: every function gets `/*tf:<scriptId>:<start>:<end>*\/`
+   * first in its body (UTF-16 range of its text in `source`; the class's for
+   * a class constructor). `scriptId`: 1 to 64 of `[A-Za-z0-9_-]`.
+   */
+  sourceMarkers?: { scriptId: string };
 
   // Post-pass options.
 

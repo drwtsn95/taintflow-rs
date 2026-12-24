@@ -143,6 +143,8 @@ Instrumentation (the taint pass):
 |---|---|---|---|---|
 | `runtimeName` | `runtime_name` | string | `taintflow` | `runtime-name` |
 | `strictDescriptions` | `strict_descriptions` | boolean | `false` | `strict-descriptions` |
+| `directEval` | `direct_eval` | boolean | `false` | `direct-eval` |
+| `strictContext` | `strict_context` | boolean | `false` | `direct-eval` |
 
 - `runtimeName`: the name of the runtime global in the generated code (`intercept`,
   `Identifier`, `RValue`, `Flow.of(…).release()`, in user code and inlined helpers alike).
@@ -171,6 +173,29 @@ Instrumentation (the taint pass):
   generated code takes that of the place it is inserted at (inlined helpers that of the
   program, the wrapper function of a lowered class is strict). Other descriptions never
   get the property; sloppy code gets nothing.
+- `directEval`: a direct eval is not intercepted. Intercepted, it would be called by the
+  runtime, which makes it an indirect eval: it would run in the global scope instead of
+  the caller's and break code that reads or declares local names. A direct eval is a
+  call whose callee is the identifier `eval` with no binding in scope (parameter,
+  variable, function, catch parameter), also parenthesised (`(eval)(s)`). It becomes
+  `eval(__rt.prepareEval(a, …))` with all of its arguments, which are instrumented
+  as usual. The runtime receives them all, reports the sink and returns the code to
+  evaluate (the instrumented text if it is a string); the extra arguments are evaluated
+  in order and dropped, as `eval` drops them. `eval()` is kept as it is. Other calls are
+  instrumented as before: `(0, eval)(s)`, `eval?.(s)` (indirect in ECMAScript), `o.eval(s)`, a
+  bound `eval`. In strict code (decided as for `strictDescriptions`, also when that option
+  is off) the call is `__rt.prepareEvalStrict(a, …)` instead, so that the runtime
+  instruments the text as strict code. In the source map the `prepareEval` call maps to
+  the original `eval(`. A direct eval names local bindings in a string, so in a function
+  that contains one, the user's bindings keep their names when lowering adds a binding of
+  the same name (`var _this = this` of a lowered arrow, `_loop`, an inlined helper): the
+  generated one is renamed, as in Babel. Without a direct eval the renaming is unchanged.
+  See [Direct eval and lowering](#direct-eval-and-lowering) for what lowering still
+  changes.
+- `strictContext`: the code runs in a strict context (for example as the body of a strict
+  function a host builds): all of it is strict code, as if it began with `"use strict"`,
+  for `strictDescriptions` and `directEval`. No directive is added to the text and no
+  offset moves. Alone it changes nothing. It is announced by `direct-eval`.
 
 Lowering: none yet.
 
@@ -196,7 +221,7 @@ body is read (so a garbled length cannot make the server swallow later requests)
 **Handshake.** On start, before reading anything, the server sends:
 
 ```json
-{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions"]}
+{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval"]}
 ```
 
 `version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
@@ -219,6 +244,7 @@ later versions add entries, so check for the ones you need rather than comparing
 | `output-limit` | `--max-output-bytes`, `--max-output-ratio` (error `Limit`) |
 | `runtime-name` | the option `runtimeName` |
 | `strict-descriptions` | the option `strictDescriptions` |
+| `direct-eval` | the option `directEval` |
 
 Key order in any frame is not significant.
 
@@ -405,6 +431,35 @@ Intended differences from the newer taintflow plugin (which these options follow
   computed keys (`[a.b]() {}`), static fields (`static x = a.c`) and static blocks. They
   are strict code in the original (`class K { static x = (Object.freeze(o), o.y = 1) }`
   throws), so here they get `strict: true`.
+
+## Direct eval and lowering
+
+With `directEval` a direct eval stays a call of `eval`, but ES5 lowering (here and in
+the Babel reference alike) changes the scope that the eval code sees in a few cases:
+
+- block scoping: a shadowed `let`/`const`, or one in a sibling block, is renamed when it
+  becomes a `var` (`{ let a = 2; eval("a") }` next to an outer `a` reads the outer one);
+  per-iteration loop bindings become one binding, or move into a `_loop` function;
+- `this`, `arguments` and `new.target` in eval code inside an arrow or a `_loop` body
+  are those of the generated function, not the enclosing ones (the lowering captures them
+  only where the source names them); likewise `this` before `super()` in a derived
+  constructor, and `super` in eval code (not valid in ES5 functions);
+- `arguments` in eval code inside a generator or async function (the body moves into a
+  state machine);
+- the temporal dead zone: eval code can read a `let`/`const` (now a `var`) before its
+  declaration;
+- `var` and function declarations of sloppy eval code made inside an expression that
+  lowering moves into a new function, e.g. `String(eval("var q = 1"))` in a lowered
+  arrow or loop body, stay in that function instead of the caller;
+- spread arguments (`eval(...a)`) and arguments that suspend in a lowered generator or
+  async function (`eval(await s)`): lowering calls `eval` through `apply` or a temporary,
+  an ordinary, intercepted call (indirect).
+
+By design, `with (o) { eval(x) }` stays a direct eval (a call of the unbound `eval`);
+if `o` has an `eval` property, that function is called with the prepared argument.
+Without lowering (`_lowering: "none"`), `eval(...a)` becomes `eval(__rt.prepareEval(...a))`
+as the specification of the option says; note that V8 treats a direct eval with a spread
+argument as an indirect eval.
 
 ## Vendored swc patches
 

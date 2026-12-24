@@ -38,6 +38,13 @@ export interface TransformOptions {
    * `strictDescriptions` and `directEval`. Default false.
    */
   strictContext?: boolean;
+  /**
+   * An assignment to the global `location` (`location = v`, also compound,
+   * `location` not bound in scope) becomes
+   * `<runtimeName>.assignLocation(v)`, which assigns and returns `v`.
+   * Default false.
+   */
+  assignLocation?: boolean;
 
   // Lowering options.
 

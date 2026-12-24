@@ -145,6 +145,7 @@ Instrumentation (the taint pass):
 | `strictDescriptions` | `strict_descriptions` | boolean | `false` | `strict-descriptions` |
 | `directEval` | `direct_eval` | boolean | `false` | `direct-eval` |
 | `strictContext` | `strict_context` | boolean | `false` | `direct-eval-strict` |
+| `assignLocation` | `assign_location` | boolean | `false` | `assign-location` |
 
 - `runtimeName`: the name of the runtime global in the generated code (`intercept`,
   `Identifier`, `RValue`, `Flow.of(…).release()`, in user code and inlined helpers alike).
@@ -202,6 +203,26 @@ Instrumentation (the taint pass):
   `implements`, `yield`, …), assignment to or binding of `eval` and `arguments`, a
   function declaration as the clause of an `if` or a label. Otherwise, alone it changes
   nothing. It is announced by `direct-eval-strict`.
+- `assignLocation`: an assignment to the global `location` navigates, and the global
+  cannot be hooked at run time, so `location = v` (the identifier `location` with no
+  binding in scope, also parenthesised, anywhere in an expression) becomes
+  `<runtimeName>.assignLocation(v)`, `v` instrumented as usual. The runtime assigns and
+  returns `v`, the value of the assignment expression (`a = location = x` gives `a` the
+  value of `x`). Compound assignments are lowered first (`location += x` becomes
+  `location = location + x`), and so, with ES5 lowering, are `**=`, `||=`, `&&=`, `??=`,
+  destructuring targets (`[location] = a`, `({location} = o)`) and `for (location of o)`
+  heads, which are then rewritten too. Unchanged: a bound `location` (parameter,
+  variable, function, import), member targets (`window.location = v`,
+  `location.href = v`, intercepted as usual), `location++`/`--location`, and
+  `for (location in o)` heads; without lowering, also destructuring, `**=` and the
+  logical assignments. Only `=` and the lowered compound forms are rewritten:
+  `location++` and `for (location in o)` still assign the global directly.
+  - Inside `with (o)`, `location = u` is still rewritten and navigates the global even
+    if `o` has a `location` property. This is deliberate and consistent with
+    `directEval`: a missed sink is worse than a wrong one.
+  - A classic script's top-level `var location` is `window.location`, but it counts as
+    a binding, so `var location = u` and `var location; location = u` are not
+    rewritten (as in the reference).
 
 Lowering: none yet.
 
@@ -227,7 +248,7 @@ body is read (so a garbled length cannot make the server swallow later requests)
 **Handshake.** On start, before reading anything, the server sends:
 
 ```json
-{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict"]}
+{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location"]}
 ```
 
 `version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
@@ -252,6 +273,7 @@ later versions add entries, so check for the ones you need rather than comparing
 | `strict-descriptions` | the option `strictDescriptions` |
 | `direct-eval` | the option `directEval` |
 | `direct-eval-strict` | `directEval` calls `prepareEvalStrict` in strict code; the option `strictContext` |
+| `assign-location` | the option `assignLocation` |
 
 Key order in any frame is not significant.
 

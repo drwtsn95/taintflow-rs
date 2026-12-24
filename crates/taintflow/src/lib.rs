@@ -84,6 +84,12 @@ pub struct Options {
     /// if it began with `"use strict"`, for `strict_descriptions` and
     /// `direct_eval` (the text gets no directive).
     pub strict_context: bool,
+    /// An assignment to the global `location` (`location = v`, also the
+    /// lowered compound forms, the identifier with no binding in scope)
+    /// becomes `rt.assignLocation(v)`, `v` instrumented; the runtime assigns
+    /// and returns `v`. A bound `location` and member targets
+    /// (`window.location = v`, intercepted as usual) are unchanged.
+    pub assign_location: bool,
 
     // Lowering options.
 
@@ -110,6 +116,7 @@ impl Options {
             strict_descriptions: false,
             direct_eval: false,
             strict_context: false,
+            assign_location: false,
             // Lowering options.
             // Pre-pass options.
             // Post-pass options.
@@ -168,7 +175,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// entry per option (`runtime-name`: [`Options::runtime_name`],
 /// `strict-descriptions`: [`Options::strict_descriptions`],
 /// `direct-eval`: [`Options::direct_eval`], `direct-eval-strict`:
-/// `prepareEvalStrict` in strict code and [`Options::strict_context`]).
+/// `prepareEvalStrict` in strict code and [`Options::strict_context`],
+/// `assign-location`: [`Options::assign_location`]).
 pub const FEATURES: &[&str] = &[
     "script",
     "module",
@@ -180,6 +188,7 @@ pub const FEATURES: &[&str] = &[
     "strict-descriptions",
     "direct-eval",
     "direct-eval-strict",
+    "assign-location",
     // Lowering options.
     // Pre-pass options.
     // Post-pass options.
@@ -244,6 +253,7 @@ fn taint_config(opts: &Options) -> Result<taintflow_transform::TaintConfig, Erro
     config.strict_descriptions = opts.strict_descriptions;
     config.direct_eval = opts.direct_eval;
     config.strict_context = opts.strict_context;
+    config.assign_location = opts.assign_location;
     Ok(config)
 }
 

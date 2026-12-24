@@ -99,6 +99,9 @@ fn run_bytes(args: &[&str], stdin: &[u8]) -> (i32, String, String) {
     let (c, out, err) = run(&["--options", r#"{"runtimeName":"__rt","directEval":true}"#, "-"], "eval(s);\n");
     assert_eq!(c, 0, "{err}");
     assert_eq!(out, "/* taintflow:transformed */eval(__rt.prepareEval(s));");
+    let (c, out, err) = run(&["--options", r#"{"runtimeName":"__rt","assignLocation":true}"#, "-"], "location = u;\n");
+    assert_eq!(c, 0, "{err}");
+    assert_eq!(out, "/* taintflow:transformed */__rt.assignLocation(u);");
     for bad in ["[]", "{", "1"] {
         let (c, _, err) = run(&["--options", bad, "-"], "a.b");
         assert_eq!(c, 1, "{bad}");

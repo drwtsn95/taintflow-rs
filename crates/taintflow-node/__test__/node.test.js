@@ -415,7 +415,7 @@ test('strictContext: sloppy-only syntax is a parse error', () => {
     '[eval] = a;', '({eval} = o);', 'function f(eval) {}', 'if (x) function f() {}', 'var s = "\\0"; delete o.x;',
     'var o = {eval, let: 1}; o.static = 2;']) {
     const ok = strictNode(src);
-    for (const extra of [{}, { runtimeName: '__rt', strictDescriptions: true, directEval: true }]) {
+    for (const extra of [{}, { runtimeName: '__rt', strictDescriptions: true, directEval: true, assignLocation: true }]) {
       if (ok) {
         transform(src, { ...opts, ...extra, strictContext: true });
       } else {
@@ -424,6 +424,66 @@ test('strictContext: sloppy-only syntax is a parse error', () => {
     }
     transform(src, opts);
   }
+});
+
+// assignLocation: the output, run with a stub runtime whose `assignLocation` records the
+// value, assigns it to the vm's global `location` and returns it, ends with the same
+// `location` and results as the original; the runtime sees each assignment to the global.
+test('assignLocation: vm differential with a recording runtime', () => {
+  const vm = require('node:vm');
+  const { createRuntime } = require('./stub-runtime.js');
+  const run = (code, withRuntime) => {
+    const calls = [];
+    const ctx = vm.createContext({ location: 'start' });
+    if (withRuntime) {
+      const rt = createRuntime();
+      rt.assignLocation = (v) => (calls.push(v), ctx.location = rt.Flow.of(v).release(), v);
+      ctx.__rt = rt;
+    }
+    vm.runInContext('var r;', ctx);
+    vm.runInContext(code, ctx);
+    return { out: JSON.stringify([vm.runInContext('r', ctx), ctx.location]), calls };
+  };
+  const cases = [
+    ["location = 'a'; r = location;", ['a']],
+    ["location += '#x'; r = location;", ['start#x']],
+    ["var a; r = (a = location = 'q') + a;", ['q']],
+    ["r = [location = 'x', location, (location = 'y', 1)];", ['x', 'y']],
+    ["(location) = 'p'; r = 1;", ['p']],
+    ["function g(location) { location = 1; return location } r = [g(5), location];", []],
+    ["function h() { var location; location = 2; return location } r = [h(), location];", []],
+    ["{ let location = 0; location = 3; r = location }", []],
+    ["var f = () => { location = 'z' }; f(); r = location;", ['z']],
+    ["[location] = ['d']; r = location;", ['d']],
+    ["({ location } = { location: 'e' }); r = location;", ['e']],
+    ["for (location of ['f', 'g']); r = location;", ['f', 'g']],
+    ["location ||= 'h'; location &&= 'i'; r = location;", ['i']],
+    ["location = 3; location **= 2; r = location;", [3, 9]],
+    ["class A { m() { location = 'm'; return location } } r = new A().m();", ['m']],
+    ["(function () { 'use strict'; location = 's' })(); r = location;", ['s']],
+    ["r = location = location.toUpperCase();", ['START']],
+    ["var o = { location: 1 }; o.location = 2; r = o.location;", []],
+    ["location++; r = location;", []],
+  ];
+  const profile = { runtimeName: '__rt', strictDescriptions: true, directEval: true, assignLocation: true };
+  for (const [src, calls] of cases) {
+    const want = run(src, false);
+    for (const lowering of [undefined, 'none']) {
+      if (lowering === 'none' && /class|\*\*=|\|\|=/.test(src)) continue;
+      // ES5 block scoping turns a top-level block's `let location` into `var location`,
+      // a declaration of the global (with or without the option): only unlowered.
+      if (lowering === undefined && /let location/.test(src)) continue;
+      const opts2 = { ...opts, ...profile, sourceMap: false, ...(lowering ? { _lowering: lowering } : {}) };
+      const out = transform(src, opts2).code;
+      const got = run(out, true);
+      assert.equal(got.out, want.out, `${src}\n${out}`);
+      if (lowering === undefined) assert.deepEqual(got.calls, calls, `${src}\n${out}`);
+    }
+  }
+  // Off by default, type check.
+  assert.ok(!transform('location = u', opts).code.includes('assignLocation'));
+  assert.equal(transform('location = u', { ...opts, assignLocation: true }).code, '/* taintflow:transformed */taintflow.assignLocation(u);');
+  assert.throws(() => transform('location = u', { ...opts, assignLocation: 1 }), /options.assignLocation must be a boolean/);
 });
 
 // The runtime sees every argument of a direct eval, once, and only direct evals.

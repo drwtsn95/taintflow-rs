@@ -1,0 +1,17 @@
+[package]
+name = "taintflow-transform"
+edition.workspace = true
+license = "MIT"
+version.workspace = true
+
+[features]
+# Exposes `test_util::taint_str` (parse + passes + compact codegen) for tests.
+test-util = []
+
+[dependencies]
+# Fast hashing for the passes' identifier sets (already a dependency of SWC).
+rustc-hash = "2"
+swc_core.workspace = true
+
+[dev-dependencies]
+taintflow-transform = { path = ".", features = ["test-util"] }

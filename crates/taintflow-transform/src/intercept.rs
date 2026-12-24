@@ -1,0 +1,415 @@
+//! Interception of expressions (Babel `visitor/{Member,Call,New,Binary,
+//! Logical,Unary}Expression.ts` + `interception/`).
+//!
+//! Post-order: children are transformed before the parent; the produced
+//! `RT.intercept({...}).value` is not revisited.
+//!
+//! Out of scope here: optional chains (`OptChain`) are lowered before this
+//! pass in the pipeline and are left untouched; `super(...)`/`import(...)`
+//! calls are left untouched (children still visited).
+//!
+//! `await`/`yield` never go into a generated arrow (`() => E(x)` would not
+//! parse): a node whose subtree holds one outside nested functions (top-level
+//! `await` in modules; any `await`/`yield` when lowering is off) is left
+//! un-intercepted; its await-free sub-expressions are still instrumented.
+//! The flag is propagated up during the post-order walk (`suspends`).
+
+use swc_core::common::{Span, Spanned, SyntaxContext, DUMMY_SP};
+use swc_core::ecma::ast::*;
+use swc_core::ecma::visit::{VisitMut, VisitMutWith};
+
+use crate::{release, RUNTIME};
+
+pub(crate) struct Intercept {
+    /// Context for references to the runtime global.
+    rt_ctxt: SyntaxContext,
+    /// The expression just visited contains `await`/`yield` that is not inside
+    /// a nested function (set bottom-up, reset on entry to each expression).
+    suspends: bool,
+}
+
+impl Intercept {
+    pub(crate) fn new(unresolved_mark: swc_core::common::Mark) -> Self {
+        Self { rt_ctxt: SyntaxContext::empty().apply_mark(unresolved_mark), suspends: false }
+    }
+
+    fn rt(&self) -> Expr {
+        Ident::new(RUNTIME.into(), DUMMY_SP, self.rt_ctxt).into()
+    }
+
+    /// `RT.<name>`
+    fn rt_member(&self, name: &str) -> Expr {
+        member(self.rt(), name, DUMMY_SP)
+    }
+
+    /// `E(x)` — Babel `EvaluatedExpression.ast`.
+    fn evaluated(&self, e: Box<Expr>) -> Expr {
+        if is_interception(&e, self.rt_ctxt) {
+            match *e {
+                Expr::Member(m) => return *m.obj,
+                _ => unreachable!(),
+            }
+        }
+        match *e {
+            Expr::Ident(id) => self.new_rt("Identifier", arrow(Expr::Ident(id))),
+            other => self.new_rt("RValue", other),
+        }
+    }
+
+    /// `new RT.<class>(arg)`
+    fn new_rt(&self, class: &str, arg: Expr) -> Expr {
+        NewExpr {
+            span: DUMMY_SP,
+            ctxt: SyntaxContext::empty(),
+            callee: Box::new(self.rt_member(class)),
+            args: Some(vec![arg.into()]),
+            type_args: None,
+        }
+        .into()
+    }
+
+    /// `() => E(x)`
+    fn quoted(&self, e: Box<Expr>) -> Expr {
+        arrow(self.evaluated(e))
+    }
+
+    /// `RT.intercept({type, ...fields}).value`, carrying the original span.
+    fn intercepted(&self, span: Span, ty: &str, fields: Vec<(&str, Expr)>) -> Expr {
+        let props = std::iter::once(("type", str_lit(ty)))
+            .chain(fields)
+            .map(|(k, v)| {
+                PropOrSpread::Prop(Box::new(Prop::KeyValue(KeyValueProp {
+                    key: PropName::Ident(IdentName::new(k.into(), DUMMY_SP)),
+                    value: Box::new(v),
+                })))
+            })
+            .collect();
+        let call = CallExpr {
+            span,
+            ctxt: SyntaxContext::empty(),
+            callee: Callee::Expr(Box::new(self.rt_member("intercept"))),
+            args: vec![Expr::Object(ObjectLit { span: DUMMY_SP, props }).into()],
+            type_args: None,
+        };
+        member(call.into(), "value", span)
+    }
+
+    fn intercept_member(&self, m: MemberExpr) -> Expr {
+        let prop = match m.prop {
+            MemberProp::Ident(name) => Box::new(str_lit(&name.sym)),
+            MemberProp::Computed(c) => c.expr,
+            // Private names do not survive ES5 lowering.
+            MemberProp::PrivateName(_) => {
+                panic!("MemberExpression with a private name is not supported by taintflow")
+            }
+        };
+        self.intercepted(
+            m.span,
+            "MemberExpression",
+            vec![("object", self.quoted(m.obj)), ("property", self.quoted(prop))],
+        )
+    }
+
+    fn quoted_args(&self, ty: &str, args: Vec<ExprOrSpread>) -> Expr {
+        let elems = args
+            .into_iter()
+            .map(|a| {
+                if a.spread.is_some() {
+                    panic!(
+                        "Some argument of {ty} is not Expression. \
+                         Make sure you properly transpiled your source to ES5 before."
+                    );
+                }
+                Some(self.evaluated(a.expr).into())
+            })
+            .collect();
+        arrow(Expr::Array(ArrayLit { span: DUMMY_SP, elems }))
+    }
+
+    /// Returns the replacement for an already child-visited expression, if
+    /// it is one of the intercepted node types.
+    fn intercept_expr(&self, e: &mut Expr) -> Option<Expr> {
+        let span = e.span();
+        Some(match e {
+            Expr::Member(_) => {
+                let Expr::Member(m) = take(e) else { unreachable!() };
+                self.intercept_member(m)
+            }
+            Expr::Call(CallExpr { callee: Callee::Expr(_), .. }) => {
+                let Expr::Call(c) = take(e) else { unreachable!() };
+                let Callee::Expr(callee) = c.callee else { unreachable!() };
+                self.intercepted(
+                    span,
+                    "CallExpression",
+                    vec![
+                        ("callee", self.quoted(callee)),
+                        ("arguments", self.quoted_args("CallExpression", c.args)),
+                    ],
+                )
+            }
+            Expr::New(_) => {
+                let Expr::New(n) = take(e) else { unreachable!() };
+                self.intercepted(
+                    span,
+                    "NewExpression",
+                    vec![
+                        ("callee", self.quoted(n.callee)),
+                        ("arguments", self.quoted_args("NewExpression", n.args.unwrap_or_default())),
+                    ],
+                )
+            }
+            Expr::Bin(_) => {
+                let Expr::Bin(b) = take(e) else { unreachable!() };
+                let ty = match b.op {
+                    BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::NullishCoalescing => {
+                        "LogicalExpression"
+                    }
+                    _ => "BinaryExpression",
+                };
+                self.intercepted(
+                    span,
+                    ty,
+                    vec![
+                        ("operator", str_lit(b.op.as_str())),
+                        ("left", self.quoted(b.left)),
+                        ("right", self.quoted(b.right)),
+                    ],
+                )
+            }
+            Expr::Unary(_) => {
+                let Expr::Unary(u) = take(e) else { unreachable!() };
+                self.intercepted(
+                    span,
+                    "UnaryExpression",
+                    vec![("operator", str_lit(u.op.as_str())), ("argument", self.quoted(u.arg))],
+                )
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl Intercept {
+    /// Visits the children of `e`. A member callee of a call (or the member tag
+    /// of a tagged template) is intercepted only if the whole node does not
+    /// suspend: an intercepted call keeps the receiver through the runtime,
+    /// a plain `o.m(await x)` must keep `o.m` plain so that `this` stays `o`.
+    /// Its object and computed property are instrumented either way.
+    fn visit_children_keep_this(&mut self, e: &mut Expr) {
+        match callee_slot(e) {
+            Some(callee) => {
+                while let Expr::Paren(p) = &mut **callee {
+                    *callee = std::mem::take(&mut p.expr);
+                }
+                if !callee.is_member() {
+                    e.visit_mut_children_with(self);
+                    // Not intercepted (it suspends), but its callee was
+                    // (`(o.m || 0)(await x)`, `f()(await x)`): called as
+                    // `RT.intercept(…).value(…)` it would get the interception
+                    // as `this`; `(0, …)` keeps `this` undefined.
+                    if self.suspends {
+                        if let Some(callee) = callee_slot(e) {
+                            if callee.is_member() {
+                                let c = take(callee);
+                                **callee = Expr::Seq(SeqExpr {
+                                    span: DUMMY_SP,
+                                    exprs: vec![Box::new(Expr::Lit(Lit::Num(Number::from(0.0)))), Box::new(c)],
+                                });
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            None => return e.visit_mut_children_with(self),
+        }
+        {
+            let Some(callee) = callee_slot(e) else { unreachable!() };
+            let Expr::Member(m) = &mut **callee else { unreachable!() };
+            m.obj.visit_mut_with(self);
+            if let MemberProp::Computed(c) = &mut m.prop {
+                c.expr.visit_mut_with(self);
+            }
+        }
+        match e {
+            Expr::Call(c) => c.args.visit_mut_with(self),
+            Expr::TaggedTpl(t) => t.tpl.visit_mut_with(self),
+            _ => unreachable!(),
+        }
+        if !self.suspends {
+            let Some(callee) = callee_slot(e) else { unreachable!() };
+            let Expr::Member(m) = take(callee) else { unreachable!() };
+            **callee = self.intercept_member(m);
+        }
+    }
+}
+
+/// The callee of a call / the tag of a tagged template.
+fn callee_slot(e: &mut Expr) -> Option<&mut Box<Expr>> {
+    match e {
+        Expr::Call(CallExpr { callee: Callee::Expr(c), .. }) => Some(c),
+        Expr::TaggedTpl(t) => Some(&mut t.tag),
+        _ => None,
+    }
+}
+
+impl VisitMut for Intercept {
+    fn visit_mut_expr(&mut self, e: &mut Expr) {
+        // Babel drops parentheses at parse time; `fixer` re-adds needed ones.
+        while let Expr::Paren(p) = e {
+            *e = *std::mem::take(&mut p.expr);
+        }
+        let outer = std::mem::replace(&mut self.suspends, false);
+        self.visit_children_keep_this(e);
+        if matches!(e, Expr::Await(_) | Expr::Yield(_)) {
+            self.suspends = true;
+        }
+        if !self.suspends {
+            if let Some(replacement) = self.intercept_expr(e) {
+                *e = replacement;
+            }
+        }
+        self.suspends |= outer;
+    }
+
+    // Function boundaries: an `await`/`yield` inside does not suspend the
+    // enclosing expression.
+    fn visit_mut_function(&mut self, f: &mut Function) {
+        let outer = std::mem::replace(&mut self.suspends, false);
+        f.visit_mut_children_with(self);
+        self.suspends = outer;
+    }
+
+    fn visit_mut_arrow_expr(&mut self, a: &mut ArrowExpr) {
+        let outer = std::mem::replace(&mut self.suspends, false);
+        a.visit_mut_children_with(self);
+        self.suspends = outer;
+    }
+
+    fn visit_mut_class(&mut self, c: &mut Class) {
+        let outer = std::mem::replace(&mut self.suspends, false);
+        c.visit_mut_children_with(self);
+        self.suspends = outer;
+    }
+
+    /// `a.b = c` / `a.b++` targets: SWC keeps them out of `Expr`.
+    fn visit_mut_simple_assign_target(&mut self, t: &mut SimpleAssignTarget) {
+        while let SimpleAssignTarget::Paren(p) = t {
+            match *std::mem::take(&mut p.expr) {
+                Expr::Member(m) => *t = SimpleAssignTarget::Member(m),
+                Expr::Ident(id) => *t = SimpleAssignTarget::Ident(id.into()),
+                Expr::Paren(inner) => *t = SimpleAssignTarget::Paren(inner),
+                other => {
+                    p.expr = Box::new(other);
+                    break;
+                }
+            }
+        }
+        let outer = std::mem::replace(&mut self.suspends, false);
+        t.visit_mut_children_with(self);
+        let suspends = self.suspends;
+        self.suspends |= outer;
+        if suspends {
+            return;
+        }
+        if let SimpleAssignTarget::Member(m) = t {
+            let m = std::mem::replace(m, MemberExpr::default());
+            match self.intercept_member(m) {
+                Expr::Member(out) => *t = SimpleAssignTarget::Member(out),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    // Release of conditions (Babel `visitor/{If,Conditional,While,DoWhile,For,
+    // Switch,SwitchCase}.ts`): on exit, after the test was intercepted.
+    fn visit_mut_if_stmt(&mut self, n: &mut IfStmt) {
+        n.visit_mut_children_with(self);
+        release::release(self.rt_ctxt, &mut n.test);
+    }
+
+    fn visit_mut_cond_expr(&mut self, n: &mut CondExpr) {
+        n.visit_mut_children_with(self);
+        release::release(self.rt_ctxt, &mut n.test);
+    }
+
+    fn visit_mut_while_stmt(&mut self, n: &mut WhileStmt) {
+        n.visit_mut_children_with(self);
+        release::release(self.rt_ctxt, &mut n.test);
+    }
+
+    fn visit_mut_do_while_stmt(&mut self, n: &mut DoWhileStmt) {
+        n.visit_mut_children_with(self);
+        release::release(self.rt_ctxt, &mut n.test);
+    }
+
+    fn visit_mut_for_stmt(&mut self, n: &mut ForStmt) {
+        n.visit_mut_children_with(self);
+        if let Some(t) = &mut n.test {
+            release::release(self.rt_ctxt, t);
+        }
+    }
+
+    fn visit_mut_switch_stmt(&mut self, n: &mut SwitchStmt) {
+        n.visit_mut_children_with(self);
+        release::release(self.rt_ctxt, &mut n.discriminant);
+    }
+
+    fn visit_mut_switch_case(&mut self, n: &mut SwitchCase) {
+        n.visit_mut_children_with(self);
+        if let Some(t) = &mut n.test {
+            release::release(self.rt_ctxt, t);
+        }
+    }
+
+    /// Leave optional chains as they are (lowered before this pass); still
+    /// intercept inside their sub-expressions, as Babel does.
+    fn visit_mut_opt_chain_expr(&mut self, o: &mut OptChainExpr) {
+        o.visit_mut_children_with(self);
+    }
+}
+
+/// Our own output: `RT.intercept(...).value` (non-computed `value` over a call).
+fn is_interception(e: &Expr, rt_ctxt: SyntaxContext) -> bool {
+    matches!(e, Expr::Member(MemberExpr { obj, prop: MemberProp::Ident(p), .. })
+        if &*p.sym == "value" && matches!(&**obj, Expr::Call(CallExpr {
+            callee: Callee::Expr(c), ..
+        }) if is_rt_intercept(c, rt_ctxt)))
+}
+
+fn is_rt_intercept(e: &Expr, rt_ctxt: SyntaxContext) -> bool {
+    matches!(e, Expr::Member(MemberExpr { obj, prop: MemberProp::Ident(p), .. })
+        if &*p.sym == "intercept" && matches!(&**obj, Expr::Ident(i) if &*i.sym == RUNTIME && i.ctxt == rt_ctxt))
+}
+
+fn take(e: &mut Expr) -> Expr {
+    std::mem::replace(e, Expr::Invalid(Invalid { span: DUMMY_SP }))
+}
+
+fn member(obj: Expr, name: &str, span: Span) -> Expr {
+    MemberExpr {
+        span,
+        obj: Box::new(obj),
+        prop: MemberProp::Ident(IdentName::new(name.into(), DUMMY_SP)),
+    }
+    .into()
+}
+
+fn str_lit(s: &str) -> Expr {
+    Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: s.into(), raw: None }))
+}
+
+/// `() => body`
+fn arrow(body: Expr) -> Expr {
+    ArrowExpr {
+        span: DUMMY_SP,
+        ctxt: SyntaxContext::empty(),
+        params: vec![],
+        body: Box::new(ArrowFunctionBody::Expr(Box::new(body))),
+        is_async: false,
+        is_generator: false,
+        type_params: None,
+        return_type: None,
+    }
+    .into()
+}

@@ -42,7 +42,8 @@ function pipelineFor(options) {
     const o = referenceOptions(options);
     // Instrumentation options.
     const runtimeName = o.runtimeName ?? undefined;
-    if (runtimeName !== undefined && !(typeof runtimeName === "string" && babel.types.isValidIdentifier(runtimeName))) {
+    if (runtimeName !== undefined && !(typeof runtimeName === "string" && babel.types.isValidIdentifier(runtimeName) &&
+        !RESERVED_RUNTIME_NAMES.has(runtimeName))) {
         throw new Error(`reference: invalid runtimeName ${JSON.stringify(runtimeName)}`);
     }
     // Lowering options.
@@ -67,6 +68,9 @@ function pipelineFor(options) {
 // expression whose object is an identifier named `runtimeName` (by name only), and
 // a call or `new` whose callee is such a member (its arguments still are). Without the
 // option the plugin is used as it is (no exemption).
+
+// Identifiers that cannot hold the runtime (as on the Rust side).
+const RESERVED_RUNTIME_NAMES = new Set(["arguments", "eval", "undefined", "NaN", "Infinity", "globalThis"]);
 
 const PLACEHOLDERS = new Set(["DESCRIPTION", "IDENTIFIER", "EXPRESSION", "TARGET"]);
 const variants = new Map();

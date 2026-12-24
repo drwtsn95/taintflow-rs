@@ -61,8 +61,9 @@ pub struct Options {
 
     // Instrumentation options (the taint pass).
     /// Name of the runtime global in the generated code; `None` is
-    /// `taintflow`. Must be an identifier that is not a reserved word, else
-    /// the transform fails with [`Error::Transform`]. When given (even as
+    /// `taintflow`. Must be an identifier that is not a reserved word nor
+    /// one of `taintflow_transform::RESERVED_RUNTIME_NAMES` (`arguments`,
+    /// `eval`, …), else the transform fails with [`Error::Transform`]. When given (even as
     /// `taintflow`), members of the runtime object (`rt.x`, `rt.f(…)`,
     /// `new rt.C(…)`, with `rt` the identifier of that name) are not intercepted;
     /// without it every member expression is, as in v1.

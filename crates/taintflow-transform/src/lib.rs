@@ -57,9 +57,18 @@ impl TaintConfig {
     }
 }
 
+/// Names that are identifiers but cannot hold the runtime: `arguments`
+/// (inside a function it is that function's arguments object), `eval`
+/// (`eval.intercept` would not be the runtime's, and a direct eval is a
+/// special form), the non-writable globals `undefined`, `NaN`, `Infinity`,
+/// and `globalThis` (every `globalThis.x` of the code would count as a
+/// runtime member and go uninstrumented).
+pub const RESERVED_RUNTIME_NAMES: &[&str] = &["arguments", "eval", "undefined", "NaN", "Infinity", "globalThis"];
+
 /// Whether `name` can name the runtime: an IdentifierName (no escapes) that
 /// is not a reserved word, also in strict code and modules (`let`, `yield`,
-/// `await`, …); `null`, `true` and `false` are reserved too.
+/// `await`, …; `null`, `true` and `false` are reserved too), nor one of
+/// [`RESERVED_RUNTIME_NAMES`].
 pub fn check_runtime_name(name: &str) -> Result<(), String> {
     let mut chars = name.chars();
     let ident = chars.next().is_some_and(Ident::is_valid_start) && chars.all(Ident::is_valid_continue);
@@ -69,6 +78,9 @@ pub fn check_runtime_name(name: &str) -> Result<(), String> {
     let atom = Atom::from(name);
     if atom.is_reserved() || atom.is_reserved_in_strict_mode(true) {
         return Err(format!("invalid runtime name {name:?}: a reserved word"));
+    }
+    if RESERVED_RUNTIME_NAMES.contains(&name) {
+        return Err(format!("invalid runtime name {name:?}: a global that cannot hold the runtime"));
     }
     Ok(())
 }

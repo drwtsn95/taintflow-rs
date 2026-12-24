@@ -34,6 +34,7 @@ reading of the specification.
     `runtimeName` (by name, bound or not), and a call or `new` whose callee is such a
     member; arguments and computed keys are still instrumented. Corpus code rarely
     contains such members, so this part rests on the unit tests.
-  - The name is validated with `t.isValidIdentifier`.
+  - The name is validated with `t.isValidIdentifier`, and `arguments`, `eval`,
+    `undefined`, `NaN`, `Infinity` and `globalThis` are refused, as on the Rust side.
 
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

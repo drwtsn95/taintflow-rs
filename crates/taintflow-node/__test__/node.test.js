@@ -104,6 +104,7 @@ test('runtimeName', () => {
   assert.equal(transform('taintflow.x', { ...opts, runtimeName: undefined }).code, v1);
   assert.equal(transform('taintflow.x', { ...opts, runtimeName: null }).code, v1);
   for (const [name, msg] of [['1x', 'invalid runtime name "1x": not an identifier'], ['let', 'invalid runtime name "let": a reserved word'],
+    ['arguments', 'invalid runtime name "arguments": a global that cannot hold the runtime'],
     [1, 'options.runtimeName must be a string, got a number'], [{}, 'options.runtimeName must be a string, got an object']]) {
     assert.throws(() => transform('a.b', { ...opts, runtimeName: name }), (e) => {
       assert.equal(e.code, 'Transform');

@@ -53,7 +53,7 @@ test("runtimeName: members of the runtime object are not intercepted", () => {
     assert.equal(refTaintOnly("function f(__rt) { return __rt.x }", o).code, "/* taintflow:transformed */function f(__rt){return __rt.x}");
 });
 test("runtimeName: invalid names throw", () => {
-    for (const n of ["1x", "a-b", "class", "let", "await", "", 1]) {
+    for (const n of ["1x", "a-b", "class", "let", "await", "", 1, "arguments", "eval", "undefined", "NaN", "Infinity", "globalThis"]) {
         assert.throws(() => refTaintOnly("a", {...S, options: {runtimeName: n}}), /invalid runtimeName/);
     }
 });

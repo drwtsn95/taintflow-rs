@@ -67,6 +67,11 @@ const { code, map } = transform(source, {
 // map is a JSON string (or null if sourceMap is false); use JSON.parse(map)
 ```
 
+Only own properties of the options object are read (inherited ones, e.g. from
+`Object.prototype` or a prototype object, are ignored), so a polluted prototype cannot
+change the options; a class instance or `Object.assign` copy works as long as the keys
+are its own.
+
 `transform` is synchronous. Errors are thrown with `e.code` of `'Parse'` (plus 1-based
 `e.line` and 0-based `e.column`), `'Transform'`, `'Internal'` or `'Limit'` (output over a
 size limit; reserved: the addon sets no limit, so it does not occur yet). `'Transform'` covers
@@ -141,8 +146,11 @@ Instrumentation (the taint pass):
 - `runtimeName`: the name of the runtime global in the generated code (`intercept`,
   `Identifier`, `RValue`, `Flow.of(…).release()`, in user code and inlined helpers alike).
   An identifier (no escapes) that is not a reserved word, also not in strict code or
-  modules (`let`, `static`, `yield`, `await`, `enum`, `null`, …), else a `Transform`
-  error. User references to any name, `taintflow` included, are instrumented as usual.
+  modules (`let`, `static`, `yield`, `await`, `enum`, `null`, …), and none of
+  `arguments`, `eval`, `undefined`, `NaN`, `Infinity`, `globalThis` (inside a function
+  `arguments` is that function's own object; the non-writable globals cannot hold the
+  runtime; with `globalThis` every `globalThis.x` would go uninstrumented), else a
+  `Transform` error. User references to any name, `taintflow` included, are instrumented as usual.
   When the option is given (even as `taintflow`), members of the runtime object are not
   intercepted: a member expression whose object is an identifier named `runtimeName`
   (matched by name, bound or not; `__rt.x`, `__rt[k]`, also as an assignment target), and a call or `new` of such a

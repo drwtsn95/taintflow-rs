@@ -99,7 +99,7 @@ fn compound_assignment_to_a_runtime_member() {
 
 #[test]
 fn valid_names() {
-    for n in ["__rt", "$", "_", "rt1", "$rt$", "RT", "ünï", "a\u{200c}b", "taintflow", "eval", "arguments", "int", "undefined", "async", "of", "get"] {
+    for n in ["__rt", "$", "_", "rt1", "$rt$", "RT", "ünï", "a\u{200c}b", "taintflow", "int", "async", "of", "get", "window", "self", "Eval", "args"] {
         assert_eq!(check_runtime_name(n), Ok(()), "{n:?}");
     }
 }
@@ -117,5 +117,10 @@ fn invalid_names() {
     ] {
         let e = check_runtime_name(n).unwrap_err();
         assert!(e.ends_with("a reserved word"), "{n:?}: {e}");
+    }
+    for n in ["arguments", "eval", "undefined", "NaN", "Infinity", "globalThis"] {
+        let e = check_runtime_name(n).unwrap_err();
+        assert_eq!(e, format!("invalid runtime name {n:?}: a global that cannot hold the runtime"));
+        assert!(TaintConfig::with_runtime_name(n).is_err());
     }
 }

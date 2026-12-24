@@ -13,7 +13,8 @@ export interface TransformOptions {
   // Instrumentation options.
   /**
    * Name of the runtime global in the generated code; default `taintflow`.
-   * An identifier that is not a reserved word (else a `Transform` error).
+   * An identifier that is not a reserved word nor one of `arguments`, `eval`,
+   * `undefined`, `NaN`, `Infinity`, `globalThis` (else a `Transform` error).
    * When given, members of the runtime object (`rt.x`, `rt.f(…)`) are not
    * intercepted.
    */

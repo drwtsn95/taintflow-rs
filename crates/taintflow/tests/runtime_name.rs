@@ -43,7 +43,7 @@ fn explicit_default_name_skips_runtime_members() {
 
 #[test]
 fn invalid_names_are_transform_errors() {
-    for n in ["", "1x", "a-b", "class", "let", "await", "null"] {
+    for n in ["", "1x", "a-b", "class", "let", "await", "null", "arguments", "eval", "undefined", "NaN", "Infinity", "globalThis"] {
         match run("a.b", Some(n), Lowering::Es5) {
             Err(Error::Transform(m)) => assert!(m.starts_with("invalid runtime name"), "{n:?}: {m}"),
             other => panic!("{n:?}: {other:?}"),

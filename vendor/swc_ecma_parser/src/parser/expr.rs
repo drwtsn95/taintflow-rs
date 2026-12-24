@@ -153,7 +153,12 @@ impl<I: Tokens> Parser<I> {
         all(debug_assertions, feature = "tracing-spans"),
         tracing::instrument(level = "debug", skip_all)
     )]
+    /// taintflow patch: one level of nesting.
     pub(crate) fn parse_assignment_expr(&mut self) -> PResult<Box<Expr>> {
+        self.nest(Self::parse_assignment_expr_unnested)
+    }
+
+    fn parse_assignment_expr_unnested(&mut self) -> PResult<Box<Expr>> {
         trace_cur!(self, parse_assignment_expr);
 
         if self.input().is(Token::JSXTagStart) && self.input().syntax().typescript() {
@@ -297,7 +302,12 @@ impl<I: Tokens> Parser<I> {
         self.parse_member_expr_or_new_expr(false)
     }
 
+    /// taintflow patch: one level of nesting.
     pub(super) fn parse_unary_expr(&mut self) -> PResult<Box<Expr>> {
+        self.nest(Self::parse_unary_expr_unnested)
+    }
+
+    fn parse_unary_expr_unnested(&mut self) -> PResult<Box<Expr>> {
         trace_cur!(self, parse_unary_expr);
 
         let cur = self.input().cur();
@@ -536,7 +546,12 @@ impl<I: Tokens> Parser<I> {
         all(debug_assertions, feature = "tracing-spans"),
         tracing::instrument(level = "debug", skip_all)
     )]
+    /// taintflow patch: one level of nesting.
     pub(crate) fn parse_lhs_expr(&mut self) -> PResult<Box<Expr>> {
+        self.nest(Self::parse_lhs_expr_unnested)
+    }
+
+    fn parse_lhs_expr_unnested(&mut self) -> PResult<Box<Expr>> {
         trace_cur!(self, parse_lhs_expr);
 
         let cur = self.input().cur();
@@ -1310,24 +1325,29 @@ impl<I: Tokens> Parser<I> {
 
         let syntax = self.input().syntax();
 
-        if !syntax.typescript() {
-            loop {
-                expr = match self
-                    .parse_subscript_without_type_args::<NO_COMPUTED>(expr, no_call, syntax)?
-                {
-                    (expr, false) => return Ok(expr.into()),
-                    (expr, true) => expr,
+        // taintflow patch: each step nests `expr` one level deeper.
+        self.keep_nesting(|p| {
+            if !syntax.typescript() {
+                loop {
+                    p.deepen()?;
+                    expr = match p
+                        .parse_subscript_without_type_args::<NO_COMPUTED>(expr, no_call, syntax)?
+                    {
+                        (expr, false) => return Ok(expr.into()),
+                        (expr, true) => expr,
+                    }
+                }
+            } else {
+                let start = expr.span_lo();
+                loop {
+                    p.deepen()?;
+                    expr = match p.parse_subscript::<NO_COMPUTED>(start, expr, context)? {
+                        PostfixStep::Continue(expr) => expr,
+                        PostfixStep::Finish(parsed) => return Ok(parsed),
+                    }
                 }
             }
-        } else {
-            let start = expr.span_lo();
-            loop {
-                expr = match self.parse_subscript::<NO_COMPUTED>(start, expr, context)? {
-                    PostfixStep::Continue(expr) => expr,
-                    PostfixStep::Finish(parsed) => return Ok(parsed),
-                }
-            }
-        }
+        })
     }
 
     /// Continue a postfix chain or return a constructor-owned type argument
@@ -1957,7 +1977,16 @@ impl<I: Tokens> Parser<I> {
             .map(|parsed| parsed.expression)
     }
 
+    /// taintflow patch: one level of nesting.
     fn parse_member_expr_or_new_expr_inner(
+        &mut self,
+        is_new_expr: bool,
+        context: LhsContext,
+    ) -> PResult<PostfixExpression> {
+        self.nest(|p| p.parse_member_expr_or_new_expr_unnested(is_new_expr, context))
+    }
+
+    fn parse_member_expr_or_new_expr_unnested(
         &mut self,
         is_new_expr: bool,
         context: LhsContext,
@@ -2156,8 +2185,10 @@ impl<I: Tokens> Parser<I> {
         mut left: Box<Expr>,
         mut min_prec: u8,
     ) -> PResult<Box<Expr>> {
-        loop {
-            let (next_left, next_prec) = self.parse_bin_op_recursively_inner(left, min_prec)?;
+        // taintflow patch: each step nests `left` one level deeper.
+        self.keep_nesting(|p| loop {
+            p.deepen()?;
+            let (next_left, next_prec) = p.parse_bin_op_recursively_inner(left, min_prec)?;
 
             let Some(next_prec) = next_prec else {
                 return Ok(next_left);
@@ -2165,7 +2196,7 @@ impl<I: Tokens> Parser<I> {
 
             min_prec = next_prec;
             left = next_left;
-        }
+        })
     }
 
     /// Returns `(left, Some(next_prec))` or `(expr, None)`.

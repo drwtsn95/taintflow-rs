@@ -68,6 +68,8 @@ pub enum SyntaxError {
     SetterReturnType,
 
     TopLevelAwaitInScript,
+    /// taintflow patch: the input nests deeper than `Parser::set_max_nesting`.
+    NestingTooDeep,
 
     LegacyDecimal,
     LegacyOctal,
@@ -311,6 +313,7 @@ impl SyntaxError {
             SyntaxError::PrivateNameInInterface => {
                 "private names are not allowed in interface".into()
             }
+            SyntaxError::NestingTooDeep => "input nesting too deep".into(),
             SyntaxError::TopLevelAwaitInScript => {
                 "top level await is only allowed in module".into()
             }

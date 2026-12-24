@@ -173,6 +173,7 @@ impl Scope {
     {
         let mut latest_n = FxHashMap::default();
         let mut n = 0;
+        let mut assigned = None;
 
         for id in queue {
             if renamer.preserve_name(&id)
@@ -211,7 +212,7 @@ impl Scope {
                     continue;
                 }
 
-                if self.can_rename(&id, &sym, reverse) {
+                if self.can_rename_normal(&id, &sym, reverse, to, &mut assigned) {
                     let renamed = V::new_private(sym.clone());
                     if cfg!(debug_assertions) {
                         let renamed = renamed.to_id();
@@ -223,6 +224,9 @@ impl Scope {
                     }
                     latest_n.insert(id.0.clone(), n);
 
+                    if let Some(index) = &mut assigned {
+                        index.entry(sym.clone()).or_default().push(id.clone());
+                    }
                     reverse.push_entry(sym, id.clone());
                     to.insert(id.clone(), renamed);
                     break;
@@ -279,6 +283,51 @@ impl Scope {
     /// Returns `true` if this scope or a child scope will rename `id`.
     fn declares(&self, id: &Id) -> bool {
         self.data.queue.contains(id) || self.children.iter().any(|child| child.declares(id))
+    }
+
+    /// taintflow-rs patch: [`Scope::can_rename`] for normal mode, same
+    /// result without scanning every id ever named `symbol`.
+    ///
+    /// In normal mode one flat `ReverseMap` collects every assignment of the
+    /// program, so for a common name (`e`, `t` in minified code) the plain
+    /// scan visits every binding of that name in the file for each new one:
+    /// quadratic. `reverse[symbol]` holds exactly the ids `x` with
+    /// `to[x] == symbol` (both are filled together), so the conflict test
+    /// "some other `x` in `reverse[symbol]` is used by this scope" is the
+    /// same as "some other `x` in `self.data.all` has `to[x] == symbol`".
+    /// `assigned` indexes the ids of `self.data.all` already in `to` by their
+    /// assigned name; it is built on first use and kept up to date by
+    /// `rename_one_scope_in_normal_mode` (only this scope's queue is assigned
+    /// while it runs, and every queued id is in `self.data.all`).
+    fn can_rename_normal<V: RenamedVariable>(
+        &self,
+        id: &Id,
+        symbol: &Atom,
+        reverse: &ReverseMap,
+        to: &FxHashMap<Id, V>,
+        assigned: &mut Option<FxHashMap<Atom, Vec<Id>>>,
+    ) -> bool {
+        const SCAN_MAX: usize = 32;
+        if assigned.is_none() {
+            match reverse.flat_len(symbol) {
+                Some(n) if n > SCAN_MAX => {}
+                _ => return self.can_rename(id, symbol, reverse),
+            }
+        }
+        let index = assigned.get_or_insert_with(|| {
+            let mut m: FxHashMap<Atom, Vec<Id>> = FxHashMap::default();
+            for x in &self.data.all {
+                if let Some(v) = to.get(x) {
+                    m.entry(v.atom().clone()).or_default().push(x.clone());
+                }
+            }
+            m
+        });
+        let ok = !index
+            .get(symbol)
+            .is_some_and(|xs| xs.iter().any(|x| x != id));
+        debug_assert_eq!(ok, self.can_rename(id, symbol, reverse));
+        ok
     }
 
     fn can_rename(&self, id: &Id, symbol: &Atom, reverse: &ReverseMap) -> bool {

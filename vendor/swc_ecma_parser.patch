@@ -1,0 +1,318 @@
+diff -ruN a/src/error.rs b/src/error.rs
+--- a/src/error.rs	2026-12-12 16:22:08.686833817 +0000
++++ b/src/error.rs	2026-12-12 16:22:08.694895965 +0000
+@@ -68,6 +68,8 @@
+     SetterReturnType,
+ 
+     TopLevelAwaitInScript,
++    /// taintflow patch: the input nests deeper than `Parser::set_max_nesting`.
++    NestingTooDeep,
+ 
+     LegacyDecimal,
+     LegacyOctal,
+@@ -311,6 +313,7 @@
+             SyntaxError::PrivateNameInInterface => {
+                 "private names are not allowed in interface".into()
+             }
++            SyntaxError::NestingTooDeep => "input nesting too deep".into(),
+             SyntaxError::TopLevelAwaitInScript => {
+                 "top level await is only allowed in module".into()
+             }
+diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
+--- a/src/parser/expr.rs	2026-12-12 16:22:08.689414586 +0000
++++ b/src/parser/expr.rs	2026-12-12 16:22:08.696772921 +0000
+@@ -153,7 +153,12 @@
+         all(debug_assertions, feature = "tracing-spans"),
+         tracing::instrument(level = "debug", skip_all)
+     )]
++    /// taintflow patch: one level of nesting.
+     pub(crate) fn parse_assignment_expr(&mut self) -> PResult<Box<Expr>> {
++        self.nest(Self::parse_assignment_expr_unnested)
++    }
++
++    fn parse_assignment_expr_unnested(&mut self) -> PResult<Box<Expr>> {
+         trace_cur!(self, parse_assignment_expr);
+ 
+         if self.input().is(Token::JSXTagStart) && self.input().syntax().typescript() {
+@@ -297,7 +302,12 @@
+         self.parse_member_expr_or_new_expr(false)
+     }
+ 
++    /// taintflow patch: one level of nesting.
+     pub(super) fn parse_unary_expr(&mut self) -> PResult<Box<Expr>> {
++        self.nest(Self::parse_unary_expr_unnested)
++    }
++
++    fn parse_unary_expr_unnested(&mut self) -> PResult<Box<Expr>> {
+         trace_cur!(self, parse_unary_expr);
+ 
+         let cur = self.input().cur();
+@@ -536,7 +546,12 @@
+         all(debug_assertions, feature = "tracing-spans"),
+         tracing::instrument(level = "debug", skip_all)
+     )]
++    /// taintflow patch: one level of nesting.
+     pub(crate) fn parse_lhs_expr(&mut self) -> PResult<Box<Expr>> {
++        self.nest(Self::parse_lhs_expr_unnested)
++    }
++
++    fn parse_lhs_expr_unnested(&mut self) -> PResult<Box<Expr>> {
+         trace_cur!(self, parse_lhs_expr);
+ 
+         let cur = self.input().cur();
+@@ -1310,24 +1325,29 @@
+ 
+         let syntax = self.input().syntax();
+ 
+-        if !syntax.typescript() {
+-            loop {
+-                expr = match self
+-                    .parse_subscript_without_type_args::<NO_COMPUTED>(expr, no_call, syntax)?
+-                {
+-                    (expr, false) => return Ok(expr.into()),
+-                    (expr, true) => expr,
++        // taintflow patch: each step nests `expr` one level deeper.
++        self.keep_nesting(|p| {
++            if !syntax.typescript() {
++                loop {
++                    p.deepen()?;
++                    expr = match p
++                        .parse_subscript_without_type_args::<NO_COMPUTED>(expr, no_call, syntax)?
++                    {
++                        (expr, false) => return Ok(expr.into()),
++                        (expr, true) => expr,
++                    }
+                 }
+-            }
+-        } else {
+-            let start = expr.span_lo();
+-            loop {
+-                expr = match self.parse_subscript::<NO_COMPUTED>(start, expr, context)? {
+-                    PostfixStep::Continue(expr) => expr,
+-                    PostfixStep::Finish(parsed) => return Ok(parsed),
++            } else {
++                let start = expr.span_lo();
++                loop {
++                    p.deepen()?;
++                    expr = match p.parse_subscript::<NO_COMPUTED>(start, expr, context)? {
++                        PostfixStep::Continue(expr) => expr,
++                        PostfixStep::Finish(parsed) => return Ok(parsed),
++                    }
+                 }
+             }
+-        }
++        })
+     }
+ 
+     /// Continue a postfix chain or return a constructor-owned type argument
+@@ -1957,11 +1977,20 @@
+             .map(|parsed| parsed.expression)
+     }
+ 
++    /// taintflow patch: one level of nesting.
+     fn parse_member_expr_or_new_expr_inner(
+         &mut self,
+         is_new_expr: bool,
+         context: LhsContext,
+     ) -> PResult<PostfixExpression> {
++        self.nest(|p| p.parse_member_expr_or_new_expr_unnested(is_new_expr, context))
++    }
++
++    fn parse_member_expr_or_new_expr_unnested(
++        &mut self,
++        is_new_expr: bool,
++        context: LhsContext,
++    ) -> PResult<PostfixExpression> {
+         trace_cur!(self, parse_member_expr_or_new_expr);
+ 
+         let cur = self.input().cur();
+@@ -2156,8 +2185,10 @@
+         mut left: Box<Expr>,
+         mut min_prec: u8,
+     ) -> PResult<Box<Expr>> {
+-        loop {
+-            let (next_left, next_prec) = self.parse_bin_op_recursively_inner(left, min_prec)?;
++        // taintflow patch: each step nests `left` one level deeper.
++        self.keep_nesting(|p| loop {
++            p.deepen()?;
++            let (next_left, next_prec) = p.parse_bin_op_recursively_inner(left, min_prec)?;
+ 
+             let Some(next_prec) = next_prec else {
+                 return Ok(next_left);
+@@ -2165,7 +2196,7 @@
+ 
+             min_prec = next_prec;
+             left = next_left;
+-        }
++        })
+     }
+ 
+     /// Returns `(left, Some(next_prec))` or `(expr, None)`.
+diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
+--- a/src/parser/mod.rs	2026-12-12 16:22:08.690281605 +0000
++++ b/src/parser/mod.rs	2026-12-12 16:22:08.697419348 +0000
+@@ -161,9 +161,66 @@
+     program_parse_mode: ProgramParseMode,
+     #[cfg(feature = "flow")]
+     allow_super_call: bool,
++    /// taintflow patch: nesting of the AST being built (see [`Parser::nest`]).
++    nesting: u32,
++    max_nesting: u32,
++    /// Sticky: set once `nesting` exceeded `max_nesting`.
++    too_deep: bool,
+ }
+ 
+ impl<I: Tokens> Parser<I> {
++    /// taintflow patch: makes the parser fail with
++    /// [`SyntaxError::NestingTooDeep`] instead of building an AST nested
++    /// deeper than `max` levels. Every recursive descent (statements,
++    /// assignment and unary expressions, left-hand sides, binding patterns)
++    /// and every step of the iterative chains (binary operators, member and
++    /// call chains, `else if`) is one level, so the depth of the AST, and
++    /// the recursion of the parser and of everything that later walks the
++    /// AST, is proportional to this limit. Default: unlimited.
++    pub fn set_max_nesting(&mut self, max: u32) {
++        self.max_nesting = max;
++    }
++
++    /// taintflow patch: whether the input exceeded the nesting limit (even if
++    /// a speculative parse swallowed the error).
++    pub fn nesting_too_deep(&self) -> bool {
++        self.too_deep
++    }
++
++    /// taintflow patch: one more level of nesting, until the caller restores
++    /// `nesting`.
++    #[inline(always)]
++    pub(crate) fn deepen(&mut self) -> PResult<()> {
++        self.nesting += 1;
++        if self.nesting > self.max_nesting || self.too_deep {
++            self.too_deep = true;
++            return Err(Error::new(self.input.cur_span(), SyntaxError::NestingTooDeep));
++        }
++        Ok(())
++    }
++
++    /// taintflow patch: runs `f` one level deeper.
++    #[inline(always)]
++    pub(crate) fn nest<R>(&mut self, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
++        let saved = self.nesting;
++        let r = match self.deepen() {
++            Ok(()) => f(self),
++            Err(e) => Err(e),
++        };
++        self.nesting = saved;
++        r
++    }
++
++    /// taintflow patch: runs `f`, which may [`Parser::deepen`] once per step
++    /// of an iterative chain, and restores the nesting afterwards.
++    #[inline(always)]
++    pub(crate) fn keep_nesting<R>(&mut self, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
++        let saved = self.nesting;
++        let r = f(self);
++        self.nesting = saved;
++        r
++    }
++
+     #[inline(always)]
+     pub fn input(&self) -> &Buffer<I> {
+         &self.input
+@@ -394,6 +451,9 @@
+             program_parse_mode: ProgramParseMode::None,
+             #[cfg(feature = "flow")]
+             allow_super_call: false,
++            nesting: 0,
++            max_nesting: u32::MAX,
++            too_deep: false,
+         };
+ 
+         // consume EOF
+diff -ruN a/src/parser/pat.rs b/src/parser/pat.rs
+--- a/src/parser/pat.rs	2026-12-12 16:22:08.690789595 +0000
++++ b/src/parser/pat.rs	2026-12-12 16:22:08.698120425 +0000
+@@ -575,7 +575,12 @@
+         Ok((left, None))
+     }
+ 
++    /// taintflow patch: one level of nesting.
+     pub(crate) fn parse_binding_pat_or_ident(&mut self, disallow_let: bool) -> PResult<Pat> {
++        self.nest(|p| p.parse_binding_pat_or_ident_unnested(disallow_let))
++    }
++
++    fn parse_binding_pat_or_ident_unnested(&mut self, disallow_let: bool) -> PResult<Pat> {
+         trace_cur!(self, parse_binding_pat_or_ident);
+ 
+         let cur = self.input().cur();
+diff -ruN a/src/parser/stmt.rs b/src/parser/stmt.rs
+--- a/src/parser/stmt.rs	2026-12-12 16:22:08.691246051 +0000
++++ b/src/parser/stmt.rs	2026-12-12 16:22:08.698477271 +0000
+@@ -748,14 +748,16 @@
+         } else {
+             let mut cur = None;
+ 
+-            let last = loop {
+-                if !self.input_mut().eat(Token::Else) {
+-                    break None;
++            // taintflow patch: each `else` nests the chain one level deeper.
++            let last = self.keep_nesting(|p| loop {
++                if !p.input_mut().eat(Token::Else) {
++                    break Ok(None);
+                 }
++                p.deepen()?;
+ 
+-                if !self.input().is(Token::If) {
++                if !p.input().is(Token::If) {
+                     // As we eat `else` above, we need to parse statement once.
+-                    let last = self.do_outside_of_statement_context(
++                    let last = p.do_outside_of_statement_context(
+                         StatementContext::IgnoreElseClause,
+                         |p| {
+                             p.do_outside_of_boundary_context(
+@@ -764,25 +766,25 @@
+                             )
+                         },
+                     )?;
+-                    break Some(last);
++                    break Ok(Some(last));
+                 }
+ 
+                 // We encountered `else if`
+ 
+-                let alt = self.do_inside_of_statement_context(
++                let alt = p.do_inside_of_statement_context(
+                     StatementContext::IgnoreElseClause,
+                     Self::parse_if_stmt,
+                 )?;
+ 
+                 match &mut cur {
+                     Some(cur) => {
+-                        self.adjust_if_else_clause(cur, Box::new(alt.into()));
++                        p.adjust_if_else_clause(cur, Box::new(alt.into()));
+                     }
+                     _ => {
+                         cur = Some(alt);
+                     }
+                 }
+-            };
++            })?;
+ 
+             match cur {
+                 Some(mut cur) => {
+@@ -1933,6 +1935,16 @@
+         &mut self,
+         grammar: StatementGrammar,
+         handle_import_export: impl Fn(&mut Self, Vec<Decorator>) -> PResult<Type>,
++    ) -> PResult<Type> {
++        // taintflow patch: one level of nesting.
++        self.nest(|p| p.parse_stmt_like_unnested(grammar, handle_import_export))
++    }
++
++    #[inline(always)]
++    fn parse_stmt_like_unnested<Type: From<Stmt>>(
++        &mut self,
++        grammar: StatementGrammar,
++        handle_import_export: impl Fn(&mut Self, Vec<Decorator>) -> PResult<Type>,
+     ) -> PResult<Type> {
+         trace_cur!(self, parse_stmt_like);
+ 

@@ -161,9 +161,66 @@ pub struct Parser<I: self::input::Tokens> {
     program_parse_mode: ProgramParseMode,
     #[cfg(feature = "flow")]
     allow_super_call: bool,
+    /// taintflow patch: nesting of the AST being built (see [`Parser::nest`]).
+    nesting: u32,
+    max_nesting: u32,
+    /// Sticky: set once `nesting` exceeded `max_nesting`.
+    too_deep: bool,
 }
 
 impl<I: Tokens> Parser<I> {
+    /// taintflow patch: makes the parser fail with
+    /// [`SyntaxError::NestingTooDeep`] instead of building an AST nested
+    /// deeper than `max` levels. Every recursive descent (statements,
+    /// assignment and unary expressions, left-hand sides, binding patterns)
+    /// and every step of the iterative chains (binary operators, member and
+    /// call chains, `else if`) is one level, so the depth of the AST, and
+    /// the recursion of the parser and of everything that later walks the
+    /// AST, is proportional to this limit. Default: unlimited.
+    pub fn set_max_nesting(&mut self, max: u32) {
+        self.max_nesting = max;
+    }
+
+    /// taintflow patch: whether the input exceeded the nesting limit (even if
+    /// a speculative parse swallowed the error).
+    pub fn nesting_too_deep(&self) -> bool {
+        self.too_deep
+    }
+
+    /// taintflow patch: one more level of nesting, until the caller restores
+    /// `nesting`.
+    #[inline(always)]
+    pub(crate) fn deepen(&mut self) -> PResult<()> {
+        self.nesting += 1;
+        if self.nesting > self.max_nesting || self.too_deep {
+            self.too_deep = true;
+            return Err(Error::new(self.input.cur_span(), SyntaxError::NestingTooDeep));
+        }
+        Ok(())
+    }
+
+    /// taintflow patch: runs `f` one level deeper.
+    #[inline(always)]
+    pub(crate) fn nest<R>(&mut self, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
+        let saved = self.nesting;
+        let r = match self.deepen() {
+            Ok(()) => f(self),
+            Err(e) => Err(e),
+        };
+        self.nesting = saved;
+        r
+    }
+
+    /// taintflow patch: runs `f`, which may [`Parser::deepen`] once per step
+    /// of an iterative chain, and restores the nesting afterwards.
+    #[inline(always)]
+    pub(crate) fn keep_nesting<R>(&mut self, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
+        let saved = self.nesting;
+        let r = f(self);
+        self.nesting = saved;
+        r
+    }
+
     #[inline(always)]
     pub fn input(&self) -> &Buffer<I> {
         &self.input
@@ -394,6 +451,9 @@ impl<I: Tokens> Parser<I> {
             program_parse_mode: ProgramParseMode::None,
             #[cfg(feature = "flow")]
             allow_super_call: false,
+            nesting: 0,
+            max_nesting: u32::MAX,
+            too_deep: false,
         };
 
         // consume EOF

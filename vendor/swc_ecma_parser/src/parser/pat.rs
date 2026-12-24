@@ -575,7 +575,12 @@ impl<I: Tokens> Parser<I> {
         Ok((left, None))
     }
 
+    /// taintflow patch: one level of nesting.
     pub(crate) fn parse_binding_pat_or_ident(&mut self, disallow_let: bool) -> PResult<Pat> {
+        self.nest(|p| p.parse_binding_pat_or_ident_unnested(disallow_let))
+    }
+
+    fn parse_binding_pat_or_ident_unnested(&mut self, disallow_let: bool) -> PResult<Pat> {
         trace_cur!(self, parse_binding_pat_or_ident);
 
         let cur = self.input().cur();

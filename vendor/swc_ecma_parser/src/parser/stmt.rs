@@ -748,14 +748,16 @@ impl<I: Tokens> Parser<I> {
         } else {
             let mut cur = None;
 
-            let last = loop {
-                if !self.input_mut().eat(Token::Else) {
-                    break None;
+            // taintflow patch: each `else` nests the chain one level deeper.
+            let last = self.keep_nesting(|p| loop {
+                if !p.input_mut().eat(Token::Else) {
+                    break Ok(None);
                 }
+                p.deepen()?;
 
-                if !self.input().is(Token::If) {
+                if !p.input().is(Token::If) {
                     // As we eat `else` above, we need to parse statement once.
-                    let last = self.do_outside_of_statement_context(
+                    let last = p.do_outside_of_statement_context(
                         StatementContext::IgnoreElseClause,
                         |p| {
                             p.do_outside_of_boundary_context(
@@ -764,25 +766,25 @@ impl<I: Tokens> Parser<I> {
                             )
                         },
                     )?;
-                    break Some(last);
+                    break Ok(Some(last));
                 }
 
                 // We encountered `else if`
 
-                let alt = self.do_inside_of_statement_context(
+                let alt = p.do_inside_of_statement_context(
                     StatementContext::IgnoreElseClause,
                     Self::parse_if_stmt,
                 )?;
 
                 match &mut cur {
                     Some(cur) => {
-                        self.adjust_if_else_clause(cur, Box::new(alt.into()));
+                        p.adjust_if_else_clause(cur, Box::new(alt.into()));
                     }
                     _ => {
                         cur = Some(alt);
                     }
                 }
-            };
+            })?;
 
             match cur {
                 Some(mut cur) => {
@@ -1930,6 +1932,16 @@ impl<I: Tokens> Parser<I> {
     /// Parse a statement, declaration or module item.
     #[inline(always)]
     pub(super) fn parse_stmt_like<Type: From<Stmt>>(
+        &mut self,
+        grammar: StatementGrammar,
+        handle_import_export: impl Fn(&mut Self, Vec<Decorator>) -> PResult<Type>,
+    ) -> PResult<Type> {
+        // taintflow patch: one level of nesting.
+        self.nest(|p| p.parse_stmt_like_unnested(grammar, handle_import_export))
+    }
+
+    #[inline(always)]
+    fn parse_stmt_like_unnested<Type: From<Stmt>>(
         &mut self,
         grammar: StatementGrammar,
         handle_import_export: impl Fn(&mut Self, Vec<Decorator>) -> PResult<Type>,

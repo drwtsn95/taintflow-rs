@@ -14,6 +14,15 @@ impl ReverseMap<'_> {
         self.inner.entry(key).or_default().push(id);
     }
 
+    /// taintflow-rs patch: for a map without parent (normal mode), the
+    /// number of ids `key` was assigned to.
+    pub fn flat_len(&self, key: &Atom) -> Option<usize> {
+        if self.prev.is_some() {
+            return None;
+        }
+        Some(self.inner.get(key).map_or(0, Vec::len))
+    }
+
     fn iter(&self) -> Iter<'_> {
         Iter { cur: Some(self) }
     }

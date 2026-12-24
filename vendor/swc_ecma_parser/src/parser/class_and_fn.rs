@@ -13,7 +13,7 @@ use crate::{
         util::{is_ts_ambient_initializer, IsInvalidClassName, IsSimpleParameterList},
         BoundaryContext, FunctionKind, StatementContext, SyntaxContext, TypeContext,
     },
-    PResult, Parser,
+    Context, PResult, Parser,
 };
 
 struct MakeMethodArgs {
@@ -422,6 +422,12 @@ impl<I: Tokens> Parser<I> {
                 },
                 params.is_simple_parameter_list(),
             )?;
+
+            // taintflow patch: duplicate parameter names are an early
+            // error in strict code (ECMAScript 15.2.1).
+            if p.ctx().contains(Context::Strict) || body.as_ref().is_some_and(|b| b.stmts.iter().take_while(|s| s.can_precede_directive()).any(|s| s.is_use_strict())) {
+                p.check_duplicate_params(params.iter().map(|param| &param.pat));
+            }
 
             if p.syntax().flow() && body.is_none() && !p.type_ctx().contains(TypeContext::InDeclare)
             {
@@ -2292,6 +2298,40 @@ fn function_body_from_block_stmt(block_stmt: BlockStmt) -> FunctionBody {
     let BlockStmt { span, stmts, .. } = block_stmt;
 
     FunctionBody { span, stmts }
+}
+
+impl<I: Tokens> Parser<I> {
+    /// taintflow patch: reports a parameter name bound twice.
+    pub(crate) fn check_duplicate_params<'a>(&mut self, params: impl IntoIterator<Item = &'a Pat>) {
+        fn names<'a>(pat: &'a Pat, out: &mut Vec<&'a Ident>) {
+            match pat {
+                Pat::Ident(i) => out.push(&i.id),
+                Pat::Array(a) => a.elems.iter().flatten().for_each(|p| names(p, out)),
+                Pat::Rest(r) => names(&r.arg, out),
+                Pat::Assign(a) => names(&a.left, out),
+                Pat::Object(o) => {
+                    for prop in &o.props {
+                        match prop {
+                            ObjectPatProp::KeyValue(kv) => names(&kv.value, out),
+                            ObjectPatProp::Assign(a) => out.push(&a.key.id),
+                            ObjectPatProp::Rest(r) => names(&r.arg, out),
+                            #[cfg(swc_ast_unknown)]
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        params.into_iter().for_each(|p| names(p, &mut all));
+        let mut seen = HashSet::with_capacity(all.len());
+        for id in all {
+            if !seen.insert(&id.sym) {
+                self.emit_err(id.span, SyntaxError::DuplicateParam(id.sym.clone()));
+            }
+        }
+    }
 }
 
 fn has_use_strict(block: &BlockStmt) -> Option<Span> {

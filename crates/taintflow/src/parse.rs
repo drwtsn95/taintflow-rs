@@ -5,7 +5,8 @@ use swc_core::common::sync::Lrc;
 use swc_core::common::{BytePos, SourceFile, SourceMap, Spanned};
 use swc_core::ecma::ast::{EsVersion, Function, IfStmt, Program, Script, Stmt};
 use swc_core::ecma::parser::error::SyntaxError;
-use swc_core::ecma::parser::{error::Error as SwcError, lexer::Lexer, EsSyntax, Parser, StringInput, Syntax};
+use swc_core::ecma::parser::input::Tokens;
+use swc_core::ecma::parser::{error::Error as SwcError, lexer::Lexer, Context, EsSyntax, Parser, StringInput, Syntax};
 use swc_core::ecma::visit::{Visit, VisitWith};
 
 use crate::{Error, SourceType};
@@ -19,13 +20,22 @@ pub(crate) fn parse(
     source_type: SourceType,
     comments: &SingleThreadedComments,
     max_nesting: u32,
+    strict_context: bool,
 ) -> Result<Program, Error> {
     // preset-env 7.29 enables `using` declarations (explicit resource management).
     let syntax = Syntax::Es(EsSyntax { explicit_resource_management: true, ..Default::default() });
     // What `parse_file_as_script`/`_module` do, plus the nesting limit of the
     // vendored parser: deeper input is refused before it can overflow the
     // stack of this or any later pass (`stack`).
-    let lexer = Lexer::new(syntax, EsVersion::latest(), StringInput::from(&**fm), Some(comments));
+    let mut lexer = Lexer::new(syntax, EsVersion::latest(), StringInput::from(&**fm), Some(comments));
+    if strict_context {
+        // A script in a strict context is strict code from its first token,
+        // as if it began with `"use strict"`: what only sloppy code allows
+        // (`with`, legacy octal literals and escapes, `delete x`, `let` or
+        // `static` as a name, assignment to `eval`, …) is refused, as a strict
+        // caller would refuse it. Set before the parser reads the first token.
+        lexer.set_ctx(lexer.ctx() | Context::Strict);
+    }
     let mut parser = Parser::new_from(lexer);
     parser.set_max_nesting(max_nesting);
     let program = match source_type {
@@ -39,7 +49,7 @@ pub(crate) fn parse(
     let program = program.map_err(|e| to_error(cm, &e))?;
     if let Program::Script(script) = &program {
         if !recovered.is_empty() {
-            let allowed = annex_b_if_functions(script);
+            let allowed = if strict_context { vec![] } else { annex_b_if_functions(script) };
             recovered.retain(|e| !(*e.kind() == SyntaxError::DeclNotAllowed && allowed.contains(&e.span().lo)));
         }
     }

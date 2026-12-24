@@ -1,6 +1,6 @@
 diff -ruN a/src/error.rs b/src/error.rs
---- a/src/error.rs	2026-12-12 16:22:08.686833817 +0000
-+++ b/src/error.rs	2026-12-12 16:22:08.694895965 +0000
+--- a/src/error.rs	2026-12-24 22:10:11.000349504 +0000
++++ b/src/error.rs	2026-12-24 22:10:11.011306370 +0000
 @@ -68,6 +68,8 @@
      SetterReturnType,
  
@@ -10,7 +10,16 @@ diff -ruN a/src/error.rs b/src/error.rs
  
      LegacyDecimal,
      LegacyOctal,
-@@ -311,6 +313,7 @@
+@@ -196,6 +198,8 @@
+     ReadOnlyMethod,
+     GeneratorConstructor,
+     DuplicateConstructor,
++    /// taintflow patch.
++    DuplicateParam(Atom),
+     TsBindingPatCannotBeOptional,
+     SuperCallOptional,
+     OptChainCannotFollowConstructorCall,
+@@ -311,6 +315,7 @@
              SyntaxError::PrivateNameInInterface => {
                  "private names are not allowed in interface".into()
              }
@@ -18,9 +27,101 @@ diff -ruN a/src/error.rs b/src/error.rs
              SyntaxError::TopLevelAwaitInScript => {
                  "top level await is only allowed in module".into()
              }
+@@ -502,6 +507,9 @@
+                 "Classes can't have a private field named '#constructor'.".into()
+             }
+             SyntaxError::DuplicateConstructor => "A class can only have one constructor".into(),
++            SyntaxError::DuplicateParam(ref name) => {
++                format!("Duplicate parameter name `{name}` not allowed in strict mode").into()
++            }
+             SyntaxError::PrivateNameModifier(modifier) => {
+                 format!("'{modifier}' modifier cannot be used with a private identifier").into()
+             }
+diff -ruN a/src/lexer/mod.rs b/src/lexer/mod.rs
+--- a/src/lexer/mod.rs	2026-12-24 22:10:11.001417467 +0000
++++ b/src/lexer/mod.rs	2026-12-24 22:10:11.012322158 +0000
+@@ -1785,6 +1785,12 @@
+ 
+                 return Ok(CodePoint::from_u32(value as u32));
+             }
++            // taintflow patch: `\8` and `\9` (NonOctalDecimalEscapeSequence)
++            // are not allowed in strict code.
++            '8' | '9' if !in_template => {
++                self.emit_strict_mode_error(start, SyntaxError::LegacyOctal);
++                c
++            }
+             _ => c,
+         };
+ 
+diff -ruN a/src/parser/class_and_fn.rs b/src/parser/class_and_fn.rs
+--- a/src/parser/class_and_fn.rs	2026-12-24 22:10:11.002708658 +0000
++++ b/src/parser/class_and_fn.rs	2026-12-24 22:10:11.019813150 +0000
+@@ -13,7 +13,7 @@
+         util::{is_ts_ambient_initializer, IsInvalidClassName, IsSimpleParameterList},
+         BoundaryContext, FunctionKind, StatementContext, SyntaxContext, TypeContext,
+     },
+-    PResult, Parser,
++    Context, PResult, Parser,
+ };
+ 
+ struct MakeMethodArgs {
+@@ -423,6 +423,12 @@
+                 params.is_simple_parameter_list(),
+             )?;
+ 
++            // taintflow patch: duplicate parameter names are an early
++            // error in strict code (ECMAScript 15.2.1).
++            if p.ctx().contains(Context::Strict) || body.as_ref().is_some_and(|b| b.stmts.iter().take_while(|s| s.can_precede_directive()).any(|s| s.is_use_strict())) {
++                p.check_duplicate_params(params.iter().map(|param| &param.pat));
++            }
++
+             if p.syntax().flow() && body.is_none() && !p.type_ctx().contains(TypeContext::InDeclare)
+             {
+                 p.emit_err(p.input().cur_span(), SyntaxError::TS1005);
+@@ -2294,6 +2300,40 @@
+     FunctionBody { span, stmts }
+ }
+ 
++impl<I: Tokens> Parser<I> {
++    /// taintflow patch: reports a parameter name bound twice.
++    pub(crate) fn check_duplicate_params<'a>(&mut self, params: impl IntoIterator<Item = &'a Pat>) {
++        fn names<'a>(pat: &'a Pat, out: &mut Vec<&'a Ident>) {
++            match pat {
++                Pat::Ident(i) => out.push(&i.id),
++                Pat::Array(a) => a.elems.iter().flatten().for_each(|p| names(p, out)),
++                Pat::Rest(r) => names(&r.arg, out),
++                Pat::Assign(a) => names(&a.left, out),
++                Pat::Object(o) => {
++                    for prop in &o.props {
++                        match prop {
++                            ObjectPatProp::KeyValue(kv) => names(&kv.value, out),
++                            ObjectPatProp::Assign(a) => out.push(&a.key.id),
++                            ObjectPatProp::Rest(r) => names(&r.arg, out),
++                            #[cfg(swc_ast_unknown)]
++                            _ => {}
++                        }
++                    }
++                }
++                _ => {}
++            }
++        }
++        let mut all = Vec::new();
++        params.into_iter().for_each(|p| names(p, &mut all));
++        let mut seen = HashSet::with_capacity(all.len());
++        for id in all {
++            if !seen.insert(&id.sym) {
++                self.emit_err(id.span, SyntaxError::DuplicateParam(id.sym.clone()));
++            }
++        }
++    }
++}
++
+ fn has_use_strict(block: &BlockStmt) -> Option<Span> {
+     block
+         .stmts
 diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
---- a/src/parser/expr.rs	2026-12-12 16:22:08.689414586 +0000
-+++ b/src/parser/expr.rs	2026-12-12 16:22:08.696772921 +0000
+--- a/src/parser/expr.rs	2026-12-24 22:10:11.003262169 +0000
++++ b/src/parser/expr.rs	2026-12-24 22:10:11.013787919 +0000
 @@ -153,7 +153,12 @@
          all(debug_assertions, feature = "tracing-spans"),
          tracing::instrument(level = "debug", skip_all)
@@ -47,7 +148,21 @@ diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
          trace_cur!(self, parse_unary_expr);
  
          let cur = self.input().cur();
-@@ -536,7 +546,12 @@
+@@ -404,7 +414,12 @@
+                     // semantic error that should be handled
+                     // by the type checker, not the parser. See: https://github.com/swc-project/swc/issues/10558
+                     if !self.input().syntax().typescript() {
+-                        if let Expr::Ident(ref i) = *arg {
++                        // taintflow patch: also a parenthesized identifier.
++                        let mut target = &*arg;
++                        while let Expr::Paren(p) = target {
++                            target = &p.expr;
++                        }
++                        if let Expr::Ident(ref i) = *target {
+                             self.emit_strict_mode_err(i.span, SyntaxError::TS1102)
+                         }
+                     }
+@@ -536,7 +551,12 @@
          all(debug_assertions, feature = "tracing-spans"),
          tracing::instrument(level = "debug", skip_all)
      )]
@@ -60,7 +175,7 @@ diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
          trace_cur!(self, parse_lhs_expr);
  
          let cur = self.input().cur();
-@@ -1310,24 +1325,29 @@
+@@ -1310,24 +1330,29 @@
  
          let syntax = self.input().syntax();
  
@@ -105,7 +220,7 @@ diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
      }
  
      /// Continue a postfix chain or return a constructor-owned type argument
-@@ -1957,11 +1977,20 @@
+@@ -1957,11 +1982,20 @@
              .map(|parsed| parsed.expression)
      }
  
@@ -126,7 +241,7 @@ diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
          trace_cur!(self, parse_member_expr_or_new_expr);
  
          let cur = self.input().cur();
-@@ -2156,8 +2185,10 @@
+@@ -2156,8 +2190,10 @@
          mut left: Box<Expr>,
          mut min_prec: u8,
      ) -> PResult<Box<Expr>> {
@@ -139,7 +254,7 @@ diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
  
              let Some(next_prec) = next_prec else {
                  return Ok(next_left);
-@@ -2165,7 +2196,7 @@
+@@ -2165,7 +2201,7 @@
  
              min_prec = next_prec;
              left = next_left;
@@ -149,8 +264,8 @@ diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
  
      /// Returns `(left, Some(next_prec))` or `(expr, None)`.
 diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
---- a/src/parser/mod.rs	2026-12-12 16:22:08.690281605 +0000
-+++ b/src/parser/mod.rs	2026-12-12 16:22:08.697419348 +0000
+--- a/src/parser/mod.rs	2026-12-24 22:10:11.004215993 +0000
++++ b/src/parser/mod.rs	2026-12-24 22:10:11.014556041 +0000
 @@ -161,9 +161,66 @@
      program_parse_mode: ProgramParseMode,
      #[cfg(feature = "flow")]
@@ -229,9 +344,30 @@ diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
  
          // consume EOF
 diff -ruN a/src/parser/pat.rs b/src/parser/pat.rs
---- a/src/parser/pat.rs	2026-12-12 16:22:08.690789595 +0000
-+++ b/src/parser/pat.rs	2026-12-12 16:22:08.698120425 +0000
-@@ -575,7 +575,12 @@
+--- a/src/parser/pat.rs	2026-12-24 22:10:11.004775615 +0000
++++ b/src/parser/pat.rs	2026-12-24 22:10:11.014956584 +0000
+@@ -368,6 +368,10 @@
+                             match prop {
+                                 PropOrSpread::Prop(prop) => match *prop {
+                                     Prop::Shorthand(id) => {
++                                        // taintflow patch: `({eval} = o)` assigns to `eval`.
++                                        if self.ctx().contains(Context::Strict) && id.is_reserved_in_strict_bind() {
++                                            self.emit_err(id.span, SyntaxError::EvalAndArgumentsInStrict);
++                                        }
+                                         Ok(ObjectPatProp::Assign(AssignPatProp {
+                                             span: id.span(),
+                                             key: id.into(),
+@@ -384,6 +388,9 @@
+                                         }))
+                                     }
+                                     Prop::Assign(assign_prop) => {
++                                        if self.ctx().contains(Context::Strict) && assign_prop.key.is_reserved_in_strict_bind() {
++                                            self.emit_err(assign_prop.key.span, SyntaxError::EvalAndArgumentsInStrict);
++                                        }
+                                         Ok(ObjectPatProp::Assign(AssignPatProp {
+                                             span,
+                                             key: assign_prop.key.into(),
+@@ -575,7 +582,12 @@
          Ok((left, None))
      }
  
@@ -244,9 +380,18 @@ diff -ruN a/src/parser/pat.rs b/src/parser/pat.rs
          trace_cur!(self, parse_binding_pat_or_ident);
  
          let cur = self.input().cur();
+@@ -1132,6 +1144,8 @@
+             for param in params.iter() {
+                 self.pat_is_valid_argument_in_strict(param)
+             }
++            // taintflow patch.
++            self.check_duplicate_params(params.iter());
+         }
+         Ok(params)
+     }
 diff -ruN a/src/parser/stmt.rs b/src/parser/stmt.rs
---- a/src/parser/stmt.rs	2026-12-12 16:22:08.691246051 +0000
-+++ b/src/parser/stmt.rs	2026-12-12 16:22:08.698477271 +0000
+--- a/src/parser/stmt.rs	2026-12-24 22:10:11.005522534 +0000
++++ b/src/parser/stmt.rs	2026-12-24 22:10:11.015309282 +0000
 @@ -748,14 +748,16 @@
          } else {
              let mut cur = None;

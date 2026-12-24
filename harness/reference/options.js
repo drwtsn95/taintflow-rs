@@ -3,8 +3,9 @@
 //
 // The plugin in `taintflow-babel-plugin-transform-v0.0.0.tgz` takes no options. Each option
 // below is implemented here, on top of that plugin, as described next to it.
-// `pipelineFor(options)` → {taintflow: <plugin>, taintflowItem(source, sourceType)}; the
-// item is the plugin, or `[plugin, pluginOptions]` when an option needs the source. Options the reference does not implement
+// `pipelineFor(options)` → {taintflow: <plugin>, taintflowItem(source, sourceType), parserOpts}; the
+// item is the plugin, or `[plugin, pluginOptions]` when an option needs the source;
+// `parserOpts` are Babel's parser options for the source (`undefined`: the defaults). Options the reference does not implement
 // throw (`referenceOptions`), so that a run never compares against a reference that
 // ignored them.
 const path = require("node:path");
@@ -64,7 +65,10 @@ function pipelineFor(options) {
     // The strict parts of the source, for both options that depend on them.
     const taintflowItem = (source, sourceType) => strict || directEval
         ? [plugin, {strictCode: strictCode(source, sourceType, strictContext)}] : plugin;
-    return {taintflow: plugin, taintflowItem};
+    // `strictContext`: the source is parsed as strict code, so what only sloppy code
+    // allows is a syntax error.
+    const parserOpts = strictContext ? {strictMode: true} : undefined;
+    return {taintflow: plugin, taintflowItem, parserOpts};
 }
 
 // ---- runtimeName ----

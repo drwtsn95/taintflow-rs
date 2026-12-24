@@ -261,7 +261,7 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         let fm = cm.new_source_file(Lrc::new(FileName::Custom(opts.filename.clone())), source);
         // Comments of the input are only needed to detect the marker.
         let input_comments = SingleThreadedComments::default();
-        let mut program = match stage("parse", || parse::parse(&cm, &fm, opts.source_type, &input_comments, max_nesting)) {
+        let mut program = match stage("parse", || parse::parse(&cm, &fm, opts.source_type, &input_comments, max_nesting, opts.strict_context)) {
             Ok(p) => p,
             Err(e) => return reply.send(Err(e)),
         };

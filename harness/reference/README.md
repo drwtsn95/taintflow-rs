@@ -65,6 +65,9 @@ reading of the specification.
   option, which is passed with `directEval` too) the function is `prepareEvalStrict`.
   Babel's renaming already keeps user names next to generated bindings.
 - `strictContext` (default: false): `strictCode` treats the whole program as strict, as if
-  it began with `"use strict"`, without adding the directive.
+  it began with `"use strict"`, without adding the directive. The source is parsed with
+  Babel's `strictMode`, so syntax that only sloppy code allows (`with`, legacy octal
+  literals and escapes, `delete x`, duplicate parameters, `let` or `static` as a name,
+  assignment to `eval` or `arguments`, …) is a syntax error.
 
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

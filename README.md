@@ -195,7 +195,13 @@ Instrumentation (the taint pass):
 - `strictContext`: the code runs in a strict context (for example as the body of a strict
   function a host builds): all of it is strict code, as if it began with `"use strict"`,
   for `strictDescriptions` and `directEval`. No directive is added to the text and no
-  offset moves. Alone it changes nothing. It is announced by `direct-eval-strict`.
+  offset moves. A script is parsed as strict code, so syntax that only sloppy code
+  allows is a `Parse` error, as in a strict function body: `with`, legacy octal
+  literals (`010`, `08`) and escapes (`"\01"`, `"\8"`), `delete x`, duplicate
+  parameter names, reserved words of strict code as names (`let`, `static`,
+  `implements`, `yield`, …), assignment to or binding of `eval` and `arguments`, a
+  function declaration as the clause of an `if` or a label. Otherwise, alone it changes
+  nothing. It is announced by `direct-eval-strict`.
 
 Lowering: none yet.
 

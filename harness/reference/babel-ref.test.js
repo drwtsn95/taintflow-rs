@@ -179,3 +179,17 @@ test("directEval: prepareEvalStrict in strict code; strictContext", () => {
     assert.equal(refTaintOnly(src, {...S, options: {runtimeName: "__rt", strictContext: true}}).code, refTaintOnly(src, {...S, options: {runtimeName: "__rt"}}).code);
     assert.throws(() => refTaintOnly(src, {...S, options: {strictContext: 1}}), /invalid strictContext/);
 });
+
+test("strictContext: sloppy-only syntax is a syntax error", () => {
+    for (const src of ["with (o) x;", "var a = 010;", "var s = '\\8';", "delete x;", "function f(a, a) {}",
+        "var let = 1;", "var static = 1;", "var implements = 1;", "eval = 1;", "({eval} = o);"]) {
+        for (const options of [{strictContext: true}, {runtimeName: "__rt", directEval: true, strictContext: true}]) {
+            assert.throws(() => refTransform(src, {...S, filename: "s.js", options}), SyntaxError, src);
+            assert.throws(() => refTaintOnly(src, {...S, options}), SyntaxError, src);
+        }
+        refTransform(src, {...S, filename: "s.js", options: {strictContext: false}});
+    }
+    const src = "var s = '\\0'; delete o.x; function f(a, b) { return a + b }";
+    assert.equal(refTransform(src, {...S, filename: "s.js", options: {strictContext: true}}).code,
+        refTransform(src, {...S, filename: "s.js", options: {}}).code);
+});

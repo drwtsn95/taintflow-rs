@@ -406,6 +406,26 @@ test('directEval: prepareEvalStrict in strict code, strictContext', () => {
   assert.throws(() => transform('eval(s)', { ...opts, strictContext: 'yes' }), /options.strictContext must be a boolean/);
 });
 
+// With strictContext the source is strict code: what Node refuses in a strict function
+// body is a Parse error, what it accepts is transformed.
+test('strictContext: sloppy-only syntax is a parse error', () => {
+  const strictNode = (src) => { try { new Function(`"use strict";\n${src}`); return true; } catch { return false; } };
+  for (const src of ['with (o) x;', 'var a = 010;', "var s = '\\01';", "var s = '\\8';", 'var a = 08;', 'delete x;',
+    'function f(a, a) {}', 'var let = 1;', 'var static = 1;', 'var implements = 1;', 'eval = 1;', 'arguments++;',
+    '[eval] = a;', '({eval} = o);', 'function f(eval) {}', 'if (x) function f() {}', 'var s = "\\0"; delete o.x;',
+    'var o = {eval, let: 1}; o.static = 2;']) {
+    const ok = strictNode(src);
+    for (const extra of [{}, { runtimeName: '__rt', strictDescriptions: true, directEval: true }]) {
+      if (ok) {
+        transform(src, { ...opts, ...extra, strictContext: true });
+      } else {
+        assert.throws(() => transform(src, { ...opts, ...extra, strictContext: true }), (e) => e.code === 'Parse', src);
+      }
+    }
+    transform(src, opts);
+  }
+});
+
 // The runtime sees every argument of a direct eval, once, and only direct evals.
 test('directEval: prepareEval gets all arguments', () => {
   const vm = require('node:vm');

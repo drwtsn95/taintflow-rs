@@ -1,0 +1,342 @@
+//! Lowering to ES5: the equivalent of `@babel/preset-env` 7.29 with
+//! `{modules: false}` and no targets (every transform, block-scoping included).
+//!
+//! Helpers are inlined into the program (`external_helpers = false`) *before*
+//! the taintflow pass, so they get instrumented like Babel's helpers do.
+//!
+//! The chain is `swc_ecma_preset_env::transform_from_env` with an empty
+//! target set (`is_any_target` → every feature enabled) and the `es3` cargo
+//! feature on, minus the exclusions listed below, followed by the passes that
+//! preset-env either does not carry or that had to be split out.
+//!
+//! # preset-env 7.29 plugin → SWC
+//!
+//! Order is Babel's `debug: true` listing; "env" = the corresponding stage of
+//! `swc_ecma_preset_env` (feature name in parentheses).
+//!
+//! | preset-env plugin                         | SWC                                                         |
+//! |-------------------------------------------|-------------------------------------------------------------|
+//! | transform-explicit-resource-management    | `proposal::explicit_resource_management` (run first, here)  |
+//! | transform-duplicate-named-capturing-groups-regex | env regexp (`DuplicateNamedCapturingGroupsRegex`)    |
+//! | transform-regexp-modifiers                | env regexp (`RegexpModifiers`) ¹                            |
+//! | transform-unicode-sets-regex              | env regexp (`UnicodeSetsRegex`) ¹                           |
+//! | proposal-class-static-block               | env `es2022::static_blocks` (`ClassStaticBlock`)            |
+//! | proposal-private-property-in-object       | env es2022 (`PrivatePropertyInObject`)                      |
+//! | proposal-class-properties                 | env `es2022::class_properties` (`ClassProperties`)          |
+//! | proposal-private-methods                  | env `es2022::class_properties` (`PrivateMethods`)           |
+//! | proposal-numeric-separator                | codegen: minified numbers are printed from their value      |
+//! | proposal-logical-assignment-operators     | env es2021 (`LogicalAssignmentOperators`)                   |
+//! | proposal-nullish-coalescing-operator      | env es2020 (`NullishCoalescing`)                            |
+//! | proposal-optional-chaining                | env `es2020::optional_chaining` (`OptionalChaining`)        |
+//! | proposal-json-strings                     | codegen: U+2028/U+2029 in strings are always escaped        |
+//! | proposal-optional-catch-binding           | env es2019 (`OptionalCatchBinding`)                         |
+//! | transform-parameters                      | env `es2015::parameters` (`Parameters`)                     |
+//! | proposal-async-generator-functions        | env es2017/2018 (`AsyncGeneratorFunctions`)                 |
+//! | proposal-object-rest-spread               | env es2018 (`ObjectRestSpread`)                             |
+//! | transform-dotall-regex                    | env regexp (`DotAllRegex`) ²                                |
+//! | proposal-unicode-property-regex           | env regexp (`UnicodePropertyRegex`)                         |
+//! | transform-named-capturing-groups-regex    | env regexp (`NamedCapturingGroupsRegex`, `_wrap_reg_exp`)   |
+//! | transform-async-to-generator              | env es2017 (`AsyncToGenerator`)                             |
+//! | transform-exponentiation-operator         | env es2016 (`ExponentiationOperator`)                       |
+//! | transform-template-literals               | env `es2015::template_literal` (`TemplateLiterals`)         |
+//! | transform-literals                        | codegen with `target = Es5` (binary/octal numbers, `\u{…}`) |
+//! | transform-function-name                   | env es2015 (`FunctionName`)                                 |
+//! | transform-arrow-functions                 | env `es2015::arrow` (`ArrowFunctions`)                      |
+//! | transform-block-scoped-functions          | env `es2015::block_scoped_functions`                        |
+//! | transform-classes                         | env `es2015::classes` (`Classes`)                           |
+//! | transform-object-super                    | env `es2015::object_super` (`ObjectSuper`)                  |
+//! | transform-shorthand-properties            | env es2015 (`ShorthandProperties`)                          |
+//! | transform-duplicate-keys                  | env es2015 (`DuplicateKeys`)                                |
+//! | transform-computed-properties             | env `es2015::computed_properties`                           |
+//! | transform-for-of                          | env `es2015::for_of` (`ForOf`)                              |
+//! | transform-sticky-regex                    | env es2015 + regexp (`StickyRegex`) → `new RegExp(…, "y")`  |
+//! | transform-unicode-escapes                 | codegen with `target = Es5`                                 |
+//! | transform-unicode-regex                   | env regexp (`UnicodeRegex`) ²                               |
+//! | transform-spread                          | env `es2015::spread` (`Spread`)                             |
+//! | transform-destructuring                   | env `es2015::destructuring` (`Destructuring`)               |
+//! | transform-block-scoping                   | env `es2015::block_scoping` (`BlockScoping`)                |
+//! | transform-typeof-symbol                   | `es2015::typeof_symbol` run here, after env ³               |
+//! | transform-new-target                      | env `es2015::new_target` (`NewTarget`)                      |
+//! | transform-regenerator                     | env `es2015::generator` (`Regenerator`, `_ts_generator`)    |
+//! | transform-member-expression-literals      | env es3 (`MemberExpressionLiterals`)                        |
+//! | transform-property-literals               | env es3 (`PropertyLiterals`)                                |
+//! | transform-reserved-words                  | env es3 (`ReservedWords`; `import` kept: `dynamic_import`)  |
+//! | proposal-export-namespace-from            | env es2020 (`ExportNamespaceFrom`)                          |
+//! | syntax-dynamic-import / top-level-await / import-meta | parser only, nothing to lower                   |
+//!
+//! Excluded from env: the four `Bugfix*` passes (Babel runs bugfix plugins
+//! only with `bugfixes: true`, and they are moot when everything is lowered)
+//! and `TypeOfSymbol` (see ³).
+//!
+//! ¹ SWC keeps the literal (with a warning) when a pattern cannot be
+//!   rewritten, e.g. a `v`-flag property of strings other than `Basic_Emoji`
+//!   (`\p{RGI_Emoji}`) or a backreference inside a case-insensitive
+//!   modifier group; Babel/regexpu either rewrites or throws there.
+//!   They are left as-is.
+//! ² SWC turns `s`/`u` (and `y`, `d`) literals into `new RegExp(pattern, flags)`
+//!   calls instead of rewriting the pattern like regexpu does; on an ES5
+//!   engine without the flag such a call throws at run time, not at parse
+//!   time. `has_indices` (`d`) and lookbehind are not lowered by preset-env
+//!   either.
+//! ³ In SWC the `TypeOfSymbol` feature also enables the `instanceof` →
+//!   `_instanceof(a, B)` helper transform, which preset-env does not have
+//!   (`@babel/plugin-transform-instanceof` is not part of it). It would turn
+//!   every `instanceof` BinaryExpression into a CallExpression, so the
+//!   feature is excluded and only `typeof_symbol` is run.
+
+use rustc_hash::FxHashSet as HashSet;
+use std::sync::Mutex;
+
+use swc_core::atoms::Atom;
+use swc_core::common::comments::SingleThreadedComments;
+use swc_core::common::{Mark, SyntaxContext};
+use swc_core::ecma::ast::{
+    ArrowExpr, BindingIdent, CatchClause, Class, ClassDecl, Constructor, FnDecl, Function, GetterProp, Id,
+    Ident, ImportSpecifier, ModuleExportName, Program, SetterProp,
+};
+use swc_core::ecma::transforms::base::assumptions::Assumptions;
+use swc_core::ecma::transforms::base::helpers::{inject_helpers, Helpers, HELPERS};
+use swc_core::ecma::transforms::base::hygiene;
+use swc_core::ecma::transforms::base::rename::{renamer_keep_contexts, Renamer};
+use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+use swc_core::ecma::ast::Regex;
+use swc_core::ecma::transforms::compat::es2015::typeof_symbol;
+use swc_core::ecma::transforms::proposal::explicit_resource_management::explicit_resource_management;
+use crate::timing::stage;
+use swc_ecma_preset_env::{transform_from_env, Config, EnvConfig, Feature, FeatureOrModule, Targets, Versions};
+
+/// Lowers `program` to ES5 with helpers inlined, then resolves name clashes
+/// (see [`KeepUserTopLevel`]). `program` must have gone through
+/// `resolver(unresolved_mark, top_level_mark, …)`.
+pub(crate) fn lower(
+    program: &mut Program,
+    unresolved_mark: Mark,
+    top_level_mark: Mark,
+    comments: &SingleThreadedComments,
+) {
+    let exclude = [
+        Feature::TypeOfSymbol,
+        Feature::BugfixAsyncArrowsInClass,
+        Feature::BugfixEdgeDefaultParam,
+        Feature::BugfixTaggedTemplateCaching,
+        Feature::BugfixSafariIdDestructuringCollisionInFunctionExpression,
+    ];
+    let config = Config {
+        // Every target unset → `is_any_target` → every transform enabled.
+        // (`targets: None` would read a browserslist config from the cwd.)
+        targets: Some(Targets::Versions(Versions::default())),
+        // Keeps `import` in `import(x)` out of the reserved-words renaming.
+        dynamic_import: true,
+        exclude: exclude.into_iter().map(FeatureOrModule::Feature).collect(),
+        ..Default::default()
+    };
+    // `v`-flag literals are kept verbatim: SWC would rewrite them into
+    // `new RegExp(<expanded class>, "u")`, Babel may throw. Hide them from the
+    // regexp passes and put them back afterwards.
+    let mut shield = VShield { hidden: vec![], restore: false };
+    stage("vshield", || program.visit_mut_with(&mut shield));
+    HELPERS.set(&Helpers::new(false), || {
+        stage("explicit_resource_management", || program.mutate(explicit_resource_management()));
+        stage("preset_env", || {
+            program.mutate(transform_from_env(
+                unresolved_mark,
+                Some(comments),
+                EnvConfig::from(config),
+                Assumptions::default(),
+            ))
+        });
+        stage("typeof_symbol", || program.mutate(typeof_symbol(Default::default())));
+        // Nothing hidden: the restoring walk would change nothing.
+        if !shield.hidden.is_empty() {
+            shield.restore = true;
+            stage("vshield", || program.visit_mut_with(&mut shield));
+        }
+        stage("inject_helpers", || program.mutate(inject_helpers(unresolved_mark)));
+    });
+    stage("keyword_idents", || program.visit_mut_with(&mut KeywordIdents));
+    let top_level_ctxt = SyntaxContext::empty().apply_mark(top_level_mark);
+    let mut names = UserTopLevelNames { ctxt: top_level_ctxt, names: HashSet::default() };
+    stage("top_level_names", || program.visit_with(&mut names));
+    let mut generated = GeneratedTopLevel { user_ctxt: top_level_ctxt, ids: HashSet::default() };
+    stage("top_level_names", || program.visit_with(&mut generated));
+    stage("renamer", || program.mutate(renamer_keep_contexts(
+        hygiene::Config::hygiene_default(),
+        KeepUserTopLevel {
+            user_ctxt: top_level_ctxt,
+            reserved: names.names,
+            generated_top_level: generated.ids,
+            offered: Default::default(),
+        },
+    )));
+}
+
+/// Hygiene in which the user's top-level bindings always keep their names.
+///
+/// A script shares the global scope with other scripts, so its top-level
+/// names are API; when an inlined helper (or a binding made by lowering,
+/// e.g. `_loop`) clashes with one, the generated binding is the one renamed,
+/// as Babel does. Contexts are kept (`renamer_keep_contexts`), so the later
+/// passes still see the resolver's scoping (`unresolved_mark` included).
+///
+/// SWC's renamer offers every binding its own name first and only moves on
+/// when the name is already taken by a binding that the scope uses (its
+/// reverse map). The top-level scope is named first, so it is enough that
+/// the *generated* top-level bindings never take a user top-level name: the
+/// user bindings then get their own names, enter the reverse map, and nested
+/// bindings are renamed only on a real clash (capture of a user binding).
+/// A rename in progress (`n > 0`) also avoids user top-level names.
+///
+/// SWC starts `n` of a binding at the last `n` used for the same name in the
+/// scope (`RESET_N`), so a user binding named after a renamed helper would be
+/// offered `name2` first; a user top-level binding is therefore always
+/// offered its own name on the first call.
+struct KeepUserTopLevel {
+    /// Context of the source's top-level bindings (`top_level_mark`).
+    user_ctxt: SyntaxContext,
+    /// User top-level bindings already offered their own name.
+    offered: Mutex<HashSet<Id>>,
+    /// Names of the source's top-level bindings (`top_level_mark`).
+    reserved: HashSet<Atom>,
+    /// Bindings of the top-level scope that are not the user's (helpers,
+    /// lowering temporaries, hoisted block-scoped `var`s).
+    generated_top_level: HashSet<Id>,
+}
+
+impl Renamer for KeepUserTopLevel {
+    type Target = Id;
+
+    const MANGLE: bool = false;
+    const RESET_N: bool = true;
+
+    fn new_name_for(&self, orig: &Id, n: &mut usize) -> Atom {
+        if orig.1 == self.user_ctxt
+            && self.offered.lock().unwrap_or_else(|e| e.into_inner()).insert(orig.clone())
+        {
+            return orig.0.clone();
+        }
+        let avoid_reserved = *n > 0 || self.generated_top_level.contains(orig);
+        loop {
+            let name: Atom = if *n == 0 { orig.0.clone() } else { format!("{}{}", orig.0, n).into() };
+            *n += 1;
+            if !(avoid_reserved && self.reserved.contains(&name)) {
+                return name;
+            }
+        }
+    }
+}
+
+struct UserTopLevelNames {
+    ctxt: SyntaxContext,
+    names: HashSet<Atom>,
+}
+
+impl Visit for UserTopLevelNames {
+    fn visit_ident(&mut self, i: &Ident) {
+        if i.ctxt == self.ctxt {
+            self.names.insert(i.sym.clone());
+        }
+    }
+}
+
+/// Bindings declared in the program's top-level scope (function-level `var`
+/// hoisting included; nested functions are not entered) whose context is not
+/// the user's top-level one.
+struct GeneratedTopLevel {
+    user_ctxt: SyntaxContext,
+    ids: HashSet<Id>,
+}
+
+impl GeneratedTopLevel {
+    fn add(&mut self, i: &Ident) {
+        if i.ctxt != self.user_ctxt {
+            self.ids.insert(i.to_id());
+        }
+    }
+}
+
+impl Visit for GeneratedTopLevel {
+    fn visit_function(&mut self, _: &Function) {}
+    fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
+    fn visit_constructor(&mut self, _: &Constructor) {}
+    fn visit_getter_prop(&mut self, _: &GetterProp) {}
+    fn visit_setter_prop(&mut self, _: &SetterProp) {}
+    fn visit_class(&mut self, _: &Class) {}
+    fn visit_catch_clause(&mut self, c: &CatchClause) {
+        // The catch parameter is block-scoped; `var`s in the body are not.
+        c.body.visit_with(self);
+    }
+
+    fn visit_fn_decl(&mut self, f: &FnDecl) {
+        self.add(&f.ident);
+    }
+    fn visit_class_decl(&mut self, c: &ClassDecl) {
+        self.add(&c.ident);
+    }
+    fn visit_binding_ident(&mut self, b: &BindingIdent) {
+        // Reached only through declarations (patterns of `var`/`let`/`const`),
+        // since functions, arrows and catch parameters are not entered.
+        self.add(&b.id);
+    }
+    fn visit_import_specifier(&mut self, s: &ImportSpecifier) {
+        match s {
+            ImportSpecifier::Named(n) => self.add(&n.local),
+            ImportSpecifier::Default(d) => self.add(&d.local),
+            ImportSpecifier::Namespace(n) => self.add(&n.local),
+        }
+    }
+}
+
+/// Renames identifiers spelled like a keyword (`{class: class extends A {}}`
+/// gets the name `class` from its key, and the class lowering then emits
+/// `function class(…)`). The source cannot bind such a name, so every one is
+/// generated; `_<kw>` as in `transform-reserved-words`, clashes are left to
+/// the renamer that runs next. (env's `ReservedWords` pass misses this case.)
+struct KeywordIdents;
+
+impl VisitMut for KeywordIdents {
+    /// Import/export names (`export {x as default}`, `import {class as c}`)
+    /// are module API, not bindings: never renamed.
+    fn visit_mut_module_export_name(&mut self, _: &mut ModuleExportName) {}
+
+    fn visit_mut_ident(&mut self, i: &mut Ident) {
+        if is_keyword(&i.sym) {
+            i.sym = format!("_{}", i.sym).into();
+        }
+    }
+}
+
+/// Words reserved in every mode of ES5+ (no `yield`/`await`/`let`/`static`/
+/// strict-mode future reserved words: those are valid sloppy identifiers).
+fn is_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete"
+            | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally" | "for" | "function"
+            | "if" | "import" | "in" | "instanceof" | "new" | "null" | "return" | "super" | "switch"
+            | "this" | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with"
+    )
+}
+
+const SHIELD: &str = "\0taintflow-v:";
+
+/// Swaps `v`-flag regex literals for inert placeholders and back.
+struct VShield {
+    hidden: Vec<Regex>,
+    restore: bool,
+}
+
+impl VisitMut for VShield {
+    fn visit_mut_regex(&mut self, r: &mut Regex) {
+        if !self.restore {
+            if r.flags.contains('v') {
+                let i = self.hidden.len();
+                let orig = std::mem::replace(r, Regex { span: r.span, exp: format!("{SHIELD}{i}").into(), flags: Atom::from("") });
+                self.hidden.push(orig);
+            }
+        } else if let Some(i) = r.exp.strip_prefix(SHIELD).and_then(|i| i.parse::<usize>().ok()) {
+            if let Some(orig) = self.hidden.get(i) {
+                *r = orig.clone();
+            }
+        }
+    }
+}

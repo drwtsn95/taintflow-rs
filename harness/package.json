@@ -1,0 +1,23 @@
+{
+  "name": "taintflow-harness",
+  "private": true,
+  "license": "MIT",
+  "version": "0.0.0",
+  "scripts": {
+    "test": "node --test reference/*.test.js",
+    "contract": "node contract.js",
+    "robustness": "node robustness.js",
+    "behaviour": "node behaviour.js",
+    "sourcemap": "node sourcemap.js",
+    "corpus": "node contract.js && node robustness.js && node sourcemap.js && node behaviour.js"
+  },
+  "dependencies": {
+    "@babel/core": "7.29.7",
+    "@babel/preset-env": "7.29.7",
+    "@taintflow/babel-plugin-transform": "file:reference/taintflow-babel-plugin-transform-v0.0.0.tgz",
+    "acorn": "^8.19.2",
+    "acorn-walk": "^8.3.5",
+    "astring": "^1.9.0",
+    "source-map": "^0.8.0"
+  }
+}

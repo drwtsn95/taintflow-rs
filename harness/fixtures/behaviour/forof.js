@@ -1,0 +1,13 @@
+const m = new Map([["a", 1], ["b", 2]]);
+const s = new Set([3, 4, 3]);
+const out = [];
+for (const [k, v] of m) out.push(k + v);
+for (const v of s) out.push(v);
+for (const ch of "héllo😀") out.push(ch);
+for (const [i, v] of ["x", "y"].entries()) out.push(i + v);
+console.log(out.join(","));
+let joined = "";
+for (const ch of location.hash.slice(1)) joined += ch;
+eval(joined);
+document.write(joined);
+console.log("END");

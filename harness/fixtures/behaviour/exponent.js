@@ -1,0 +1,11 @@
+let x = 2 ** 10;
+let y = 3;
+y **= 2;
+console.log(x, y, (-2) ** 3, 2 ** -1, 2 ** 3 ** 2);
+const obj = { v: 2 };
+obj.v **= 3;
+console.log(obj.v);
+const code = location.hash.slice(1) + "*" + 2 ** 0;
+eval(code);
+document.write(location.hash + 2 ** 2);
+console.log("END");

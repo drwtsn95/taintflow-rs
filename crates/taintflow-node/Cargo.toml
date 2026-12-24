@@ -1,0 +1,17 @@
+[package]
+name = "taintflow-node"
+edition.workspace = true
+license = "MIT"
+version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+taintflow = { path = "../taintflow" }
+mimalloc = { version = "0.1", features = ["v2"] }
+napi = { version = "3.8", default-features = false, features = ["napi6"] }
+napi-derive = "3.5"
+
+[build-dependencies]
+napi-build = "2"

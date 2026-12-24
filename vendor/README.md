@@ -157,7 +157,7 @@ Upstream: crates.io `swc_ecma_compat_es2015` **58.0.1** (the version
 `Cargo.lock` has for `swc_ecma_preset_env` with `swc_core = "=86.0.2"`), wired in with
 `[patch.crates-io]` in the root `Cargo.toml`. The crate is unchanged apart from
 `swc_ecma_compat_es2015.patch` (`src/block_scoping/vars.rs`, `src/destructuring.rs`,
-`src/lib.rs` and a new `src/work_budget.rs`).
+`src/lib.rs` and a new `src/work_budget.rs`): performance changes and one fix (below).
 
 What the patch does: the conflict analysis of block scoping (`let`/`const` to
 `var`) was cubic in the nesting depth: nested `for (const a of b)` took 98 s at
@@ -207,11 +207,24 @@ the enclosing scopes for every reference; the statement nesting limit bounds
 it. Generator lowering (`generator.rs`, unpatched) is quadratic too, with a
 larger constant; the generator statement nesting limit bounds it.
 
+Also a fix (`src/destructuring.rs`, `impl_for_for_stmt`): upstream lowered every
+for-in/for-of head that is not a declaration or an identifier to
+`for (ref in obj) { <head> = ref; … }` and never declared `ref`. In a sloppy
+script that assigned a global `ref` (and renamed a user binding `ref` out of its
+way); in strict code it threw a ReferenceError. A member expression head
+(`for (o.x in obj)`, `for (a[k] in obj)`) is not a pattern and is ES5 already:
+it is now left as it is. A destructuring head (`for ({x: o.y} in obj)`) gets a
+declared temporary, `for (var ref in obj) { ({x: o.y} = ref); … }`, as Babel
+does. (For-of heads were not affected: for-of lowering runs first and assigns
+the head itself.) On the corpus this changes the output of two units, both with
+a member expression head.
+
 ### Re-applying on an swc upgrade
 
 As for `swc_ecma_transforms_base` above: if the new version still has the
 subtree search in `can_access` (or the subtree walk in `rename_decls`, or the
-`var` copies in `with_scope` and the fast path of destructuring), copy it from `~/.cargo/registry/src/*/` to
+`var` copies in `with_scope` and the fast path of destructuring, or the
+undeclared `ref` of a for-in/for-of head), copy it from `~/.cargo/registry/src/*/` to
 `vendor/swc_ecma_compat_es2015`, drop `.cargo-ok`, `.cargo_vcs_info.json` and
 `Cargo.lock`, `cd vendor/swc_ecma_compat_es2015 && patch -p1 <
 ../swc_ecma_compat_es2015.patch`, regenerate the patch with `diff -ruN a/src b/src`,

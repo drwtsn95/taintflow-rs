@@ -102,12 +102,26 @@ macro_rules! impl_for_for_stmt {
                     (left, stmt)
                 }
                 ForHead::Pat(pat) => match **pat {
-                    Pat::Ident(..) => {
+                    // A member expression (`for (o.x in obj)`) is not a
+                    // pattern: ES5 as it is.
+                    Pat::Ident(..) | Pat::Expr(..) => {
                         return;
                     }
                     _ => {
+                        // `for (var ref in obj) { <pattern> = ref; … }`, as
+                        // Babel does: the temporary needs a declaration.
                         let left_ident = make_ref_ident_for_for_stmt();
-                        let left = ForHead::Pat(left_ident.clone().into());
+                        let left = ForHead::VarDecl(Box::new(VarDecl {
+                            span: DUMMY_SP,
+                            kind: VarDeclKind::Var,
+                            decls: vec![VarDeclarator {
+                                span: DUMMY_SP,
+                                name: left_ident.clone().into(),
+                                init: None,
+                                definite: false,
+                            }],
+                            ..Default::default()
+                        }));
                         // Unpack variables
                         let stmt = AssignExpr {
                             span: DUMMY_SP,

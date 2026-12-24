@@ -1,6 +1,6 @@
 diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
---- a/src/block_scoping/vars.rs	2026-12-24 12:17:46.247489916 +0000
-+++ b/src/block_scoping/vars.rs	2026-12-24 12:17:46.254759634 +0000
+--- a/src/block_scoping/vars.rs	2026-12-24 20:36:13.446265399 +0000
++++ b/src/block_scoping/vars.rs	2026-12-24 20:36:13.451532639 +0000
 @@ -1,5 +1,5 @@
  use indexmap::IndexMap;
 -use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -387,9 +387,38 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
  }
  
 diff -ruN a/src/destructuring.rs b/src/destructuring.rs
---- a/src/destructuring.rs	2026-12-24 19:08:08.138444927 +0000
-+++ b/src/destructuring.rs	2026-12-24 19:08:08.142428731 +0000
-@@ -1332,6 +1332,11 @@
+--- a/src/destructuring.rs	2026-12-24 20:36:13.446931546 +0000
++++ b/src/destructuring.rs	2026-12-24 20:36:13.450791822 +0000
+@@ -102,12 +102,26 @@
+                     (left, stmt)
+                 }
+                 ForHead::Pat(pat) => match **pat {
+-                    Pat::Ident(..) => {
++                    // A member expression (`for (o.x in obj)`) is not a
++                    // pattern: ES5 as it is.
++                    Pat::Ident(..) | Pat::Expr(..) => {
+                         return;
+                     }
+                     _ => {
++                        // `for (var ref in obj) { <pattern> = ref; … }`, as
++                        // Babel does: the temporary needs a declaration.
+                         let left_ident = make_ref_ident_for_for_stmt();
+-                        let left = ForHead::Pat(left_ident.clone().into());
++                        let left = ForHead::VarDecl(Box::new(VarDecl {
++                            span: DUMMY_SP,
++                            kind: VarDeclKind::Var,
++                            decls: vec![VarDeclarator {
++                                span: DUMMY_SP,
++                                name: left_ident.clone().into(),
++                                init: None,
++                                definite: false,
++                            }],
++                            ..Default::default()
++                        }));
+                         // Unpack variables
+                         let stmt = AssignExpr {
+                             span: DUMMY_SP,
+@@ -1332,6 +1346,11 @@
  #[derive(Default)]
  struct DestructuringVisitor {
      found: bool,
@@ -401,7 +430,7 @@ diff -ruN a/src/destructuring.rs b/src/destructuring.rs
  }
  
  impl Visit for DestructuringVisitor {
-@@ -1341,14 +1346,17 @@
+@@ -1341,14 +1360,17 @@
          if self.found {
              return;
          }
@@ -420,7 +449,7 @@ diff -ruN a/src/destructuring.rs b/src/destructuring.rs
  
          node.visit_children_with(self);
      }
-@@ -1357,6 +1365,7 @@
+@@ -1357,6 +1379,7 @@
          if self.found {
              return;
          }
@@ -428,7 +457,7 @@ diff -ruN a/src/destructuring.rs b/src/destructuring.rs
  
          node.visit_children_with(self);
      }
-@@ -1369,6 +1378,7 @@
+@@ -1369,6 +1392,7 @@
          if self.found {
              return;
          }
@@ -436,7 +465,7 @@ diff -ruN a/src/destructuring.rs b/src/destructuring.rs
  
          match *node {
              Pat::Ident(..) => {}
-@@ -1383,7 +1393,9 @@
+@@ -1383,7 +1407,9 @@
  
  impl Check for DestructuringVisitor {
      fn should_handle(&self) -> bool {
@@ -448,8 +477,8 @@ diff -ruN a/src/destructuring.rs b/src/destructuring.rs
  }
  
 diff -ruN a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs	2026-12-24 19:08:08.139158780 +0000
-+++ b/src/lib.rs	2026-12-24 19:08:08.142916750 +0000
+--- a/src/lib.rs	2026-12-24 20:36:13.447672683 +0000
++++ b/src/lib.rs	2026-12-24 20:36:13.452451262 +0000
 @@ -34,6 +34,8 @@
  mod sticky_regex;
  pub mod template_literal;
@@ -461,7 +490,7 @@ diff -ruN a/src/lib.rs b/src/lib.rs
  ///
 diff -ruN a/src/work_budget.rs b/src/work_budget.rs
 --- a/src/work_budget.rs	1970-01-01 00:00:00.000000000 +0000
-+++ b/src/work_budget.rs	2026-12-24 19:08:08.143642487 +0000
++++ b/src/work_budget.rs	2026-12-24 20:36:13.453356659 +0000
 @@ -0,0 +1,51 @@
 +//! taintflow-rs patch: a budget for the work of the passes of this crate
 +//! that are superlinear in the nesting depth of the input.

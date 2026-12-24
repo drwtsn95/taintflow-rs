@@ -158,13 +158,16 @@ Costliest shapes (release build, bytes of stack per level of the limit):
 | `a+a+…`, `a.b.c…`, `f()()…`, `!!!…`, `new new …` | 100 000 | ~99 994 | 1 | 159 MiB | 1667 |
 | `((((…))))`, `[[[[…]]]]`, `{a:{a:…}}` | 100 000 | ~25 000 | 4 | 45–76 MiB | 472–797 |
 
-At 100 000 the nullish shapes needed 655 MiB and crashed at the limit on 512 MiB,
-so the limit is **30 000**: 6868 × 30 000 = 197 MiB, 2.6× under 512 MiB. Every
-shape reports `refused=Deep` (no crash) at twice its deepest accepted `n`; none is
-unbounded except the flat `` `${a}b${a}b…` `` (no nesting). Debug builds (tests)
-use a 4 GiB stack: the costliest shape there is 34 KiB per level (async functions),
-1.0 GiB at 30 000. Babel, for comparison, fails (RangeError) at 383–2546 levels on
-the same shapes on Node's default stack (`a+` 511, parentheses 831, `if` 2047).
+At 100 000 the nullish shapes needed 655 MiB and crashed at the limit on 512 MiB.
+The stack would allow 30 000 (6868 × 30 000 = 197 MiB, 2.6× under 512 MiB), the
+limit until v1. It is now **10 000**: 6868 × 10 000 = 66 MiB, 7.8× under 512 MiB,
+because some nestings take quadratic time in SWC's passes (below) and the limit
+bounds that time too. Every shape reports `refused=Deep` (no crash) at twice its
+deepest accepted `n`; none is unbounded except the flat `` `${a}b${a}b…` `` (no
+nesting). Debug builds (tests) use a 4 GiB stack: the costliest shape there is
+34 KiB per level (async functions), 340 MiB at 10 000. Babel, for comparison, fails
+(RangeError) at 383–2546 levels on the same shapes on Node's default stack (`a+`
+511, parentheses 831, `if` 2047), so 10 000 is still well beyond Babel.
 
 Not stack, but time: SWC handles some nestings in superlinear time (pre-existing,
 not changed here): nested `for…of` about cubic (1024 levels 90 s), nested

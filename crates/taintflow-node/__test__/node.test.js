@@ -122,7 +122,8 @@ test('too deeply nested input is an error, not a crash', () => {
       functions: 'x=' + 'function(){return '.repeat(100000) + '1' + '}'.repeat(100000),
       ternaries: 'x=' + 'a?b:'.repeat(300000) + 'c',
       members: 'x=a' + '.b'.repeat(300000),
-      kept_worker: '('.repeat(4000) + '1' + ')'.repeat(4000),
+      kept_worker: '('.repeat(2400) + '1' + ')'.repeat(2400),
+      just_over: 'x=' + 'a+'.repeat(10000) + '1;',
     };
     const out = {};
     for (const [k, src] of Object.entries(cases)) {
@@ -133,10 +134,11 @@ test('too deeply nested input is an error, not a crash', () => {
   assert.equal(r.signal, null, r.stderr);
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout);
-  for (const k of ['chain_1mb', 'parens', 'brackets', 'functions', 'ternaries', 'members']) {
+  for (const k of ['chain_1mb', 'parens', 'brackets', 'functions', 'ternaries', 'members', 'just_over']) {
     assert.equal(out[k], 'Transform: input nesting too deep', k);
   }
-  // 4000 levels of parentheses (8 KiB: the kept worker) are within the limit.
+  // 2400 parentheses (4 levels each; small input: the kept worker) are within
+  // the limit of 10 000 levels.
   assert.equal(out.kept_worker, 'ok');
 });
 

@@ -60,13 +60,14 @@ internal (contract tests only). The addon is safe to load in several `worker_thr
 
 Deeply nested input: every pass recurses as deep as the input nests, and a stack
 overflow cannot be caught (in Node it kills the process). The parser therefore stops
-at `MAX_NESTING` = 30 000 levels (a level per statement, assignment or unary
+at `MAX_NESTING` = 10 000 levels (a level per statement, assignment or unary
 expression, operand of a binary operator, step of a member/call chain, `else if`,
 destructuring pattern; parentheses and brackets cost about 4) and the transform fails
-with a `Transform` error, message `input nesting too deep`. The limit is calibrated to
-need at most half of the 512 MiB worker stack for the costliest shape; if only a smaller
-stack can be allocated, the limit shrinks with it. Babel fails on such input too, much
-earlier: with a `RangeError` at a few hundred to a few thousand levels.
+with a `Transform` error, message `input nesting too deep`. The costliest shape needs
+about 13 % of the 512 MiB worker stack at the limit; if only a smaller stack can be
+allocated, the limit shrinks with it. The limit also bounds the time of nestings that
+SWC's passes handle in quadratic time (docs/perf.md). Babel fails on such input too,
+earlier: with a `RangeError` at a few hundred to a few thousand levels (300–2 500).
 
 Strings cross the napi boundary as UTF-8: a lone surrogate code unit in the source
 string (0xD800–0xDFFF without its pair, as JS strings allow) becomes U+FFFD in the
@@ -138,7 +139,7 @@ Details and numbers: [docs/perf.md](docs/perf.md).
   whose 92 MB instrumented output is too large to serve through the DevTools
   protocol (both variants). Source maps: 99.82 % of 84 047 probes agree; the rest
   are position differences in 60 units.
-- Deeply nested input: refused with `input nesting too deep` beyond 30 000 levels,
+- Deeply nested input: refused with `input nesting too deep` beyond 10 000 levels,
   never a crash; no corpus unit comes near the limit.
 - Speed (single thread, median of 3): about 13-14x faster than Babel on real bundles
   (sites sample, 13.6x total); `bundle-5mb` 29.7 s to 2.2 s; `new Function`-sized

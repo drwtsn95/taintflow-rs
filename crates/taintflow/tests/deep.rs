@@ -100,7 +100,8 @@ fn rep(s: &str, n: usize) -> String {
 
 /// The deepest input the kept worker takes (8 KiB of nesting) fits its stack.
 #[test] fn kept_worker_deepest_input() {
-    let n = (8 << 10) / 2 - 1;
+    // Parentheses cost 4 levels each: the limit comes before 8 KiB.
+    let n = MAX_NESTING as usize / 4 - 2;
     let s = format!("{}1{}", rep("(", n), rep(")", n));
     assert!(s.len() <= 8 << 10);
     assert!(transform(&s, &opts(Lowering::Es5)).is_ok());
@@ -110,4 +111,45 @@ fn rep(s: &str, n: usize) -> String {
     let s = format!("{}2;", rep("a**=", (8 << 10) / 4 - 1));
     assert!(s.len() <= 8 << 10);
     assert!(transform(&s, &opts(Lowering::Es5)).is_ok());
+}
+
+/// The deepest accepted `n` of `make(n)`, by bisection (acceptance is
+/// monotonic in `n`), checking that `n + 1` is refused.
+fn deepest_accepted(make: impl Fn(usize) -> String, o: &Options) -> usize {
+    let (mut ok, mut bad) = (0, MAX_NESTING as usize + 64);
+    assert!(too_deep(transform(&make(bad), o)));
+    while bad - ok > 1 {
+        let mid = (ok + bad) / 2;
+        match transform(&make(mid), o) {
+            Ok(_) => ok = mid,
+            r => {
+                assert!(too_deep(r), "{mid}");
+                bad = mid;
+            }
+        }
+    }
+    ok
+}
+
+/// The limit is 10 000 levels: more than Babel handles (300–2 500), few
+/// enough to bound the time of shapes SWC handles in quadratic time. Just
+/// under it is accepted, just over it refused.
+#[test] fn limit_boundaries() {
+    assert_eq!(MAX_NESTING, 10_000);
+    let o = opts(Lowering::Es5);
+    type Make = fn(usize) -> String;
+    let shapes: [(&str, Make, usize); 6] = [
+        ("a+", |n| format!("x={}1;", rep("a+", n)), 1),
+        ("blocks", |n| format!("{}x;{}", rep("{", n), rep("}", n)), 1),
+        ("if", |n| format!("{}x;", rep("if(a)", n)), 1),
+        ("else if", |n| format!("if(a)x;{}", rep("else if(a)x;", n)), 1),
+        ("for in", |n| format!("{}x;", rep("for (a in b) ", n)), 1),
+        ("parentheses", |n| format!("x={}1{};", rep("(", n), rep(")", n)), 4),
+    ];
+    for (name, make, cost) in shapes {
+        let n = deepest_accepted(make, &o);
+        eprintln!("{name}: deepest accepted {n}");
+        let levels = n * cost;
+        assert!(levels <= MAX_NESTING as usize && levels + 8 * cost > MAX_NESTING as usize, "{name}: {n}");
+    }
 }

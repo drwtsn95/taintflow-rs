@@ -45,11 +45,12 @@ const STACKS: &[usize] = &[4 << 30, 512 << 20];
 /// on a stack of `STACKS[0]`; a smaller stack gets a proportionally smaller
 /// limit, so no input that the parser accepts can overflow the stack in any
 /// pass. Calibrated with `examples/depth_calibrate.rs` (docs/perf.md): in a
-/// release build the costliest shapes (nested `async function`s and async
-/// generators, lowered to state machines) need ~6.7 KiB per level, 195 MiB
-/// at this limit, under 40 % of 512 MiB. Babel gives up at a few hundred to
-/// a few thousand levels.
-pub(crate) const MAX_NESTING: u32 = 30_000;
+/// release build the costliest shapes (`a ?? a ?? …`, nested `async
+/// function`s) need ~6.7 KiB per level, 66 MiB at this limit, 13 % of
+/// 512 MiB. The stack would allow more, but some nestings take quadratic
+/// time in SWC's passes, which the limit also bounds. Babel gives up at a
+/// few hundred to a few thousand levels (300–2 500).
+pub(crate) const MAX_NESTING: u32 = 10_000;
 
 /// The nesting limit for a stack of `size` bytes.
 fn max_nesting(size: usize) -> u32 {

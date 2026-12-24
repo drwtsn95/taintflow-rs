@@ -1,0 +1,13 @@
+[package]
+name = "taintflow-cli"
+edition.workspace = true
+license = "MIT"
+version.workspace = true
+
+[[bin]]
+name = "taintflow-rs"
+path = "src/main.rs"
+
+[dependencies]
+taintflow = { path = "../taintflow" }
+mimalloc = "0.1"

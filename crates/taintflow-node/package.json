@@ -1,0 +1,23 @@
+{
+  "name": "@taintflow/transform-rs",
+  "version": "0.1.0",
+  "description": "SWC-based taintflow instrumentation (native addon)",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "index.d.ts", "native.d.ts", "*.node"],
+  "napi": {
+    "binaryName": "taintflow-transform-rs",
+    "targets": ["x86_64-unknown-linux-gnu"]
+  },
+  "scripts": {
+    "build": "napi build --platform --release --no-js --no-dts-header --dts native.d.ts",
+    "build:debug": "napi build --platform --no-js --dts native.d.ts",
+    "test": "node --test __test__/node.test.js"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.0.0"
+  },
+  "engines": { "node": ">=18" },
+  "license": "MIT",
+  "private": true
+}

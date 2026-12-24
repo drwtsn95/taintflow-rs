@@ -48,6 +48,8 @@ pub const OPTION_KEYS: &[(&str, Option<&str>)] = &[
     ("classicScript", Some("assign-location-classic")),
     ("forIn", Some("for-in")),
     // Lowering options.
+    // `{exclude: [names]}`; each name has its own feature `lowering-exclude:<name>`.
+    ("lowering", Some("lowering-exclude:block-scoping")),
     // Pre-pass options.
     ("sourceMarkers", Some("source-markers")),
     ("coercionMethods", Some("coercion-methods")),
@@ -111,6 +113,11 @@ pub fn apply(opts: &mut Options, d: &Decoder) -> Result<(), Error> {
     }
 
     // Lowering options.
+    if let Some(l) = d.object("lowering")? {
+        if let Some(names) = l.string_array("exclude")? {
+            opts.lowering_exclude = names.into_iter().collect();
+        }
+    }
 
     // Pre-pass options.
     if let Some(m) = d.object("sourceMarkers")? {

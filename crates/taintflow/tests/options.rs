@@ -62,6 +62,23 @@ fn null_is_the_default_and_unknown_keys_are_ignored() {
 }
 
 #[test]
+fn lowering_exclude() {
+    let o = decode(json!({"lowering": {"exclude": ["block-scoping", "block-scoping"], "future": 1}})).unwrap();
+    assert_eq!(o.lowering_exclude.iter().collect::<Vec<_>>(), ["block-scoping"]);
+    // Names are checked by `transform`, not by the decoder.
+    assert_eq!(decode(json!({"lowering": {"exclude": ["x"]}})).unwrap().lowering_exclude.len(), 1);
+    assert!(decode(json!({"lowering": {}})).unwrap().lowering_exclude.is_empty());
+    assert!(decode(json!({"lowering": {"exclude": null}})).unwrap().lowering_exclude.is_empty());
+    let e = |v| transform_error(decode(v));
+    assert_eq!(e(json!({"lowering": 1})), "options.lowering must be an object, got a number");
+    assert_eq!(e(json!({"lowering": ["block-scoping"]})), "options.lowering must be an object, got an array");
+    assert_eq!(e(json!({"lowering": {"exclude": "block-scoping"}})), r#"options.lowering.exclude must be an array of strings, got "block-scoping""#);
+    assert_eq!(e(json!({"lowering": {"exclude": ["block-scoping", 1]}})), "options.lowering.exclude[1] must be a string, got a number");
+    let err = taintflow::transform("a", &decode(json!({"lowering": {"exclude": ["function-name"]}})).unwrap()).unwrap_err();
+    assert!(matches!(&err, Error::Transform(m) if m.starts_with(r#"unknown lowering.exclude name "function-name""#)), "{err:?}");
+}
+
+#[test]
 fn wrong_types() {
     let e = |v| transform_error(decode(v));
     assert_eq!(e(json!({"sourceMap": "yes"})), r#"options.sourceMap must be a boolean, got "yes""#);

@@ -63,6 +63,12 @@ export interface TransformOptions {
   forIn?: boolean;
 
   // Lowering options.
+  /**
+   * preset-env plugins (without `@babel/plugin-transform-`) left out of the
+   * lowering. `block-scoping`: `let`/`const` kept (generator and async bodies
+   * are still block scoped). Another name is a `Transform` error.
+   */
+  lowering?: { exclude?: Array<'block-scoping'> };
 
   // Pre-pass options.
   /**

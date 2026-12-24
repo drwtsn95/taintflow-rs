@@ -2,6 +2,8 @@
 //! parse → ES5 lowering (+ inline helpers) → `a op= b` → taintflow pass →
 //! compact code + sourcemap v3 → optional `try {…} catch` wrapper.
 
+use std::collections::BTreeSet;
+
 use swc_core::common::comments::SingleThreadedComments;
 use swc_core::common::sync::Lrc;
 use swc_core::common::{FileName, Globals, Mark, SourceMap, GLOBALS};
@@ -114,6 +116,13 @@ pub struct Options {
     pub for_in: bool,
 
     // Lowering options.
+    /// preset-env plugins (names without `@babel/plugin-transform-`) left
+    /// out of [`Lowering::Es5`], as Babel's `exclude`: `block-scoping` keeps
+    /// `let`/`const` (block scoping still applies inside generator and async
+    /// function bodies, which are lowered with regenerator). Another name
+    /// fails the transform with [`Error::Transform`]. Each name is announced
+    /// as `lowering-exclude:<name>` in [`FEATURES`].
+    pub lowering_exclude: BTreeSet<String>,
 
     // Pre-pass options.
     /// Source markers for `Function.prototype.toString`: every function of
@@ -203,6 +212,7 @@ impl Options {
             classic_script: false,
             for_in: false,
             // Lowering options.
+            lowering_exclude: BTreeSet::new(),
             // Pre-pass options.
             source_markers: None,
             coercion_methods: false,
@@ -286,6 +296,7 @@ pub const FEATURES: &[&str] = &[
     "assign-location-classic",
     "for-in",
     // Lowering options.
+    "lowering-exclude:block-scoping",
     // Pre-pass options.
     "source-markers",
     "coercion-methods",
@@ -304,6 +315,7 @@ pub fn transform(source: &str, opts: &Options) -> Result<Output, Error> {
     output_limit(opts, source.len())?;
     taint_config(opts)?;
     check_pre_passes(opts)?;
+    lower_exclude(opts)?;
     let reuse = source.len() <= stack::REUSE_MAX;
     // The source file owns its text anyway: one copy, made here.
     let source = source.to_string();
@@ -399,6 +411,11 @@ fn check_pre_passes(opts: &Options) -> Result<(), Error> {
     Ok(())
 }
 
+/// The plugins [`lower::lower`] leaves out.
+fn lower_exclude(opts: &Options) -> Result<lower::Exclude, Error> {
+    lower::Exclude::from_names(&opts.lowering_exclude).map_err(Error::Transform)
+}
+
 fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut stack::Reply<Output>) {
     let limit = match output_limit(opts, source.len()) {
         Ok(l) => l,
@@ -411,6 +428,10 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
     if let Err(e) = check_pre_passes(opts) {
         return reply.send(Err(e));
     }
+    let exclude = match lower_exclude(opts) {
+        Ok(e) => e,
+        Err(e) => return reply.send(Err(e)),
+    };
     // The source file drops a BOM; offsets into the source count it.
     let bom = source.starts_with('\u{feff}');
     GLOBALS.set(&Globals::new(), || {
@@ -464,7 +485,7 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         let top_level_mark = Mark::new();
         stage("resolver", || program.mutate(resolver(unresolved_mark, top_level_mark, false)));
         if opts.lowering == Lowering::Es5
-            && lower::lower(&mut program, unresolved_mark, top_level_mark, &comments, significant, taint.direct_eval)
+            && lower::lower(&mut program, unresolved_mark, top_level_mark, &comments, significant, taint.direct_eval, exclude)
                 .is_err()
         {
             // Too much quadratic work (`stack::lowering_work`), as deep

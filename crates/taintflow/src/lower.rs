@@ -78,6 +78,30 @@
 //!   engine without the flag such a call throws at run time, not at parse
 //!   time. `has_indices` (`d`) and lookbehind are not lowered by preset-env
 //!   either.
+//! # Excluded plugins (`Options::lowering_exclude`)
+//!
+//! Each name is a preset-env plugin left out (Babel's `exclude`):
+//!
+//! - `block-scoping`: `let`/`const` (and the `let` bindings of lowered
+//!   classes) are kept, with their TDZ. Generator and async function bodies
+//!   are the exception: regenerator hoists every declaration of the body to
+//!   one `var` list without renaming them, so a block-level `let t` would
+//!   shadow a parameter or an outer `t` in the whole function, and closures
+//!   in a loop would share one binding. Their bodies get block scoping
+//!   (`generator_block_scoping`, after async-to-generator, before
+//!   regenerator), as with full lowering; nested ordinary functions keep
+//!   their `let`/`const`. The env chain is split for it: env without block
+//!   scoping, regenerator and the three ES3 passes, then generator body
+//!   scoping, regenerator and the ES3 passes, in env's order.
+//!   `transform-block-scoped-functions` (a function declared in a block
+//!   becomes a `let`) is applied only where block scoping is, in generator
+//!   bodies (`generator_block_scoped_functions`, run just before): elsewhere
+//!   the `let` would stay, and a function declared in a block of sloppy-mode
+//!   code would no longer be a `var` of the enclosing function (Annex B), as
+//!   it is in the source and with full lowering. (Babel with the same
+//!   `exclude` makes it a `let` everywhere: `if (a) { function f() {} } f()`
+//!   throws.)
+//!
 //! ³ In SWC the `TypeOfSymbol` feature also enables the `instanceof` →
 //!   `_instanceof(a, B)` helper transform, which preset-env does not have
 //!   (`@babel/plugin-transform-instanceof` is not part of it). It would turn
@@ -91,9 +115,13 @@ use swc_core::atoms::Atom;
 use swc_core::common::comments::SingleThreadedComments;
 use swc_core::common::{Mark, SyntaxContext};
 use swc_core::ecma::ast::{
-    ArrowExpr, BindingIdent, CallExpr, Callee, CatchClause, Class, ClassDecl, Constructor, Expr, FnDecl, FnExpr,
-    Function, GetterProp, Id, Ident, ImportSpecifier, ModuleExportName, Program, SetterProp,
+    ArrowExpr, BindingIdent, CallExpr, Callee, CatchClause, Class, ClassDecl, ClassExpr, Constructor, Decl,
+    DefaultDecl, DoWhileStmt, ExportDecl, ExportDefaultDecl, Expr, FnDecl, FnExpr, ForInStmt, ForOfStmt, ForStmt,
+    Function, GetterProp, Id, Ident, ImportSpecifier, Module, ModuleDecl, ModuleExportName, ModuleItem, Program,
+    Script, SetterProp, Stmt, UsingDecl, VarDecl, VarDeclKind, WhileStmt,
 };
+use swc_core::common::DUMMY_SP;
+use swc_core::ecma::utils::find_pat_ids;
 use swc_core::ecma::transforms::base::assumptions::Assumptions;
 use swc_core::ecma::transforms::base::helpers::{inject_helpers, Helpers, HELPERS};
 use swc_core::ecma::transforms::base::hygiene;
@@ -103,13 +131,38 @@ use swc_core::ecma::ast::Regex;
 use swc_core::ecma::transforms::compat::es2015::typeof_symbol;
 use swc_core::ecma::transforms::proposal::explicit_resource_management::explicit_resource_management;
 use crate::timing::stage;
-use swc_ecma_compat_es2015::work_budget;
+use swc_ecma_compat_es2015::{
+    generator::generator, generator_block_scoped_functions, generator_block_scoping, work_budget,
+};
+use swc_ecma_compat_es3::es3;
 use swc_ecma_preset_env::{transform_from_env, Config, EnvConfig, Feature, FeatureOrModule, Targets, Versions};
 
-/// Lowers `program` to ES5 with helpers inlined, then resolves name clashes
-/// (see [`KeepUserTopLevel`]). `program` must have gone through
-/// `resolver(unresolved_mark, top_level_mark, …)`; `significant` (its bytes
-/// that are neither whitespace nor comments) sets the work budget.
+/// The preset-env plugins that [`lower`] leaves out (see the module docs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Exclude {
+    pub(crate) block_scoping: bool,
+}
+
+/// Names accepted in `Options::lowering_exclude`.
+pub(crate) const EXCLUDABLE: &[&str] = &["block-scoping"];
+
+impl Exclude {
+    pub(crate) fn from_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Result<Self, String> {
+        let mut e = Exclude::default();
+        for n in names {
+            match n.as_str() {
+                "block-scoping" => e.block_scoping = true,
+                _ => return Err(format!("unknown lowering.exclude name {n:?} (known: {})", EXCLUDABLE.join(", "))),
+            }
+        }
+        Ok(e)
+    }
+}
+
+/// Lowers `program` to ES5 (but for `exclude_plugins`) with helpers inlined,
+/// then resolves name clashes (see [`KeepUserTopLevel`]). `program` must have
+/// gone through `resolver(unresolved_mark, top_level_mark, …)`; `significant`
+/// (its bytes that are neither whitespace nor comments) sets the work budget.
 ///
 /// `keep_eval_scopes`: user bindings visible to a direct eval keep their
 /// names too (see [`EvalScopes`]); for a taint pass that keeps direct evals.
@@ -120,6 +173,7 @@ pub(crate) fn lower(
     comments: &SingleThreadedComments,
     significant: usize,
     keep_eval_scopes: bool,
+    exclude_plugins: Exclude,
 ) -> Result<(), TooMuchWork> {
     // The user's identifiers, before lowering adds any (only when a direct
     // eval may need them).
@@ -129,13 +183,25 @@ pub(crate) fn lower(
         program.visit_with(&mut ids);
         ids.ids
     });
-    let exclude = [
+    let mut exclude = vec![
         Feature::TypeOfSymbol,
         Feature::BugfixAsyncArrowsInClass,
         Feature::BugfixEdgeDefaultParam,
         Feature::BugfixTaggedTemplateCaching,
         Feature::BugfixSafariIdDestructuringCollisionInFunctionExpression,
     ];
+    // The passes after block scoping in env, run below.
+    let split = exclude_plugins.block_scoping;
+    if split {
+        exclude.extend([
+            Feature::BlockScopedFunctions,
+            Feature::BlockScoping,
+            Feature::Regenerator,
+            Feature::PropertyLiterals,
+            Feature::MemberExpressionLiterals,
+            Feature::ReservedWords,
+        ]);
+    }
     let config = Config {
         // Every target unset → `is_any_target` → every transform enabled.
         // (`targets: None` would read a browserslist config from the cwd.)
@@ -150,6 +216,11 @@ pub(crate) fn lower(
     // regexp passes and put them back afterwards.
     let mut shield = VShield { hidden: vec![], restore: false };
     stage("vshield", || program.visit_mut_with(&mut shield));
+    // The source's own block-scoped bindings (see [`GeneratedLexical`]).
+    let mut lexical = UserLexical { ids: HashSet::default() };
+    if split {
+        stage("user_lexical", || program.visit_with(&mut lexical));
+    }
     work_budget::set(crate::stack::lowering_work(significant), crate::stack::pattern_work(significant));
     // Unlimited again however this ends (a panic in a pass included), for
     // whatever runs next on this thread.
@@ -172,6 +243,16 @@ pub(crate) fn lower(
                 Assumptions::default(),
             ))
         });
+        if split {
+            stage("generated_lexical", || {
+                program.visit_mut_with(&mut GeneratedLexical { user: &lexical.ids, in_loop: false })
+            });
+            stage("generator_block_scoping", || program.mutate(generator_block_scoped_functions()));
+            stage("generator_block_scoping", || program.mutate(generator_block_scoping(unresolved_mark)));
+            stage("regenerator", || program.mutate(generator(unresolved_mark, Some(comments))));
+            // Env's ES3 passes (`dynamic_import: true` keeps `import`).
+            stage("es3", || program.mutate(es3(true)));
+        }
         stage("typeof_symbol", || program.mutate(typeof_symbol(Default::default())));
         // Nothing hidden: the restoring walk would change nothing.
         if !shield.hidden.is_empty() {
@@ -188,7 +269,12 @@ pub(crate) fn lower(
     let top_level_ctxt = SyntaxContext::empty().apply_mark(top_level_mark);
     let mut names = UserTopLevelNames { ctxt: top_level_ctxt, names: HashSet::default() };
     stage("top_level_names", || program.visit_with(&mut names));
-    let mut generated = GeneratedTopLevel { user_ctxt: top_level_ctxt, ids: HashSet::default() };
+    let mut generated = GeneratedTopLevel {
+        user_ctxt: top_level_ctxt,
+        ids: HashSet::default(),
+        lexical: exclude_plugins.block_scoping,
+        top: false,
+    };
     stage("top_level_names", || program.visit_with(&mut generated));
     let mut eval_scopes =
         EvalScopes { unresolved: unresolved_ctxt, frames: vec![], user: HashSet::default(), fn_names: HashSet::default() };
@@ -213,6 +299,123 @@ pub(crate) fn lower(
         },
     )));
     Ok(())
+}
+
+/// Bindings the source declares with `let`, `const`, `using` or `class`,
+/// and catch parameters.
+struct UserLexical {
+    ids: HashSet<Id>,
+}
+
+impl Visit for UserLexical {
+    fn visit_var_decl(&mut self, v: &VarDecl) {
+        if v.kind != VarDeclKind::Var {
+            self.ids.extend(find_pat_ids::<_, Id>(&v.decls));
+        }
+        v.visit_children_with(self);
+    }
+    fn visit_catch_clause(&mut self, c: &CatchClause) {
+        // A destructured parameter is unpacked into a `let` in the body
+        // (one binding per execution of the clause, as in the source).
+        if let Some(p) = &c.param {
+            self.ids.extend(find_pat_ids::<_, Id>(p));
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_using_decl(&mut self, u: &UsingDecl) {
+        self.ids.extend(find_pat_ids::<_, Id>(&u.decls));
+        u.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, c: &ClassDecl) {
+        self.ids.insert(c.ident.to_id());
+        c.visit_children_with(self);
+    }
+    fn visit_export_default_decl(&mut self, d: &ExportDefaultDecl) {
+        // `export default class D {}` binds `D` like a class declaration.
+        if let DefaultDecl::Class(ClassExpr { ident: Some(i), .. }) = &d.decl {
+            self.ids.insert(i.to_id());
+        }
+        d.visit_children_with(self);
+    }
+}
+
+/// With block scoping excluded: a `let`/`const` that declares none of the
+/// source's block-scoped bindings ([`UserLexical`]) was made by lowering
+/// (parameters moved into the body, the bindings of a destructured
+/// `for (var … of/in …)` head, loop temporaries), which relies on block
+/// scoping to turn it into a `var`, as the source's binding is. It becomes a
+/// `var` here, with `= undefined` in a loop body where it has no initializer
+/// (as block scoping does). Kept as `let`, a parameter `x` moved into the
+/// body would clash with a `var x` or `function x` of the body (a
+/// SyntaxError), and a destructured `var` of a loop head would not be
+/// visible after the loop.
+struct GeneratedLexical<'a> {
+    user: &'a HashSet<Id>,
+    /// In a loop body of the current function.
+    in_loop: bool,
+}
+
+impl GeneratedLexical<'_> {
+    fn in_function(&mut self, f: impl FnOnce(&mut Self)) {
+        let old = std::mem::replace(&mut self.in_loop, false);
+        f(self);
+        self.in_loop = old;
+    }
+    fn loop_body(&mut self, body: &mut Stmt) {
+        let old = std::mem::replace(&mut self.in_loop, true);
+        body.visit_mut_with(self);
+        self.in_loop = old;
+    }
+}
+
+impl VisitMut for GeneratedLexical<'_> {
+    fn visit_mut_function(&mut self, f: &mut Function) {
+        self.in_function(|v| f.visit_mut_children_with(v));
+    }
+    fn visit_mut_arrow_expr(&mut self, f: &mut ArrowExpr) {
+        self.in_function(|v| f.visit_mut_children_with(v));
+    }
+    fn visit_mut_constructor(&mut self, f: &mut Constructor) {
+        self.in_function(|v| f.visit_mut_children_with(v));
+    }
+    fn visit_mut_for_stmt(&mut self, s: &mut ForStmt) {
+        s.init.visit_mut_with(self);
+        s.test.visit_mut_with(self);
+        s.update.visit_mut_with(self);
+        self.loop_body(&mut s.body);
+    }
+    fn visit_mut_for_in_stmt(&mut self, s: &mut ForInStmt) {
+        s.left.visit_mut_with(self);
+        s.right.visit_mut_with(self);
+        self.loop_body(&mut s.body);
+    }
+    fn visit_mut_for_of_stmt(&mut self, s: &mut ForOfStmt) {
+        s.left.visit_mut_with(self);
+        s.right.visit_mut_with(self);
+        self.loop_body(&mut s.body);
+    }
+    fn visit_mut_while_stmt(&mut self, s: &mut WhileStmt) {
+        s.test.visit_mut_with(self);
+        self.loop_body(&mut s.body);
+    }
+    fn visit_mut_do_while_stmt(&mut self, s: &mut DoWhileStmt) {
+        self.loop_body(&mut s.body);
+        s.test.visit_mut_with(self);
+    }
+    fn visit_mut_var_decl(&mut self, v: &mut VarDecl) {
+        v.visit_mut_children_with(self);
+        if v.kind == VarDeclKind::Var || find_pat_ids::<_, Id>(&v.decls).iter().any(|i| self.user.contains(i)) {
+            return;
+        }
+        v.kind = VarDeclKind::Var;
+        if self.in_loop {
+            for d in &mut v.decls {
+                if d.init.is_none() {
+                    d.init = Some(Expr::undefined(DUMMY_SP));
+                }
+            }
+        }
+    }
 }
 
 /// The quadratic parts of block scoping, destructuring or generator lowering
@@ -417,6 +620,11 @@ impl Visit for UserTopLevelNames {
 struct GeneratedTopLevel {
     user_ctxt: SyntaxContext,
     ids: HashSet<Id>,
+    /// `let`/`const` are kept: only those of top-level statements are in
+    /// the top-level scope.
+    lexical: bool,
+    /// Visiting a top-level statement (not something nested in it).
+    top: bool,
 }
 
 impl GeneratedTopLevel {
@@ -428,6 +636,31 @@ impl GeneratedTopLevel {
 }
 
 impl Visit for GeneratedTopLevel {
+    fn visit_script(&mut self, s: &Script) {
+        for st in &s.body {
+            self.top = matches!(st, Stmt::Decl(Decl::Var(_)));
+            st.visit_with(self);
+        }
+    }
+    fn visit_module(&mut self, m: &Module) {
+        for item in &m.body {
+            self.top = matches!(
+                item,
+                ModuleItem::Stmt(Stmt::Decl(Decl::Var(_)))
+                    | ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl { decl: Decl::Var(_), .. }))
+            );
+            item.visit_with(self);
+        }
+    }
+    fn visit_var_decl(&mut self, v: &VarDecl) {
+        // The first declaration reached from a top-level declaration
+        // statement is that statement.
+        let top = std::mem::take(&mut self.top);
+        if self.lexical && v.kind != VarDeclKind::Var && !top {
+            return;
+        }
+        v.visit_children_with(self);
+    }
     fn visit_function(&mut self, _: &Function) {}
     fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
     fn visit_constructor(&mut self, _: &Constructor) {}

@@ -260,6 +260,40 @@ fn err_code(r: &Value) -> &str {
     assert!(res[0]["features"].as_array().unwrap().contains(&json!("for-in")));
 }
 
+/// `options.lowering.exclude`: the library's result with
+/// `Options::lowering_exclude`; an unknown name or a value of the wrong type
+/// is a `Transform` error.
+#[test] fn lowering_exclude_option() {
+    let src = "let a = 1; { let a = 2; } function* g() { for (let i of a) yield () => i; }";
+    let with = |id: u64, lowering: Value| json!({"id": id, "source": src, "sourceType": "script", "filename": "u.js",
+        "options": {"runtimeName": "__rt", "lowering": lowering}});
+    let reqs = vec![
+        with(1, json!({"exclude": ["block-scoping"]})),
+        with(2, json!({"exclude": ["function-name"]})),
+        with(3, json!({"exclude": "block-scoping"})),
+        with(4, json!(["block-scoping"])),
+        with(5, json!({})),
+    ];
+    let (code, res, err) = session(&[], frames(&reqs));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(res.len(), reqs.len() + 1);
+    let mut o = Options::new(SourceType::Script, "u.js");
+    o.runtime_name = Some("__rt".into());
+    let full = transform(src, &o).unwrap();
+    o.lowering_exclude.insert("block-scoping".into());
+    let want = transform(src, &o).unwrap();
+    assert_eq!(res[1]["code"].as_str(), Some(want.code.as_str()));
+    assert!(want.code.contains("let a=1;{let a=2;}"), "{}", want.code);
+    assert_eq!(err_code(&res[2]), "Transform");
+    assert!(res[2]["error"]["message"].as_str().unwrap().starts_with(r#"unknown lowering.exclude name "function-name""#));
+    assert_eq!(err_code(&res[3]), "Transform");
+    assert_eq!(res[3]["error"]["message"], r#"options.lowering.exclude must be an array of strings, got "block-scoping""#);
+    assert_eq!(err_code(&res[4]), "Transform");
+    assert_eq!(res[4]["error"]["message"], "options.lowering must be an object, got an array");
+    assert_eq!(res[5]["code"].as_str(), Some(full.code.as_str()));
+    assert!(res[0]["features"].as_array().unwrap().contains(&json!("lowering-exclude:block-scoping")));
+}
+
 /// Errors (parse, nesting, limit, panic, bad field types) are answered and
 /// the session goes on.
 #[test] fn errors_do_not_break_the_session() {

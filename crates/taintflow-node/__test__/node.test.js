@@ -1005,7 +1005,8 @@ function runIdentity(code, sourceType) {
     const load = sourceType === 'module'
       ? `import(${JSON.stringify(require('node:url').pathToFileURL(file).href)}).catch((e) => console.log('THROW', e.message));`
       : `require(${JSON.stringify(file)});`;
-    const r = cp.spawnSync(process.execPath, ['-e', `require(${JSON.stringify(runtime)}); ${load}`], { encoding: 'utf8' });
+    // Also as `__rt`, for output made with `runtimeName: '__rt'`.
+    const r = cp.spawnSync(process.execPath, ['-e', `require(${JSON.stringify(runtime)}); globalThis.__rt = taintflow; ${load}`], { encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
     return r.stdout;
   } finally {
@@ -1201,5 +1202,150 @@ test('for-in and for-of with a member or pattern head', () => {
       const refs = extra.map(([n]) => n).filter((n) => /ref/i.test(n));
       if (name === 'members' || kind === 'module') assert.deepEqual(refs, [], `${name} ${kind}`);
     }
+  }
+});
+
+// Runs a classic script in a fresh VM context with the identity runtime (as
+// `taintflow` and `__rt`): what it logs (and awaits `done` if it sets it),
+// and the context.
+async function runScript(code) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const log = [];
+  const ctx = vm.createContext({ console: { log: (...a) => log.push(a.join(' ')) } });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'fixtures', 'identity-runtime.js'), 'utf8') +
+    '\nglobalThis.__rt = taintflow;', ctx);
+  try {
+    vm.runInContext(code, ctx);
+    if (ctx.done) await ctx.done;
+  } catch (e) {
+    log.push(`THROW ${e.constructor.name}: ${e.message}`);
+  }
+  return { log: log.join('\n'), ctx };
+}
+
+const keepBlockScoping = { runtimeName: '__rt', lowering: { exclude: ['block-scoping'] }, sourceMap: false };
+
+test('lowering.exclude block-scoping: behaviour vectors', async () => {
+  const script = (src) => transform(src, { ...opts, ...keepBlockScoping }).code;
+  // Top-level lexical bindings of a script stay off the global object.
+  let r = await runScript(script('let a = 1; const b = 2; class C {} var v = 3;'));
+  assert.deepEqual(['a', 'b', 'C', 'v'].map((n) => n in r.ctx), [false, false, false, true]);
+  assert.equal(require('node:vm').runInContext('typeof a + typeof C', r.ctx), 'numberfunction');
+  // Full lowering makes them globals.
+  r = await runScript(transform('let a = 1;', { ...opts, runtimeName: '__rt' }).code);
+  assert.equal('a' in r.ctx, true);
+
+  // A block `let` shadowing a parameter in an async function.
+  const shadow = 'var x = true; async function f(e, t) { if (x) { let t = new Date() } return t() }\n' +
+    'var done = f(0, () => 7).then((v) => console.log(v), (e) => console.log("ERR", e.message));';
+  assert.equal((await runScript(script(shadow))).log, '7');
+
+  // Loop closures in a generator get one binding per iteration.
+  const gen = 'function* g() { const fs = []; for (let i = 0; i < 3; i++) { fs.push(() => i); yield } return fs }\n' +
+    'var it = g(), s; while (!(s = it.next()).done); console.log(s.value.map((f) => f()).join());';
+  assert.equal((await runScript(script(gen))).log, '0,1,2');
+
+  // The module vector.
+  const mod = 'var e = {data: {q: {a: 1}}}; var out = []; async function Vn() { if (e.data) { let {q: t = {}} = e.data; for (let e in t) out.push(e) } out.push(typeof e.data) }\n' +
+    'await Vn(); console.log(JSON.stringify(out));';
+  assert.equal(runIdentity(mod, 'module'), '["a","object"]\n');
+  const out = transform(mod, { ...opts, ...keepBlockScoping, sourceType: 'module' }).code;
+  assert.equal(runIdentity(out, 'module'), '["a","object"]\n');
+});
+
+test('lowering.exclude block-scoping: closures, TDZ, nested functions, classes', async () => {
+  const src = `
+    var log = [];
+    var fs = []; for (let i = 0; i < 3; i++) fs.push(() => i);
+    for (const k in {a: 1, b: 2}) fs.push(() => k);
+    for (const v of [7, 8]) fs.push(() => v);
+    log.push(fs.map((f) => f()).join());
+    try { x; let x = 1; } catch (e) { log.push(e.constructor.name); }
+    function h() { try { return z; } catch (e) { return e.constructor.name; } }
+    log.push(h()); let z = 3; log.push(h());
+    try { const c = 1; c = 2; } catch (e) { log.push(e.constructor.name); }
+    function* g() {
+      const r = [];
+      for (let i = 0; i < 3; i++) {
+        r.push(function () { let fs = []; for (let j = 0; j < 2; j++) fs.push(() => i * 10 + j); return fs.map((f) => f()).join(); });
+        yield i;
+      }
+      return r;
+    }
+    var it = g(), s; while (!(s = it.next()).done); log.push(s.value.map((f) => f()).join("|"));
+    function outer() { let t = 5; { let t = 6; } function* inner() { { let t = 9; } yield t; } return inner().next().value; }
+    log.push(outer());
+    function* lab() { outer: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j == 1) continue outer; if (i == 2) break outer; yield () => i + ":" + j; } } }
+    log.push([...lab()].map((f) => f()).join());
+    function* ret() { for (let i = 0; i < 3; i++) { const f = () => i; if (i == 1) return f; yield f; } }
+    log.push([...ret()].map((f) => f()).join());
+    var o = { *m() { for (let i = 0; i < 2; i++) yield () => i; }, get p() { let i = 4; return i; } };
+    log.push([...o.m()].map((f) => f()).join(), o.p);
+    for (var [da, db] of [[1, 2]]) {}
+    log.push(da + db);
+    function pg(x = 1) { var x; return x; }
+    log.push(pg(), (([e, s]) => { var e = e + 1; return e + s; })([1, 2]));
+    if (true) { function blockFn() { return 2; } }
+    log.push(blockFn());
+    function strict() { "use strict"; { function q() {} } return typeof q; }
+    log.push(strict());
+    async function af() {
+      const out = [];
+      for (const v of [1, 2, 3]) { await null; out.push(() => v); }
+      let q = 1; { let q = 2; out.push(() => q); }
+      return out.map((f) => f()).join() + q;
+    }
+    var done = af().then((v) => { log.push(v); console.log(log.join(" ")); });`;
+  const original = (await runScript(src)).log;
+  assert.equal(original, '0,1,2,a,b,7,8 ReferenceError ReferenceError 3 TypeError 0,1|10,11|20,21 5 0:0,1:0 0 0,1 4 3 1 4 2 undefined 1,2,3,21');
+  assert.equal((await runScript(transform(src, { ...opts, ...keepBlockScoping }).code)).log, original);
+});
+
+// A destructured catch parameter is one binding per execution of the clause.
+test('lowering.exclude block-scoping: destructured catch parameter in a loop', async () => {
+  const body = 'var fs = []; for (let i = 0; i < 3; i++) { try { throw {v: i} } catch ({v}) { fs.push(() => v) } }\n' +
+    'console.log(fs.map((f) => f()).join());';
+  for (const src of [body, '"use strict";\n' + body]) {
+    assert.equal((await runScript(src)).log, '0,1,2');
+    assert.equal((await runScript(transform(src, { ...opts, ...keepBlockScoping }).code)).log, '0,1,2');
+  }
+  assert.equal(runIdentity(body, 'module'), '0,1,2\n');
+  const out = transform(body, { ...opts, ...keepBlockScoping, sourceType: 'module' }).code;
+  assert.equal(runIdentity(out, 'module'), '0,1,2\n');
+});
+
+// The two class regressions of the class lowering, under this profile.
+test('lowering.exclude block-scoping: class methods named like outer bindings', async () => {
+  const cases = [
+    ['class k { k(n) { return n ? new k().k(n - 1) + 1 : 0 } static s() { return k } } var out = [new k().k(2), k.s() === k];\n' +
+      'console.log(JSON.stringify(out), typeof k.prototype.k);', '[2,true] function'],
+    ['var foo = 1; function bar() { return 2 } class A { foo() { return foo } bar() { return bar() } } var out = [new A().foo(), new A().bar()];\n' +
+      'console.log(JSON.stringify(out), typeof foo + typeof bar);', '[1,2] numberfunction'],
+  ];
+  for (const [src, want] of cases) {
+    assert.equal((await runScript(src)).log, want);
+    assert.equal((await runScript(transform(src, { ...opts, ...keepBlockScoping }).code)).log, want);
+  }
+});
+
+test('lowering.exclude: unknown names and wrong types are Transform errors', () => {
+  for (const [lowering, msg] of [
+    [{ exclude: ['function-name'] }, /^unknown lowering\.exclude name "function-name"/],
+    [{ exclude: 'block-scoping' }, /^options\.lowering\.exclude must be an array of strings, got "block-scoping"$/],
+    [{ exclude: ['block-scoping', 1] }, /^options\.lowering\.exclude\[1\] must be a string, got a number$/],
+    [['block-scoping'], /^options\.lowering must be an object, got an array$/],
+  ]) {
+    assert.throws(() => transform('a', { ...opts, lowering }), (e) => {
+      assert.equal(e.code, 'Transform');
+      assert.match(e.message, msg);
+      return true;
+    });
+  }
+  // Absent, null or empty: full lowering.
+  const v1 = transform('let a = 1', opts).code;
+  for (const lowering of [undefined, null, {}, { exclude: [] }, { exclude: null }]) {
+    assert.equal(transform('let a = 1', { ...opts, lowering }).code, v1);
   }
 });

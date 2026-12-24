@@ -292,7 +292,46 @@ Instrumentation (the taint pass):
     dead zone (`for (let k in k)` throws): a `let` of the names RIGHT mentions follows
     `$o`. (With ES5 lowering the head is a `var` before the taint pass, as in v1.)
 
-Lowering: none yet.
+Lowering (the ES5 lowering, `@babel/preset-env` without targets):
+
+| key | `Options` field | type | default | feature |
+|---|---|---|---|---|
+| `lowering.exclude` | `lowering_exclude` | array of strings | `[]` | `lowering-exclude:<name>` per name |
+
+- `lowering: {exclude: [names]}`: preset-env plugins left out of the lowering, named
+  without `@babel/plugin-transform-` (as preset-env's `exclude`). A name this build does
+  not know is a `Transform` error; each supported name is announced as the feature
+  `lowering-exclude:<name>`. No effect with `_lowering: 'none'`. Supported:
+  - `block-scoping`: `let` and `const` are kept, with their temporal dead zone (a classic
+    script's top-level `let`/`const`/`class` stay lexical bindings, not properties of
+    the global object); classes are still lowered to functions, bound with `let` where
+    the class declaration was. Generator and async function bodies are still block
+    scoped: regenerator, which lowers them, hoists every declaration of the body to the
+    function level, so a block's `let t` would shadow a parameter `t` and closures
+    created in a loop would share one binding. In those bodies (not in ordinary
+    functions nested in them) block-scoped declarations become `var`s, renamed where
+    they would clash, and loop bodies whose bindings a closure captures become
+    functions, as with full lowering. A function declared in a block stays a
+    declaration outside those bodies (in sloppy mode it is also a `var` of the
+    enclosing function). Bindings that lowering itself declares with `let` (parameters
+    moved into the body, the bindings of a destructured `for (var … of …)` head, loop
+    temporaries) are `var`s, as with full lowering.
+
+    Known differences from the source with `block-scoping` excluded:
+    - Temporaries that lowering declares at the top level of a classic script stay
+      `let`/`const` when they belong to a `let`/`const` of the source
+      (`const [x1, y1] = arr` declares `_arr`). Two such scripts on one page then
+      collide (`Identifier '_arr' has already been declared`); the Babel reference does
+      the same. A suffix for generated top-level names (option `helperSuffix`, planned)
+      resolves it; use it for classic scripts.
+    - Inside lowered generator and async bodies, `let`/`const` are `var`s: assigning a
+      `const` there does not throw (as with full lowering; Babel throws through
+      `_readOnlyError`), and their TDZ is not kept.
+    - `typeof x` while `x` is in its TDZ gives `"undefined"` instead of throwing a
+      `ReferenceError`: the instrumented `typeof` evaluates its operand through the
+      runtime, which treats a failing identifier read as undeclared.
+    - Parameter TDZ (`function f(a = b, b) {}`) is not kept: lowered parameters are
+      `var`s, as with full lowering.
 
 Pre-passes (on the program as parsed, before anything changes it):
 
@@ -393,7 +432,7 @@ body is read (so a garbled length cannot make the server swallow later requests)
 **Handshake.** On start, before reading anything, the server sends:
 
 ```json
-{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location","assign-location-classic","for-in"]}
+{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location","assign-location-classic","for-in","lowering-exclude:block-scoping"]}
 ```
 
 `version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
@@ -425,6 +464,7 @@ later versions add entries, so check for the ones you need rather than comparing
 | `assign-location` | the option `assignLocation` |
 | `assign-location-classic` | the option `classicScript` |
 | `for-in` | the option `forIn` |
+| `lowering-exclude:block-scoping` | `"block-scoping"` in the option `lowering.exclude` |
 | `source-markers` | the option `sourceMarkers` |
 | `coercion-methods` | the option `coercionMethods` |
 | `dynamic-import` | the option `dynamicImport` |
@@ -623,6 +663,10 @@ Details and numbers: [docs/perf.md](docs/perf.md).
 - A marker after a directive prologue counts as "already transformed".
 - `(o?.m)(f())` is lowered to `(… : o.m.bind(o))(f())`, as Babel does: if `o.m` is
   not a function, the `TypeError` (reading `bind`) comes before `f()` is evaluated.
+- With `lowering: {exclude: ["block-scoping"]}`, a function declared in a block outside
+  generator and async bodies stays a function declaration; Babel with the same
+  `exclude` turns it into a `let` (`if (a) { function f() {} } f()` then throws in
+  sloppy mode). Inside those bodies both block-scope it as with full lowering.
 - Source markers: for `class K { constructor(){} }` the marker goes inside the lowered
   constructor (`function K(){/*tf:…*/…}`), so that `toString` of `K` finds it; the Babel
   pipeline the option comes from leaves it after the function. The range of a static
@@ -676,7 +720,8 @@ and from re-walking nested blocks while hoisting (quadratic).
 `swc_ecma_parser` 48.1.1 is vendored with the nesting limit described above and a linear
 `else if` chain; accepted input parses exactly as before. `swc_ecma_compat_es2015` 58.0.1
 is vendored with a block-scoping conflict analysis that is no longer cubic in the nesting
-depth. Output is byte-identical. `swc_ecma_compat_es2022` 56.0.3 is vendored so that
+depth (output byte-identical), and with block scoping (and block-scoped functions)
+applied to generator function bodies only, for `lowering.exclude: ["block-scoping"]`. `swc_ecma_compat_es2022` 56.0.3 is vendored so that
 `(a?.b)()` keeps `this` = `a` when the optional chain is lowered, as in Babel. See [vendor/README.md](vendor/README.md).
 
 ## License

@@ -264,15 +264,17 @@ fn err_code(r: &Value) -> &str {
 /// `Options::lowering_exclude`; an unknown name or a value of the wrong type
 /// is a `Transform` error.
 #[test] fn lowering_exclude_option() {
-    let src = "let a = 1; { let a = 2; } function* g() { for (let i of a) yield () => i; }";
+    let src = "let a = 1; { let a = 2; } function* g() { for (let i of a) yield () => i; } var f = function () { return f };";
     let with = |id: u64, lowering: Value| json!({"id": id, "source": src, "sourceType": "script", "filename": "u.js",
         "options": {"runtimeName": "__rt", "lowering": lowering}});
     let reqs = vec![
         with(1, json!({"exclude": ["block-scoping"]})),
-        with(2, json!({"exclude": ["function-name"]})),
+        with(2, json!({"exclude": ["transform-function-name"]})),
         with(3, json!({"exclude": "block-scoping"})),
         with(4, json!(["block-scoping"])),
         with(5, json!({})),
+        with(6, json!({"exclude": ["function-name"]})),
+        with(7, json!({"exclude": ["function-name", "block-scoping"]})),
     ];
     let (code, res, err) = session(&[], frames(&reqs));
     assert_eq!(code, 0, "{err}");
@@ -285,13 +287,24 @@ fn err_code(r: &Value) -> &str {
     assert_eq!(res[1]["code"].as_str(), Some(want.code.as_str()));
     assert!(want.code.contains("let a=1;{let a=2;}"), "{}", want.code);
     assert_eq!(err_code(&res[2]), "Transform");
-    assert!(res[2]["error"]["message"].as_str().unwrap().starts_with(r#"unknown lowering.exclude name "function-name""#));
+    assert!(res[2]["error"]["message"].as_str().unwrap().starts_with(r#"unknown lowering.exclude name "transform-function-name""#));
     assert_eq!(err_code(&res[3]), "Transform");
     assert_eq!(res[3]["error"]["message"], r#"options.lowering.exclude must be an array of strings, got "block-scoping""#);
     assert_eq!(err_code(&res[4]), "Transform");
     assert_eq!(res[4]["error"]["message"], "options.lowering must be an object, got an array");
     assert_eq!(res[5]["code"].as_str(), Some(full.code.as_str()));
-    assert!(res[0]["features"].as_array().unwrap().contains(&json!("lowering-exclude:block-scoping")));
+    assert!(full.code.contains("var f=function f1(){return f;}"), "{}", full.code);
+    o.lowering_exclude.insert("function-name".into());
+    let both = transform(src, &o).unwrap();
+    assert_eq!(res[7]["code"].as_str(), Some(both.code.as_str()));
+    assert!(both.code.contains("let a=1;{let a=2;}") && both.code.ends_with("var f=function(){return f;};"), "{}", both.code);
+    o.lowering_exclude.remove("block-scoping");
+    let fname = transform(src, &o).unwrap();
+    assert_eq!(res[6]["code"].as_str(), Some(fname.code.as_str()));
+    assert!(fname.code.contains("var a=1;{var a1=2;}") && fname.code.ends_with("var f=function(){return f;};"), "{}", fname.code);
+    let features = res[0]["features"].as_array().unwrap();
+    assert!(features.contains(&json!("lowering-exclude:block-scoping")));
+    assert!(features.contains(&json!("lowering-exclude:function-name")));
 }
 
 /// Errors (parse, nesting, limit, panic, bad field types) are answered and

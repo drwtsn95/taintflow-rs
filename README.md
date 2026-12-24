@@ -332,6 +332,37 @@ Lowering (the ES5 lowering, `@babel/preset-env` without targets):
       runtime, which treats a failing identifier read as undeclared.
     - Parameter TDZ (`function f(a = b, b) {}`) is not kept: lowered parameters are
       `var`s, as with full lowering.
+  - `function-name`: anonymous function expressions are not given the name of the
+    binding they are assigned to. With the plugin, `var f = function () { return f }`
+    becomes a named function expression (`function f1() {…}` here, the name renamed
+    because the body uses `f`; Babel renames the outer binding to `_f` instead): a new
+    binding, visible to direct `eval` in the body, and a `name` and `toString()` text
+    that differ from the source's (code rebuilt from `toString()` with `new Function` or
+    `eval` sees the extra name). Excluded, the function stays anonymous and the engine
+    infers `name` from the binding, as for the source. This covers function expressions
+    and the functions that lowering makes of arrows and object methods (`{m() {}}`
+    becomes `{m: function () {}}`); the outer binding is never renamed either way.
+
+    `name` matches the source wherever the lowered code keeps the function directly in
+    the position the name is inferred from (`var`/`let`/`const` initializer, `x = …`,
+    logical assignment, object literal key). Where lowering moves the function out of
+    that position, `name` is `""`, with or without this exclusion (and in the Babel
+    reference): defaults in destructuring and in parameters
+    (`var {d = function () {}} = o`, `function g(cb = () => {})`), class fields
+    (`x = () => {}`) and computed keys (`{[k]: function () {}}`, `{[k]() {}}`); a
+    computed class method is named `value`. In an object literal with a computed key,
+    every property from the first computed key on is lowered to
+    `_define_property(_obj, "k", function () {})`, so with this exclusion each function
+    there has `name === ""`: in `{m() {}, ["c" + 1]() {}, class() {}, async am() {},
+    *gm() {}, kk: function () { return kk }, ar: () => 1}` only `m` keeps its name.
+    Without the exclusion those functions are named after their key, which gives the
+    source's `name` for `am`, `gm` and `ar` (so these regress with the exclusion) and a
+    wrong one for `class` (`_class`) and `kk` (`kk1`, the body uses `kk`). Classes are still named by class lowering, not by
+    this plugin: a class expression whose body refers to its binding gets a renamed
+    constructor (`var K = class { m() { return K } }` has `K.name === "K1"`), and one
+    with static fields is named `_class`; Babel names both after the binding (renaming
+    the outer binding to `_K` in the first case). `toString()` of a lowered function shows the
+    lowered text in every case.
 
 Pre-passes (on the program as parsed, before anything changes it):
 
@@ -432,7 +463,7 @@ body is read (so a garbled length cannot make the server swallow later requests)
 **Handshake.** On start, before reading anything, the server sends:
 
 ```json
-{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location","assign-location-classic","for-in","lowering-exclude:block-scoping"]}
+{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location","assign-location-classic","for-in","lowering-exclude:block-scoping","lowering-exclude:function-name"]}
 ```
 
 `version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
@@ -465,6 +496,7 @@ later versions add entries, so check for the ones you need rather than comparing
 | `assign-location-classic` | the option `classicScript` |
 | `for-in` | the option `forIn` |
 | `lowering-exclude:block-scoping` | `"block-scoping"` in the option `lowering.exclude` |
+| `lowering-exclude:function-name` | `"function-name"` in the option `lowering.exclude` |
 | `source-markers` | the option `sourceMarkers` |
 | `coercion-methods` | the option `coercionMethods` |
 | `dynamic-import` | the option `dynamicImport` |
@@ -667,6 +699,10 @@ Details and numbers: [docs/perf.md](docs/perf.md).
   generator and async bodies stays a function declaration; Babel with the same
   `exclude` turns it into a `let` (`if (a) { function f() {} } f()` then throws in
   sloppy mode). Inside those bodies both block-scope it as with full lowering.
+- With `lowering: {exclude: ["function-name"]}`, an anonymous generator function
+  expression or generator method (`var g = function* () {}`, `{*m() {}}`) keeps the
+  `name` the engine infers (`g`, `m`); in the Babel reference with the same `exclude`,
+  regenerator names it after a temporary (`_callee`, `_callee2`, …).
 - Source markers: for `class K { constructor(){} }` the marker goes inside the lowered
   constructor (`function K(){/*tf:…*/…}`), so that `toString` of `K` finds it; the Babel
   pipeline the option comes from leaves it after the function. The range of a static

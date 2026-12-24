@@ -74,8 +74,8 @@ fn lowering_exclude() {
     assert_eq!(e(json!({"lowering": ["block-scoping"]})), "options.lowering must be an object, got an array");
     assert_eq!(e(json!({"lowering": {"exclude": "block-scoping"}})), r#"options.lowering.exclude must be an array of strings, got "block-scoping""#);
     assert_eq!(e(json!({"lowering": {"exclude": ["block-scoping", 1]}})), "options.lowering.exclude[1] must be a string, got a number");
-    let err = taintflow::transform("a", &decode(json!({"lowering": {"exclude": ["function-name"]}})).unwrap()).unwrap_err();
-    assert!(matches!(&err, Error::Transform(m) if m.starts_with(r#"unknown lowering.exclude name "function-name""#)), "{err:?}");
+    let err = taintflow::transform("a", &decode(json!({"lowering": {"exclude": ["transform-function-name"]}})).unwrap()).unwrap_err();
+    assert!(matches!(&err, Error::Transform(m) if m.starts_with(r#"unknown lowering.exclude name "transform-function-name""#)), "{err:?}");
 }
 
 #[test]

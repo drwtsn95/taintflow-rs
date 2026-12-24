@@ -21,9 +21,13 @@ fn body(code: &str) -> &str {
 
 const BS: &[&str] = &["block-scoping"];
 
+const FN: &[&str] = &["function-name"];
+const ALL: &[&str] = &["block-scoping", "function-name"];
+
 #[test]
 fn feature_is_listed() {
     assert!(FEATURES.contains(&"lowering-exclude:block-scoping"));
+    assert!(FEATURES.contains(&"lowering-exclude:function-name"));
 }
 
 /// `let`/`const` stay, a block binding shadowing a top-level one keeps its
@@ -147,7 +151,7 @@ fn without_lowering_the_exclusion_changes_nothing() {
 
 #[test]
 fn unknown_names_are_transform_errors() {
-    for n in ["function-name", "transform-block-scoping", "", "Block-Scoping"] {
+    for n in ["transform-function-name", "transform-block-scoping", "", "Block-Scoping", "function_name"] {
         match transform("a", &opts(&[n], SourceType::Script)) {
             Err(Error::Transform(m)) => {
                 assert!(m.starts_with(&format!("unknown lowering.exclude name {n:?}")), "{n:?}: {m}")
@@ -170,4 +174,74 @@ fn class_method_named_like_outer_binding() {
     assert!(out.contains("let k=__rt.intercept({type:\"CallExpression\",callee:()=>new __rt.RValue(function(){\"use strict\";function k(){"), "{out}");
     // The method's function is renamed, so `k` in it is the class.
     assert!(out.contains("{key:\"k\",value:function k1(n){"), "{out}");
+}
+
+/// `var f = function () { f() }` keeps `f` as is: no name added (full
+/// lowering names it, and renames that name `f1` since the body uses `f`).
+#[test]
+fn function_name_spec_vector() {
+    let src = "var f = function () { return f };";
+    assert_eq!(run(src, FN), "/* taintflow:transformed */var f=function(){return f;};");
+    assert_eq!(run(src, ALL), "/* taintflow:transformed */var f=function(){return f;};");
+    assert_eq!(run(src, &[]), "/* taintflow:transformed */var f=function f1(){return f;};");
+    // The spec vector's block-scoping and function-name parts, both excluded.
+    let src = "let a = 1; const b = () => a; { let a = 2; } var f = function () { return f };";
+    assert_eq!(run(src, ALL), "/* taintflow:transformed */let a=1;const b=function(){return a;};{let a=2;}var f=function(){return f;};");
+    assert_eq!(run(src, FN), "/* taintflow:transformed */var a=1;var b=function(){return a;};{var a1=2;}var f=function(){return f;};");
+}
+
+/// Every form the plugin names stays anonymous: function expressions bound
+/// by `var`/`let`/`const`, `=`, a logical assignment or an object key, and
+/// the functions lowering makes of arrows and methods.
+#[test]
+fn function_name_leaves_functions_anonymous() {
+    let cases = [
+        ("var g = function () {};", "var g=function(){};"),
+        ("var a = () => 1;", "var a=function(){return 1;};"),
+        ("x = function () { return x };", "x=function(){return x;};"),
+        ("var o = { m() { return m }, k: function () {}, n: () => 1 };", "var o={m:function(){return m;},k:function(){},n:function(){return 1;}};"),
+        ("var q = function* () {};", "var q=function(){"),
+        ("var n = function named() { return named };", "var n=function named(){return named;};"),
+    ];
+    for (src, want) in cases {
+        let out = run(src, FN);
+        assert!(body(&out).starts_with(want) || body(&out).contains(want), "{src}: {out}");
+        assert_eq!(run(src, ALL).replace("let ", "var "), out.replace("let ", "var "), "{src}");
+    }
+    let out = run("var o = { k: function () {} }; y ||= function () {};", FN);
+    assert!(out.contains("k:function(){}") && out.contains("(y=function(){})"), "{out}");
+    assert!(!out.contains("function k") && !out.contains("function y"), "{out}");
+    // Full lowering names all of them.
+    let out = run("var g = function () {}; var o = { m() {}, k: function () {} }; var a = () => 1;", &[]);
+    assert!(out.contains("var g=function g(){}") && out.contains("m:function m(){}") && out.contains("k:function k(){}"), "{out}");
+    assert!(out.contains("var a=function a(){return 1;}"), "{out}");
+}
+
+/// Class lowering names the constructor function itself (not this plugin):
+/// unchanged by the exclusion.
+#[test]
+fn function_name_keeps_class_names() {
+    for src in [
+        "var K = class { m() { return K } };",
+        "var L = class {}; var o = { J: class {} };",
+        "class C { static s = () => C }",
+    ] {
+        assert_eq!(run(src, FN), run(src, &[]), "{src}");
+    }
+    assert!(run("var L = class {};", FN).contains("var L=function L(){"));
+    let m = transform("export default class { m() {} } export const f = () => 1;", &opts(FN, SourceType::Module)).unwrap().code;
+    assert!(m.contains("export var f=function(){return 1;};"), "{m}");
+}
+
+/// Programs without an anonymous function expression to name are unchanged.
+#[test]
+fn function_name_changes_nothing_else() {
+    for src in [
+        "function f() { return f } var x = function named() {}; a.b = 1;",
+        "class K { m() { return 1 } } let [p, ...q] = r; for (const i of j) k(`${i}`);",
+        "a.b = function () {}; o[k] = () => 1; f(function () {}); var { d = function () {} } = o;",
+    ] {
+        assert_eq!(run(src, FN), run(src, &[]), "{src}");
+        assert_eq!(run(src, ALL), run(src, BS), "{src}");
+    }
 }

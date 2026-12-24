@@ -119,9 +119,11 @@ pub struct Options {
     /// preset-env plugins (names without `@babel/plugin-transform-`) left
     /// out of [`Lowering::Es5`], as Babel's `exclude`: `block-scoping` keeps
     /// `let`/`const` (block scoping still applies inside generator and async
-    /// function bodies, which are lowered with regenerator). Another name
-    /// fails the transform with [`Error::Transform`]. Each name is announced
-    /// as `lowering-exclude:<name>` in [`FEATURES`].
+    /// function bodies, which are lowered with regenerator); `function-name`
+    /// leaves anonymous function expressions unnamed (the engine infers
+    /// their `name` from the binding). Another name fails the transform with
+    /// [`Error::Transform`]. Each name is announced as
+    /// `lowering-exclude:<name>` in [`FEATURES`].
     pub lowering_exclude: BTreeSet<String>,
 
     // Pre-pass options.
@@ -297,6 +299,7 @@ pub const FEATURES: &[&str] = &[
     "for-in",
     // Lowering options.
     "lowering-exclude:block-scoping",
+    "lowering-exclude:function-name",
     // Pre-pass options.
     "source-markers",
     "coercion-methods",

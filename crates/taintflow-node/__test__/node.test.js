@@ -1330,9 +1330,75 @@ test('lowering.exclude block-scoping: class methods named like outer bindings', 
   }
 });
 
+const keepFunctionName = { runtimeName: '__rt', lowering: { exclude: ['function-name'] }, sourceMap: false };
+const keepBoth = { runtimeName: '__rt', lowering: { exclude: ['block-scoping', 'function-name'] }, sourceMap: false };
+
+// `name`, recursion, shadowing, reassignment and what `eval`/`new Function`
+// see, for every form the plugin would name: as in the source.
+test('lowering.exclude function-name: names, recursion and shadowing as in the source', async () => {
+  const src = `
+    var log = [];
+    var f = function () { return f }; var g = f; f = 1;
+    log.push(g.name, g() === 1);
+    var fact = function (n) { return n ? n * fact(n - 1) : 1 }; log.push(fact.name, fact(5));
+    var a = () => a; log.push(a.name, a() === a);
+    var o = { m() { return typeof m }, k: function () { return typeof k }, n: () => 1, 's-t': function () {},
+      default: function () {}, class: function () {}, delete: function () {}, yield: function () {} };
+    log.push(o.m.name, o.m(), o.k.name, o.k(), o.n.name, o['s-t'].name, o.default.name, o.class.name, o.delete.name, o.yield.name);
+    var rec = { fib(n) { return n < 2 ? n : rec.fib(n - 1) + rec.fib(n - 2) } }; log.push(rec.fib.name, rec.fib(10));
+    var x; x = function () {}; var y; y ||= function () {}; var z = null; z ??= () => 1; log.push(x.name, y.name, z.name);
+    let lf = function () {}; const cf = () => 1; log.push(lf.name, cf.name);
+    var q = async function () {}, r = function* () {}, s = async () => 1, gm = { *gm() {}, async am() {} };
+    log.push(q.name, r.name, s.name, gm.gm.name, gm.am.name);
+    var t = function () {}; log.push(new Function('return typeof t')());
+    var u = function () { return eval('typeof u') }; log.push(u());
+    var w = function () { w = 3; return w }; log.push(w(), w);
+    var sh = function () { var sh = 2; return sh }; var ps = function (ps) { return ps }; log.push(sh.name, sh(), ps.name, ps(4));
+    var d = function (p = d) { return p }; log.push(d.name, d() === d);
+    var tl = function () { return \`\${typeof tl}\` }; log.push(tl.name, tl());
+    var named = function inner() { return typeof inner }; log.push(named.name, named());
+    var fs = []; for (var i of [1]) { var h = function () { return h }; fs.push(h) } log.push(fs[0].name, fs[0]() === fs[0]);
+    console.log(log.join());`;
+  const original = (await runScript(src)).log;
+  assert.equal(original, 'f,true,fact,120,a,true,m,undefined,k,undefined,n,s-t,default,class,delete,yield,fib,55,x,y,z,lf,cf,' +
+    'q,r,s,gm,am,function,function,3,3,sh,2,ps,4,d,true,tl,function,inner,function,h,true');
+  for (const o of [keepFunctionName, keepBoth]) {
+    assert.equal((await runScript(transform(src, { ...opts, ...o }).code)).log, original, JSON.stringify(o));
+  }
+  // Full lowering gives renamed names where the body uses the binding.
+  const full = (await runScript(transform(src, { ...opts, runtimeName: '__rt', sourceMap: false }).code)).log;
+  assert.match(full, /^f1,true,fact1,120,a1,true,m1,undefined,k1,/);
+  // The same in a module.
+  const m = 'export var f = () => f; export const k = { m() { return m } }; console.log(f.name, f() === f, k.m.name);';
+  assert.equal(runIdentity(m, 'module'), 'f true m\n');
+  assert.equal(runIdentity(transform(m, { ...opts, ...keepBoth, sourceType: 'module' }).code, 'module'), 'f true m\n');
+});
+
+// Where lowering moves a function out of the position its name is inferred
+// from, or class lowering names it, `name` differs from the source, with or
+// without the exclusion. `toString()` shows the lowered text.
+test('lowering.exclude function-name: known name differences', async () => {
+  const src = `
+    var log = [];
+    var { d = function () {} } = {}; var [e = () => 1] = []; function p(cb = function () {}) { return cb.name }
+    log.push(d.name, e.name, p());
+    var k = 'zz'; var o = { [k]: function () {}, [k + 1]() {} }; log.push(o.zz.name, o.zz1.name);
+    class M { static n = () => 1; x = function () {} } log.push(M.n.name, new M().x.name);
+    var K = class { m() { return K } }; var Q = class { static s = 1 }; log.push(K.name, Q.name);
+    var v = function () { return 1 }; log.push(String(v));
+    console.log(log.join('|'));`;
+  assert.equal((await runScript(src)).log, 'd|e|cb|zz|zz1|n|x|K|Q|function () { return 1 }');
+  const want = '|||||||K1|_class|function(){return 1;}';
+  for (const o of [keepFunctionName, keepBoth]) {
+    assert.equal((await runScript(transform(src, { ...opts, ...o }).code)).log, want, JSON.stringify(o));
+  }
+  const full = (await runScript(transform(src, { ...opts, runtimeName: '__rt', sourceMap: false }).code)).log;
+  assert.equal(full, want.replace('function(){', 'function v(){'));
+});
+
 test('lowering.exclude: unknown names and wrong types are Transform errors', () => {
   for (const [lowering, msg] of [
-    [{ exclude: ['function-name'] }, /^unknown lowering\.exclude name "function-name"/],
+    [{ exclude: ['transform-function-name'] }, /^unknown lowering\.exclude name "transform-function-name" \(known: block-scoping, function-name\)$/],
     [{ exclude: 'block-scoping' }, /^options\.lowering\.exclude must be an array of strings, got "block-scoping"$/],
     [{ exclude: ['block-scoping', 1] }, /^options\.lowering\.exclude\[1\] must be a string, got a number$/],
     [['block-scoping'], /^options\.lowering must be an object, got an array$/],

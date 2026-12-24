@@ -101,6 +101,17 @@
 //!   it is in the source and with full lowering. (Babel with the same
 //!   `exclude` makes it a `let` everywhere: `if (a) { function f() {} } f()`
 //!   throws.)
+//! - `function-name`: env without `FunctionName`. An anonymous function
+//!   expression bound to a name (`var f = function () {}`, `x = …`,
+//!   `{k: …}`, and arrows and methods, which arrive here as such) is left
+//!   anonymous. With the pass it gets the binding's name, and where the body
+//!   uses that name the renamer then calls the function `f1`: a new
+//!   binding, visible to direct `eval` and in `toString()`, and a `name`
+//!   that is not the source's. Left anonymous, the engine infers the same
+//!   `name` from the binding (ES2015 name inference) wherever the lowered
+//!   code keeps that syntactic position. Class lowering names the
+//!   constructor function itself (`transform-classes`, not this plugin), as
+//!   before.
 //!
 //! ³ In SWC the `TypeOfSymbol` feature also enables the `instanceof` →
 //!   `_instanceof(a, B)` helper transform, which preset-env does not have
@@ -141,10 +152,11 @@ use swc_ecma_preset_env::{transform_from_env, Config, EnvConfig, Feature, Featur
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Exclude {
     pub(crate) block_scoping: bool,
+    pub(crate) function_name: bool,
 }
 
 /// Names accepted in `Options::lowering_exclude`.
-pub(crate) const EXCLUDABLE: &[&str] = &["block-scoping"];
+pub(crate) const EXCLUDABLE: &[&str] = &["block-scoping", "function-name"];
 
 impl Exclude {
     pub(crate) fn from_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Result<Self, String> {
@@ -152,6 +164,7 @@ impl Exclude {
         for n in names {
             match n.as_str() {
                 "block-scoping" => e.block_scoping = true,
+                "function-name" => e.function_name = true,
                 _ => return Err(format!("unknown lowering.exclude name {n:?} (known: {})", EXCLUDABLE.join(", "))),
             }
         }
@@ -190,6 +203,9 @@ pub(crate) fn lower(
         Feature::BugfixTaggedTemplateCaching,
         Feature::BugfixSafariIdDestructuringCollisionInFunctionExpression,
     ];
+    if exclude_plugins.function_name {
+        exclude.push(Feature::FunctionName);
+    }
     // The passes after block scoping in env, run below.
     let split = exclude_plugins.block_scoping;
     if split {

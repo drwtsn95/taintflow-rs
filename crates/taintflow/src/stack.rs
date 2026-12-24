@@ -60,6 +60,17 @@ pub(crate) const MAX_NESTING: u32 = 10_000;
 /// Babel's own ceiling is about here (`if` 2047; nested `for…of` below 600).
 pub(crate) const MAX_STATEMENT_NESTING: u32 = 2_500;
 
+/// A third limit, with ES5 lowering only, on the nesting of statements
+/// inside generator and async function bodies
+/// (`Parser::set_max_generator_statement_nesting`), also for time: their
+/// lowering (a port of regenerator) looks for `yield` in every statement it
+/// compiles, all the way down: quadratic in this depth and slower per level
+/// than any other pass (nested `for (const [a] of b)` in an async generator,
+/// 1 200 levels: over 10 s). Babel's own ceiling is lower here than for
+/// plain statements: its regenerator overflows Node's stack at 900–1 200
+/// nested statements in a generator, below 700 for nested `for…of`.
+pub(crate) const MAX_GENERATOR_STATEMENT_NESTING: u32 = 800;
+
 /// The nesting limit for a stack of `size` bytes.
 fn max_nesting(size: usize) -> u32 {
     (MAX_NESTING as u64 * size as u64 / STACKS[0] as u64) as u32

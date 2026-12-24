@@ -55,6 +55,27 @@ fn levels(n: usize, level: impl Fn(usize) -> String) -> String {
     }
 }
 
+/// Generator lowering is quadratic in the statement nesting inside a
+/// generator or async function, bounded by its own limit (800).
+#[cfg_attr(debug_assertions, ignore = "release timing")]
+#[test] fn nested_in_generators() {
+    let n = taintflow::MAX_GENERATOR_STATEMENT_NESTING as usize - 10;
+    let cases = [
+        ("function*", format!("function* f(){{{}yield 1;}}", levels(n, |i| format!("for (const x{i} of a{i}) ")))),
+        (
+            "async function*",
+            format!(
+                "async function* f(){{{}yield await 1;}}",
+                levels(n, |i| format!("for await (const [x{i}, {{y{i}}}] of a{i}) "))
+            ),
+        ),
+    ];
+    for (name, src) in cases {
+        let t = timed(&src);
+        assert!(t < budget(Duration::from_secs(10)), "{name}: {t:?}");
+    }
+}
+
 /// The resolver's hoisting walked nested blocks once per enclosing
 /// statement list (quadratic), and the parser appended each `else if` by
 /// walking the chain (quadratic).

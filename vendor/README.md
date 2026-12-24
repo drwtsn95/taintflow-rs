@@ -91,7 +91,7 @@ patch on every unit of the benchmark corpus.
 
 Upstream: crates.io `swc_ecma_parser` **48.1.1** (the version `swc_core = "=86.0.2"`
 depends on), wired in with `[patch.crates-io]` in the root `Cargo.toml`. The crate
-is unchanged apart from `swc_ecma_parser.patch` (`src/error.rs`, `src/parser/{mod,expr,stmt,pat}.rs`).
+is unchanged apart from `swc_ecma_parser.patch` (`src/error.rs`, `src/parser/{mod,expr,stmt,pat,class_and_fn}.rs`).
 
 Besides the nesting limit below, `parse_if_stmt` links an `else if` chain once
 at its end instead of walking the chain to append each link (upstream
@@ -119,6 +119,18 @@ error, on statements alone (`parse_stmt_like` inside `parse_stmt_like`: each
 statement, block and function body inside another). taintflow sets it to 2 500
 (`MAX_STATEMENT_NESTING`): not for the stack but for time, see
 `swc_ecma_compat_es2015` below.
+
+`Parser::set_max_generator_statement_nesting(n)` is a third one, on the same
+statement levels counted only within the body of a generator or async function
+or async arrow (`parse_fn_body`): every function body counts from 0, and a
+plain one not at all.
+taintflow sets it to 800 (`MAX_GENERATOR_STATEMENT_NESTING`), with ES5 lowering
+only: generator lowering (`swc_ecma_compat_es2015::generator`, also used for
+async functions) calls `contains_yield` on every statement it compiles, which
+walks the statement down to the first `yield`: quadratic in the depth, and the
+costliest pass per level (an async generator with 1 200 nested
+`for await (const [a] of b)`: over 10 s). Babel's regenerator overflows the
+stack at 900–1 200 such levels (docs/perf.md).
 
 So the depth of the AST, and with it the recursion depth of every later pass, is at
 most a constant times the limit. The default is unlimited (other users of the crate
@@ -179,7 +191,8 @@ What stays quadratic in the nesting depth (upstream data structures, not cheap
 to change): every scope here holds the `var`s of all its block descendants
 (2 500 nested `for (var a of b)`: about 2 s), and the resolver walks the
 enclosing scopes for every reference. The statement nesting limit bounds them
-(`docs/perf.md`).
+(`docs/perf.md`). Generator lowering (`generator.rs`, unpatched) is quadratic
+too, with a larger constant; the generator statement nesting limit bounds it.
 
 ### Re-applying on an swc upgrade
 

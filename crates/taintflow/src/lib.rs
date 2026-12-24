@@ -134,13 +134,19 @@ pub const MAX_NESTING: u32 = stack::MAX_NESTING;
 /// take time quadratic in that depth.
 pub const MAX_STATEMENT_NESTING: u32 = stack::MAX_STATEMENT_NESTING;
 
+/// With ES5 lowering, statements nested deeper than this inside generator
+/// and async functions (counted as for [`MAX_STATEMENT_NESTING`], within
+/// their bodies) fail the same way: their lowering takes time quadratic in
+/// that depth.
+pub const MAX_GENERATOR_STATEMENT_NESTING: u32 = stack::MAX_GENERATOR_STATEMENT_NESTING;
+
 fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut stack::Reply<Output>) {
     GLOBALS.set(&Globals::new(), || {
         let cm: Lrc<SourceMap> = Default::default();
         let fm = cm.new_source_file(Lrc::new(FileName::Custom(opts.filename.clone())), source);
         // Comments of the input are only needed to detect the marker.
         let input_comments = SingleThreadedComments::default();
-        let mut program = match stage("parse", || parse::parse(&cm, &fm, opts.source_type, &input_comments, max_nesting)) {
+        let mut program = match stage("parse", || parse::parse(&cm, &fm, opts.source_type, &input_comments, max_nesting, opts.lowering == Lowering::Es5)) {
             Ok(p) => p,
             Err(e) => return reply.send(Err(e)),
         };

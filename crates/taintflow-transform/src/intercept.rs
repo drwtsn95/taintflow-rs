@@ -22,6 +22,9 @@
 //! intercepted, also when it suspends (no arrow is generated); `eval()` is
 //! kept. The arguments are instrumented as usual. In strict code the call
 //! is `RT.prepareEvalStrict(a, …)`.
+//!
+//! With `assign_location`, `location = v` (target the unresolved identifier
+//! `location`) becomes `RT.assignLocation(v)`, also when it suspends.
 
 use swc_core::common::{Span, Spanned, SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::*;
@@ -152,6 +155,28 @@ impl<'a> Intercept<'a> {
             type_args: None,
         };
         c.args = vec![Expr::Call(prepare).into()];
+    }
+
+    /// `location = v`, `location` the global (no binding in scope).
+    /// Parentheses around the target are already dropped.
+    fn is_location_assign(&self, e: &Expr) -> bool {
+        self.config.assign_location
+            && matches!(e, Expr::Assign(AssignExpr { op: AssignOp::Assign, left: AssignTarget::Simple(SimpleAssignTarget::Ident(i)), .. })
+                if &*i.id.sym == "location" && i.id.ctxt == self.rt_ctxt)
+    }
+
+    /// `location = v` → `RT.assignLocation(v)`, with the span of the
+    /// assignment.
+    fn assign_location(&self, e: &mut Expr) {
+        let Expr::Assign(a) = take(e) else { unreachable!() };
+        *e = CallExpr {
+            span: a.span,
+            ctxt: SyntaxContext::empty(),
+            callee: Callee::Expr(Box::new(self.rt_member("assignLocation"))),
+            args: vec![a.right.into()],
+            type_args: None,
+        }
+        .into();
     }
 
     /// `RT.<name>`
@@ -392,6 +417,8 @@ impl VisitMut for Intercept<'_> {
         }
         if self.is_direct_eval(e) {
             self.prepare_eval(e);
+        } else if self.is_location_assign(e) {
+            self.assign_location(e);
         } else if !self.suspends {
             if let Some(replacement) = self.intercept_expr(e) {
                 *e = replacement;

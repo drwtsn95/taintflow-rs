@@ -17,7 +17,7 @@ the `/* taintflow:transformed */` marker, a source map, and the optional
 | `crates/taintflow-transform` | the taint pass (interception, assignments) |
 | `crates/taintflow` | library: parse, lowering, taint pass, codegen, source map |
 | `crates/taintflow-node` | Node addon `@taintflow/transform-rs` (napi-rs) |
-| `crates/taintflow-cli` | CLI `taintflow-rs` |
+| `crates/taintflow-cli` | CLI `taintflow-rs` (also `taintflow-rs serve`, a framed JSON server) |
 | `crates/taintflow-prof` | profiling tool (per-stage timings, flamegraph) |
 | `harness/` | equivalence and speed harness against the Babel reference |
 | `vendor/` | patched `swc_ecma_transforms_base` and `swc_ecma_parser` ([vendor/README.md](vendor/README.md)) |
@@ -34,6 +34,20 @@ let mut opts = Options::new(SourceType::Script, "https://example.com/a.js");
 opts.wrap_try_catch = false;
 let out = transform(&source, &opts)?;  // out.code, out.map (Option<String>)
 ```
+
+Errors: `Error::Parse { message, line, column }`, `Error::Transform`, `Error::Internal`
+(a caught panic) and `Error::Limit`. Output limits: `opts.max_output_bytes = Some(n)` caps
+the length of `out.code` in bytes; `opts.max_output_ratio = Some(r)` caps the generated
+program, i.e. `out.code` without the parts every output has (hashbang line, marker
+comment, `try`/`catch` wrapper), at `floor(r × source.len())` bytes, so an empty source
+passes any ratio (all lengths in UTF-8 bytes; both limits apply when both are set; the
+source map is not counted). The limit is enforced while code is generated: the emitter
+stops at the first write past the budget, so a huge output is never built, and the call
+fails with `Error::Limit`. Output exactly at the limit passes. Only the memory of the
+output (code and map) is bounded this way: parsing and lowering run first and need
+memory in proportion to the input. `taintflow::FEATURES` lists
+what the build supports (`script`, `module`, `source-map`, `wrap-try-catch`,
+`output-limit`); `taintflow::VERSION` is the crate version.
 
 `Options` and `Error` are `#[non_exhaustive]`: build options with `Options::new` (or
 `Default`) and set fields, and match errors with a wildcard arm.
@@ -52,7 +66,8 @@ const { code, map } = transform(source, {
 ```
 
 `transform` is synchronous. Errors are thrown with `e.code` of `'Parse'` (plus 1-based
-`e.line` and 0-based `e.column`), `'Transform'` or `'Internal'`. `'Transform'` covers
+`e.line` and 0-based `e.column`), `'Transform'`, `'Internal'` or `'Limit'` (output over a
+size limit; reserved: the addon sets no limit, so it does not occur yet). `'Transform'` covers
 invalid arguments (a source that is not a string, a missing or ill-typed option) and
 input nested too deeply (below). A panic inside the transform becomes an `Internal`
 error, prints nothing, and does not kill the process. The `_lowering` option is
@@ -76,12 +91,152 @@ are plain ASCII and are kept.
 CLI:
 
 ```
-taintflow-rs [--module] [--filename URL] [--source-map FILE] [--wrap-try-catch] [INPUT|-]
+taintflow-rs [--module] [--filename URL] [--source-map FILE] [--wrap-try-catch]
+             [--max-output-bytes N] [--max-output-ratio R] [INPUT|-]
+taintflow-rs serve [--max-output-bytes BYTES] [--max-output-ratio R] [--max-memory BYTES]
+                   [--max-frame-bytes BYTES]
+taintflow-rs --version
 ```
 
 Output code goes to stdout; the map is written to `--source-map FILE`. Input that is not
 valid UTF-8 is decoded with U+FFFD for every invalid sequence (as a browser decodes a
-UTF-8 script). Errors go to stderr with exit code 1.
+UTF-8 script). Errors go to stderr with exit code 1, an output over a limit too (message
+`limit exceeded: output exceeds N bytes`). Byte counts (`BYTES`) are non-negative
+integers with an optional suffix `K`, `M` or `G` (also lower case; powers of 1024: `4G` is
+4 294 967 296 bytes); ratios (`R`) are decimal numbers (`200`, `1.5`), finite and ≥ 0.
+`--version` prints `taintflow-rs <build version>` (below). A first argument `serve` starts the server mode (below); to
+transform a file named `serve`, pass `./serve`.
+
+## Server mode
+
+`taintflow-rs serve` transforms requests read from stdin and writes responses to stdout,
+one request at a time, in order, for as long as stdin stays open. It is meant to be run
+as a pool of processes by a client that needs many transforms without spawning a process
+for each.
+
+**Framing.** Both directions: a 4-byte little-endian unsigned length, then that many
+bytes of UTF-8 JSON (one object). Frames are not line-delimited; the JSON may contain
+newlines. A request frame is at most `--max-frame-bytes` (default 1 GiB, or `--max-memory`
+if smaller); a longer length is a protocol error, reported at once, before any of the
+body is read (so a garbled length cannot make the server swallow later requests).
+
+**Handshake.** On start, before reading anything, the server sends:
+
+```json
+{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit"]}
+```
+
+`version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
+git commit it was built from), plus `-dirty.<hash>` (8 hex digits of a hash of
+`git diff HEAD`) if tracked files differed from that commit; just the crate version when
+built without git or outside the workspace's own repository (a source tree unpacked
+inside another repository does not take that repository's commit) (an environment variable `TAINTFLOW_BUILD_VERSION` at build time
+overrides it, for packaged builds). E.g. `0.1.0+g654e9e009f4d`. Since any change to the
+code or to an output-affecting option default is a new commit, equal versions mean equal
+output for equal requests, so `version` can serve as a cache key; `-dirty` builds are only
+as unique as their diff (untracked files are not hashed), so do not use them for caches
+that outlive a development session. `protocol` the framing/message format version (bumped on
+incompatible changes), `features` the capabilities of this build (`taintflow::FEATURES`;
+later versions add entries, so check for the ones you need rather than comparing lists).
+Key order in any frame is not significant.
+
+**Request.**
+
+```json
+{"id":1,"source":"…","sourceType":"script","filename":"https://example.com/a.js",
+ "options":{"sourceMap":true,"wrapTryCatch":false}}
+```
+
+- `id`: an integer (any JSON integer that fits 64 bits); echoed in the response.
+- `source` (string), `sourceType` (`"script"` or `"module"`), `filename` (string,
+  `sources[0]` of the map): required.
+- `options` (optional object): `sourceMap` (boolean, default `true`), `wrapTryCatch`
+  (boolean, default `false`). `null` means the default. Unknown keys are ignored, so a
+  client may send options of a newer version; a known key of the wrong type is an error.
+- Lone surrogate escapes in `source` (`"\ud800"`, which JSON encoders write for such JS
+  strings) become U+FFFD, as through the Node addon.
+
+**Response.** `{"id":1,"code":"…","map":{…}}`: `map` is the source map as a JSON object
+(not a string), or `null` when `sourceMap` is `false`. On failure:
+
+```json
+{"id":1,"error":{"code":"Parse","message":"Expected ';', '}' or <eof>","line":1,"column":2}}
+```
+
+| `code` | when | session |
+|---|---|---|
+| `Parse` | syntax error; `line` 1-based, `column` 0-based (only this code has them) | continues |
+| `Transform` | a missing or ill-typed field, input nested too deeply (`input nesting too deep`) | continues |
+| `Internal` | a bug: a panic in the transform, caught | continues |
+| `Limit` | output over `--max-output-bytes` / `--max-output-ratio` | continues |
+
+**Protocol errors.** A frame that cannot be answered — a length over `--max-frame-bytes`,
+truncated (end of input inside a frame), not UTF-8, not JSON, not an object, or without an integer `id` — gets an error
+frame without `id` (`{"error":{"code":"Transform","message":"…"}}`), after which the
+process exits with code **2** without reading further.
+
+**stdout carries only frames.** In server mode file descriptor 1 is redirected to stderr
+at startup and frames are written to a private duplicate of the original stdout, so
+diagnostics of any kind (a panic message, the abort message of `--max-memory`, argument
+errors, `serve --help` and `serve --version`) go to stderr and can never corrupt the
+frame stream. Before the handshake (bad arguments, `--help`, `--version`) stdout stays
+empty.
+
+**Invocation.**
+
+```
+taintflow-rs serve [--max-output-bytes BYTES] [--max-output-ratio R] [--max-memory BYTES]
+                   [--max-frame-bytes BYTES]
+```
+
+| flag | value | default |
+|---|---|---|
+| `--max-output-bytes` | `BYTES` | no limit |
+| `--max-output-ratio` | `R` (decimal) | no limit |
+| `--max-memory` | `BYTES`, > 0 | no cap |
+| `--max-frame-bytes` | `BYTES` | 1 GiB, or `--max-memory` if smaller |
+
+`BYTES` and `R` as for the CLI above. Example:
+`taintflow-rs serve --max-memory 4G --max-output-ratio 200 --max-output-bytes 512M`.
+
+**Exit codes.** 0: stdin closed at a frame boundary (the normal way to stop a server).
+2: protocol error (above). 1: bad command-line arguments (before the handshake) or an
+I/O error on stdin/stdout (e.g. the client closed the pipe). Killed by a signal: an
+allocation over `--max-memory` aborts (SIGABRT); see below.
+
+**Limits.**
+
+- `--max-output-bytes N`: caps the length of `code` in bytes. `--max-output-ratio R`:
+  caps the generated program — `code` without hashbang, marker and wrapper — at
+  `floor(R × length of source)` bytes (UTF-8), so tiny and empty sources are not refused
+  for the fixed parts. Instrumentation itself grows member expressions and calls many
+  times over (`a.b` becomes 45 times longer); real scripts and bundles of the corpus
+  grow 1-15 times (median ~10), so a ratio leaves room above that.
+  Both apply; the map is not counted. Enforced while the code is generated: work stops
+  at the limit, and memory for the output (code and map) stays bounded by it; parsing
+  and lowering, which run first, need memory in proportion to the input. Over the
+  limit: error `Limit`.
+- `--max-frame-bytes BYTES`: largest request frame (default 1 GiB, or `--max-memory` if
+  smaller); over it: protocol error, exit 2. The body is read into a buffer of exactly
+  its length.
+- `--max-memory BYTES`: caps the heap the process may have allocated at any time (live
+  allocations through the global allocator; thread stacks and allocator overhead are not
+  counted). An allocation over the cap aborts the process (Rust cannot recover from a
+  failed allocation); the client sees the pipe close and restarts the process. Without
+  the option the heap is unbounded. Code-dense input needs a heap of a few hundred times
+  its size (AST, lowering, output, map): a 1 MiB source of member and call expressions
+  needs between 200 and 500 MiB.
+- Nesting depth is always limited (`input nesting too deep`, see above).
+
+**Process-pool contract.** One process handles one request at a time; run several for
+parallelism. Input errors (syntax errors, too deep nesting, output limits, a panic in the
+transform) are answered with an error and the process keeps serving with no state carried
+over. A request may still exhaust memory or take very long (output size grows with input
+size; pathological input can be slow): the server has no internal timeout. The client is
+expected to enforce a per-request deadline by killing the process (SIGKILL) and to start
+a new one when a process exits for any reason; a request in flight when its process dies
+gets no response and should be treated as failed (or retried on a fresh process). Killing
+a process is always safe: it holds no state besides the request in progress.
 
 ## Build
 

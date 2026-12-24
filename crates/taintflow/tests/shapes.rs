@@ -30,16 +30,28 @@ fn nested(open: &str, inner: &str, close: &str, n: usize) -> String {
     format!("{}{inner}{}", open.repeat(n), close.repeat(n))
 }
 
+fn levels(n: usize, level: impl Fn(usize) -> String) -> String {
+    (0..n).map(level).collect()
+}
+
 /// Block scoping's conflict analysis was cubic in the nesting depth (1 000
-/// nested `for…of`: 98 s); still quadratic (upstream data structures, the
-/// renamer's too), so the statement nesting limit (2 500) bounds it: the
-/// deepest accepted nesting takes a few seconds.
+/// nested `for…of`: 98 s), and with a binding of its own per level (`x0`,
+/// `x1`, …) block scoping's renaming was quadratic (2 400 levels: 30 s), as
+/// were the renamer's per-scope id sets. What is left is quadratic with a
+/// small constant (block scoping copies the `var`s of each block into the
+/// enclosing ones), bounded by the statement nesting limit (2 500).
 #[cfg_attr(debug_assertions, ignore = "release timing")]
 #[test] fn nested_for_of() {
     let n = taintflow::MAX_STATEMENT_NESTING as usize - 10;
-    for src in [nested("for (const a of b) ", "x;", "", n), nested("for (const a of b) {", "x;", "}", n / 2)] {
+    let cases = [
+        ("same names", nested("for (const a of b) ", "x;", "", n)),
+        ("block body", nested("for (const a of b) {", "x;", "}", n / 2)),
+        ("own names", levels(n, |i| format!("for (const x{i} of a{i}) ")) + "f();"),
+        ("var", levels(n, |i| format!("for (var x{i} of a{i}) ")) + "f();"),
+    ];
+    for (name, src) in cases {
         let t = timed(&src);
-        assert!(t < budget(Duration::from_secs(20)), "{t:?}");
+        assert!(t < budget(Duration::from_secs(10)), "{name}: {t:?}");
     }
 }
 

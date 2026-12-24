@@ -55,9 +55,9 @@ pub(crate) const MAX_NESTING: u32 = 10_000;
 /// A second, lower limit on the nesting of statements alone (blocks, loops,
 /// `try`, `switch`, function bodies: `Parser::set_max_statement_nesting`).
 /// Not for the stack (statements are within [`MAX_NESTING`]) but for time:
-/// the renamer and block scoping hold the bindings of a whole subtree per
-/// scope, quadratic in this depth (nested `for (const a of b)` at 10 000
-/// levels: over a minute). Babel's own ceiling is about here (`if` 2047).
+/// block scoping copies the `var`s of every block into each enclosing block,
+/// quadratic in this depth (2 500 nested `for (var a of b)`: about 2 s).
+/// Babel's own ceiling is about here (`if` 2047; nested `for…of` below 600).
 pub(crate) const MAX_STATEMENT_NESTING: u32 = 2_500;
 
 /// The nesting limit for a stack of `size` bytes.

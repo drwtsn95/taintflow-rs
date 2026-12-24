@@ -225,7 +225,7 @@ where
             R::MANGLE,
         );
 
-        scope.prepare_renaming();
+        let mut uses = scope.prepare_renaming();
 
         let mut unresolved = if !top_level {
             let mut set = self.unresolved.clone();
@@ -281,6 +281,7 @@ where
                 &self.preserved,
                 &unresolved,
                 cost > 1024,
+                &uses,
             );
         } else {
             scope.rename_in_normal_mode(
@@ -291,6 +292,7 @@ where
                 &self.preserved,
                 &unresolved,
                 &reserved,
+                &mut uses,
             );
         }
 

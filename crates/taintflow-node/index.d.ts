@@ -25,6 +25,19 @@ export interface TransformOptions {
    * Default false.
    */
   strictDescriptions?: boolean;
+  /**
+   * A direct `eval(a, …)` (the global `eval`, not bound in scope) is not
+   * intercepted, so that it keeps the caller's scope: it becomes
+   * `eval(<runtimeName>.prepareEval(a, …))`, `prepareEvalStrict` in strict
+   * code. Default false.
+   */
+  directEval?: boolean;
+  /**
+   * The code runs in a strict context: all of it is strict code, as if it
+   * began with `"use strict"` (no directive is added), for
+   * `strictDescriptions` and `directEval`. Default false.
+   */
+  strictContext?: boolean;
 
   // Lowering options.
 

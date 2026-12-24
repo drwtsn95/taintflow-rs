@@ -73,6 +73,17 @@ pub struct Options {
     /// ECMAScript does), the description of every member expression and of
     /// every `delete` gets a last property `strict: true`.
     pub strict_descriptions: bool,
+    /// A direct eval (`eval(a, …)`, the callee the identifier `eval` with no
+    /// binding in scope) is not intercepted, so it stays direct and sees the
+    /// caller's scope: it becomes `eval(rt.prepareEval(a, …))`, the
+    /// arguments instrumented. `eval()` is kept; `eval?.(x)`, `(0, eval)(x)`
+    /// and a bound `eval` are ordinary calls. In strict code (decided as for
+    /// `strict_descriptions`) the call is `rt.prepareEvalStrict(a, …)`.
+    pub direct_eval: bool,
+    /// The program runs in a strict context: all of it is strict code, as
+    /// if it began with `"use strict"`, for `strict_descriptions` and
+    /// `direct_eval` (the text gets no directive).
+    pub strict_context: bool,
 
     // Lowering options.
 
@@ -97,6 +108,8 @@ impl Options {
             // Instrumentation options.
             runtime_name: None,
             strict_descriptions: false,
+            direct_eval: false,
+            strict_context: false,
             // Lowering options.
             // Pre-pass options.
             // Post-pass options.
@@ -153,7 +166,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (the `serve` handshake of the CLI): source types, `source-map`,
 /// `wrap-try-catch`, `output-limit` (`max_output_bytes`/`_ratio`), then one
 /// entry per option (`runtime-name`: [`Options::runtime_name`],
-/// `strict-descriptions`: [`Options::strict_descriptions`]).
+/// `strict-descriptions`: [`Options::strict_descriptions`],
+/// `direct-eval`: [`Options::direct_eval`], [`Options::strict_context`]).
 pub const FEATURES: &[&str] = &[
     "script",
     "module",
@@ -163,6 +177,7 @@ pub const FEATURES: &[&str] = &[
     // Instrumentation options.
     "runtime-name",
     "strict-descriptions",
+    "direct-eval",
     // Lowering options.
     // Pre-pass options.
     // Post-pass options.
@@ -225,6 +240,8 @@ fn taint_config(opts: &Options) -> Result<taintflow_transform::TaintConfig, Erro
         None => taintflow_transform::TaintConfig::default(),
     };
     config.strict_descriptions = opts.strict_descriptions;
+    config.direct_eval = opts.direct_eval;
+    config.strict_context = opts.strict_context;
     Ok(config)
 }
 
@@ -261,7 +278,7 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         let top_level_mark = Mark::new();
         stage("resolver", || program.mutate(resolver(unresolved_mark, top_level_mark, false)));
         if opts.lowering == Lowering::Es5 {
-            lower::lower(&mut program, unresolved_mark, top_level_mark, &comments);
+            lower::lower(&mut program, unresolved_mark, top_level_mark, &comments, taint.direct_eval);
         }
         // Post-passes (on the lowered program, before instrumentation).
 

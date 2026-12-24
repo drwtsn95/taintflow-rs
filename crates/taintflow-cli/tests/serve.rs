@@ -191,6 +191,29 @@ fn err_code(r: &Value) -> &str {
     assert!(res[0]["features"].as_array().unwrap().contains(&json!("strict-descriptions")));
 }
 
+#[test] fn direct_eval_option() {
+    let src = "function g() { var z = 1; return eval('z') } eval();";
+    let with = |id: u64, v: Value| json!({"id": id, "source": src, "sourceType": "script", "filename": "u.js",
+        "options": {"runtimeName": "__rt", "directEval": v}});
+    let reqs = vec![with(1, json!(true)), with(2, json!(false)), with(3, Value::Null), with(4, json!(1))];
+    let (code, res, err) = session(&[], frames(&reqs));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(res.len(), reqs.len() + 1);
+    let mut o = Options::new(SourceType::Script, "u.js");
+    o.runtime_name = Some("__rt".into());
+    let plain = transform(src, &o).unwrap();
+    o.direct_eval = true;
+    let want = transform(src, &o).unwrap();
+    assert!(want.code.contains("return eval(__rt.prepareEval(\"z\"))"), "{}", want.code);
+    assert_eq!(res[1]["code"].as_str(), Some(want.code.as_str()));
+    // false and null are the default.
+    assert_eq!(res[2]["code"].as_str(), Some(plain.code.as_str()));
+    assert_eq!(res[3]["code"].as_str(), Some(plain.code.as_str()));
+    assert_eq!(err_code(&res[4]), "Transform");
+    assert_eq!(res[4]["error"]["message"], "options.directEval must be a boolean, got a number");
+    assert!(res[0]["features"].as_array().unwrap().contains(&json!("direct-eval")));
+}
+
 /// Errors (parse, nesting, limit, panic, bad field types) are answered and
 /// the session goes on.
 #[test] fn errors_do_not_break_the_session() {

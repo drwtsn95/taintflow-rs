@@ -283,6 +283,141 @@ test('strictDescriptions: the output throws exactly where the original does', ()
   assert.ok(strict > 100, `${strict} strict sites`);
 });
 
+test('directEval', () => {
+  const o = { ...opts, runtimeName: '__rt', sourceMap: false, directEval: true };
+  assert.equal(transform('eval(a, b); eval(); function f(eval) { eval(x) } (0, eval)(y);', o).code,
+    '/* taintflow:transformed */eval(__rt.prepareEval(a,b));eval();function f(eval){__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>eval),arguments:()=>[new __rt.Identifier(()=>x)]}).value;}__rt.intercept({type:"CallExpression",callee:()=>new __rt.RValue((0,eval)),arguments:()=>[new __rt.Identifier(()=>y)]}).value;');
+  // false, undefined and null are the default.
+  const v1 = transform('eval(s);', opts).code;
+  assert.ok(!v1.includes('prepareEval'), v1);
+  for (const v of [false, undefined, null]) assert.equal(transform('eval(s);', { ...opts, directEval: v }).code, v1);
+  for (const [v, got] of [[1, 'a number'], ['true', '"true"'], [[], 'an array']]) {
+    assert.throws(() => transform('eval(s)', { ...opts, directEval: v }), (e) => {
+      assert.equal(e.code, 'Transform');
+      assert.equal(e.message, `options.directEval must be a boolean, got ${got}`);
+      return true;
+    });
+  }
+});
+
+// The output, run with the stub runtime (`prepareEval` returns the code), gives what the
+// original gives: a direct eval sees the caller's scope (and its strictness), an indirect
+// one the global scope.
+test('directEval: the output evaluates like the original', () => {
+  const vm = require('node:vm');
+  const { createRuntime } = require('./stub-runtime.js');
+  const o = { ...opts, runtimeName: '__rt', sourceMap: false, directEval: true };
+  // Each case leaves its result in `r`; `a` is also a global.
+  const cases = [
+    // The behaviour vector of the option.
+    'function g() { var a = 1; return eval("a") } r = g();',
+    'function g() { var z = 1; return eval("z") } r = g();',
+    'r = (function () { var a = 2; return (eval)("a") })();',
+    'r = (function () { var a = 2; return ((eval))("a") })();',
+    // Indirect and ordinary calls see the global scope or are other functions.
+    'r = (function () { var a = 2; return (0, eval)("a") })();',
+    'r = (function () { var a = 2; return eval?.("a") })();',
+    'r = (function () { var a = 2; var e = eval; return e("a") })();',
+    'r = (function () { var a = 2; return globalThis.eval("a") })();',
+    'r = (function (eval) { var a = 2; return eval("a") })((s) => s + "!");',
+    'r = (function () { var a = 2; return [eval][0]("a") })();',
+    // Closures, arguments, this.
+    'r = (function () { var a = 3; return function () { return eval("a + 1") }; })()();',
+    'r = (function () { return eval("arguments.length") })(1, 2, 3);',
+    'r = ({ k: 4, m: function () { return eval("this.k") } }).m();',
+    'r = (function () { var a = 5; return (() => eval("a"))(); })();',
+    'r = (function () { var a = 6; eval("a = 7"); return a; })();',
+    'r = (function () { eval("var b = 8"); return typeof b; })();',
+    'r = (function () { eval("function h() { return 9 }"); return h(); })();',
+    'r = (function () { var a = 10; return eval("eval(\'a\')"); })();',
+    // Strict code: eval code is strict, its vars stay inside.
+    'r = (function () { "use strict"; eval("var b = 8"); return typeof b; })();',
+    'r = (function () { "use strict"; return eval("(function () { return typeof this })()"); })();',
+    'r = (function () { return eval("(function () { return typeof this })()"); })();',
+    'r = (function () { "use strict"; var a = 11; return eval("a"); })();',
+    'class C { m() { var a = 12; eval("var b = 1"); return [eval("a"), typeof b]; } } r = new C().m();',
+    // Arguments other than a string, none, more than one (evaluated, in order).
+    'r = eval(42);',
+    'r = eval({ k: 13 }).k;',
+    'r = eval();',
+    'var log = []; r = [eval("a", log.push(1), log.push(2)), log];',
+    'r = (function () { var a = 14; return eval("a", a = 15); })();',
+    // Generators, async functions, arrows, default parameters (lowered to ES5).
+    'function* g() { var a = 16; yield eval("a"); } r = g().next().value;',
+    'r = ((x = 17) => eval("x"))();',
+    'r = (function () { var a = 18; return eval(`a`); })();',
+    'r = (function () { for (var a of [19]) return eval("a"); })();',
+    // User names next to bindings that lowering adds keep their names.
+    'var o = { m() { var _this = 20; var g = () => this; return eval("_this") } }; r = o.m();',
+    'r = (function () { var _loop = 21; var fs = []; for (let i = 0; i < 1; i++) fs.push(() => i); return eval("_loop") })();',
+    'r = (function () { var _class_call_check = 22; class A {} new A(); return eval("_class_call_check") })();',
+    'r = (function () { var g = () => 1; class A {} return eval("g.name + A.name") })();',
+  ];
+  const run = (code) => {
+    const ctx = vm.createContext({ __rt: createRuntime() });
+    vm.runInContext('var a = "global", r;', ctx);
+    vm.runInContext(code, ctx);
+    return JSON.stringify(vm.runInContext('r', ctx));
+  };
+  for (const src of cases) {
+    const want = run(src);
+    assert.equal(run(transform(src, o).code), want, src);
+  }
+  // The point of the option: without it the interception makes the eval indirect.
+  const g = 'function g() { var a = 1; return eval("a") } r = g();';
+  assert.equal(run(g), '1');
+  assert.equal(run(transform(g, { ...o, directEval: false }).code), '"global"');
+});
+
+// Strict calling code calls `prepareEvalStrict`; with `strictContext` all code is strict and
+// runs like the original in a strict context.
+test('directEval: prepareEvalStrict in strict code, strictContext', () => {
+  const vm = require('node:vm');
+  const { createRuntime } = require('./stub-runtime.js');
+  const kinds = (src, options) => {
+    const rt = createRuntime();
+    const calls = [];
+    rt.prepareEval = (c) => (calls.push('sloppy'), c);
+    rt.prepareEvalStrict = (c) => (calls.push('strict'), c);
+    vm.runInNewContext(transform(src, { ...opts, runtimeName: '__rt', sourceMap: false, directEval: true, ...options }).code, { __rt: rt });
+    return calls.join(',');
+  };
+  assert.equal(kinds('eval("1"); (function () { "use strict"; eval("2") })();'), 'sloppy,strict');
+  assert.equal(kinds('class A { m() { return eval("1") } static k = eval("2") } new A().m(); eval("3");'), 'strict,strict,sloppy');
+  assert.equal(kinds('eval("1");', { sourceType: 'module' }), 'strict');
+  assert.equal(kinds('eval("1"); (function () { eval("2") })();', { strictContext: true }), 'strict,strict');
+  // The code of the eval runs as strict code when the original does.
+  const cases = [
+    'r = (function () { eval("var b = 1"); return typeof b; })();',
+    'r = (function () { return eval("(function () { return typeof this })()"); })();',
+    'r = (function () { var a = 2; return eval("a"); })();',
+  ];
+  const run = (code, wrap) => {
+    const ctx = vm.createContext({ __rt: createRuntime() });
+    vm.runInContext('var r;', ctx);
+    vm.runInContext(wrap ? `(function () { "use strict";\n${code}\n})();` : code, ctx);
+    return JSON.stringify(vm.runInContext('r', ctx));
+  };
+  for (const src of cases) {
+    const out = transform(src, { ...opts, runtimeName: '__rt', sourceMap: false, directEval: true, strictContext: true }).code;
+    assert.ok(!out.includes('use strict'), out);
+    assert.equal(run(out, true), run(src, true), src);
+  }
+  assert.throws(() => transform('eval(s)', { ...opts, strictContext: 'yes' }), /options.strictContext must be a boolean/);
+});
+
+// The runtime sees every argument of a direct eval, once, and only direct evals.
+test('directEval: prepareEval gets all arguments', () => {
+  const vm = require('node:vm');
+  const { createRuntime } = require('./stub-runtime.js');
+  const rt = createRuntime();
+  const calls = [];
+  rt.prepareEval = (...args) => (calls.push(args), args[0]);
+  const src = 'var n = 0; eval("1", ++n, "x"); eval(); (0, eval)("2"); eval?.("3"); eval(eval("4"));';
+  vm.runInNewContext(transform(src, { ...opts, runtimeName: '__rt', directEval: true }).code, { __rt: rt });
+  assert.deepEqual(calls, [['1', 1, 'x'], ['4'], [4]]);
+});
+
 test('unknown option keys are ignored, null is the default', () => {
   const r = transform('a.b', { ...opts, someFutureOption: { x: [1] }, sourceMap: null, wrapTryCatch: null, _lowering: null });
   assert.deepEqual(r, transform('a.b', opts));

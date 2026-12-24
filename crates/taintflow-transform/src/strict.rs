@@ -34,10 +34,17 @@ impl StrictCode {
     /// The strict parts of `program`, which must be the program as parsed
     /// (spans of the source, nothing lowered yet).
     pub fn of(program: &Program) -> Self {
-        let whole = match program {
-            Program::Module(_) => true,
-            Program::Script(s) => has_use_strict(&s.body),
-        };
+        Self::of_in(program, false)
+    }
+
+    /// [`StrictCode::of`] for a program that runs in a strict context
+    /// (`strict_context`: as if the script began with `"use strict"`).
+    pub fn of_in(program: &Program, strict_context: bool) -> Self {
+        let whole = strict_context
+            || match program {
+                Program::Module(_) => true,
+                Program::Script(s) => has_use_strict(&s.body),
+            };
         if whole {
             return StrictCode { program: true, ranges: vec![] };
         }

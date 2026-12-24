@@ -16,6 +16,12 @@
 //!
 //! With `strict_descriptions`, the description of a member expression, and
 //! of a `delete`, in strict code (see `strict`) ends with `strict: true`.
+//!
+//! With `direct_eval`, a direct eval `eval(a, …)` (callee the unresolved
+//! identifier `eval`) becomes `eval(RT.prepareEval(a, …))` and is not
+//! intercepted, also when it suspends (no arrow is generated); `eval()` is
+//! kept. The arguments are instrumented as usual. In strict code the call
+//! is `RT.prepareEvalStrict(a, …)`.
 
 use swc_core::common::{Span, Spanned, SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::*;
@@ -26,7 +32,8 @@ use crate::{release, TaintConfig};
 
 pub(crate) struct Intercept<'a> {
     config: TaintConfig,
-    /// Strict parts of the source; `Some` with `strict_descriptions`.
+    /// Strict parts of the source; `Some` with `strict_descriptions` or
+    /// `direct_eval`.
     strict: Option<&'a StrictCode>,
     /// Inside a function (or class) of this program that is strict by
     /// itself: one with a `"use strict"` directive, e.g. the wrapper of a
@@ -34,7 +41,8 @@ pub(crate) struct Intercept<'a> {
     strict_fn: bool,
     /// The nearest enclosing node with a span is strict code.
     strict_here: bool,
-    /// Context for references to the runtime global.
+    /// Context of unresolved identifiers (globals): references to the
+    /// runtime global, the global `eval` of a direct eval.
     rt_ctxt: SyntaxContext,
     /// The expression just visited contains `await`/`yield` that is not inside
     /// a nested function (set bottom-up, reset on entry to each expression).
@@ -54,7 +62,7 @@ impl<'a> Intercept<'a> {
     }
 
     /// Whether a node with this span, at the current position, is strict
-    /// code; `false` without `strict_descriptions`.
+    /// code; `false` without `strict_descriptions` and `direct_eval`.
     fn is_strict(&self, span: Span) -> bool {
         match self.strict {
             None => false,
@@ -113,6 +121,37 @@ impl<'a> Intercept<'a> {
     /// `rt.x` / `rt[k]` that `skip_runtime_members` leaves alone.
     fn is_runtime_member(&self, e: &Expr) -> bool {
         self.config.skip_runtime_members && matches!(e, Expr::Member(m) if self.is_rt_name(&m.obj))
+    }
+
+    /// A direct eval: a call whose callee is the identifier `eval` without
+    /// a binding (parentheses around the callee are already dropped). An
+    /// optional call `eval?.(x)` is an `OptChain`, not a `Call`.
+    fn is_direct_eval(&self, e: &Expr) -> bool {
+        self.config.direct_eval
+            && matches!(e, Expr::Call(CallExpr { callee: Callee::Expr(c), .. })
+                if matches!(&**c, Expr::Ident(i) if &*i.sym == "eval" && i.ctxt == self.rt_ctxt))
+    }
+
+    /// `eval(a, …)` → `eval(RT.prepareEval(a, …))` (`prepareEvalStrict` in
+    /// strict code), the new call with the span of the original (it maps to
+    /// `eval(`); `eval()` is kept.
+    fn prepare_eval(&self, e: &mut Expr) {
+        let Expr::Call(c) = e else { unreachable!() };
+        if c.args.is_empty() {
+            return;
+        }
+        let prepare = CallExpr {
+            span: c.span,
+            ctxt: SyntaxContext::empty(),
+            callee: Callee::Expr(Box::new(self.rt_member(if self.is_strict(c.span) {
+                "prepareEvalStrict"
+            } else {
+                "prepareEval"
+            }))),
+            args: std::mem::take(&mut c.args),
+            type_args: None,
+        };
+        c.args = vec![Expr::Call(prepare).into()];
     }
 
     /// `RT.<name>`
@@ -181,7 +220,7 @@ impl<'a> Intercept<'a> {
                 panic!("MemberExpression with a private name is not supported by taintflow")
             }
         };
-        let strict = self.is_strict(m.span);
+        let strict = self.config.strict_descriptions && self.is_strict(m.span);
         self.intercepted(
             m.span,
             "MemberExpression",
@@ -260,7 +299,7 @@ impl<'a> Intercept<'a> {
             }
             Expr::Unary(_) => {
                 let Expr::Unary(u) = take(e) else { unreachable!() };
-                let strict = u.op == UnaryOp::Delete && self.is_strict(span);
+                let strict = u.op == UnaryOp::Delete && self.config.strict_descriptions && self.is_strict(span);
                 self.intercepted(
                     span,
                     "UnaryExpression",
@@ -351,7 +390,9 @@ impl VisitMut for Intercept<'_> {
         if matches!(e, Expr::Await(_) | Expr::Yield(_)) {
             self.suspends = true;
         }
-        if !self.suspends {
+        if self.is_direct_eval(e) {
+            self.prepare_eval(e);
+        } else if !self.suspends {
             if let Some(replacement) = self.intercept_expr(e) {
                 *e = replacement;
             }

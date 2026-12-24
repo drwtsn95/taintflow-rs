@@ -5,7 +5,8 @@
 // `sourceMarkers`: markers well-formed, within the source, one per function of the source
 // (that the output contains). With `coercionMethods`: the number of `coercionResult(` calls
 // of both outputs (information only: a unit whose counts differ is listed, not failed;
-// Rust drops some functions the reference keeps, see `droppedFunctions`).
+// Rust drops some functions the reference keeps, see `droppedFunctions`). With
+// `dynamicImport`: the number of references to the helper, the same way.
 const acorn = require("acorn");
 const {serve, runPool, cliArgs, selectUnits, isMainThread} = require("./lib/pool.js");
 const {listUnits, loadUnit} = require("./lib/units.js");
@@ -104,6 +105,14 @@ function coercionCounts(refCode, rsCode) {
     return a === b ? undefined : {ref: a, rs: b};
 }
 
+/** `{ref, rs}` counts of references to the dynamic-import helper when they differ. */
+function helperCounts(helper, refCode, rsCode) {
+    const re = new RegExp(`(?<![\\w$])${helper.replace(/\$/g, "\\$")}(?![\\w$])`, "g");
+    const n = (code) => (code.match(re) || []).length;
+    const [a, b] = [n(refCode), n(rsCode)];
+    return a === b ? undefined : {ref: a, rs: b};
+}
+
 function task(meta, {options}) {
     const runtime = options.runtimeName ?? RUNTIME;
     const {id, source, sourceType} = loadUnit(meta);
@@ -125,7 +134,8 @@ function task(meta, {options}) {
     if (refError === null) {
         if (c.error) return {...base, status: "fail", ...c, info: undefined};
         const coercion = options.coercionMethods ? coercionCounts(ref.code, r.code) : undefined;
-        return {...base, status: "pass", extraInfo: extraInfo && Object.keys(extraInfo).length ? extraInfo : undefined, coercion};
+        const dynImport = options.dynamicImport ? helperCounts(options.dynamicImport.helper, ref.code, r.code) : undefined;
+        return {...base, status: "pass", extraInfo: extraInfo && Object.keys(extraInfo).length ? extraInfo : undefined, coercion, dynImport};
     }
     if (c.error) return {...base, status: "both-fail", refError, rsError: c.error};
     return {...base, status: "better", refError};
@@ -150,6 +160,7 @@ async function main() {
         bothFail: by("both-fail").length,
         harnessErrors: results.filter((r) => r.harnessError).length,
         coercionCountsDiffer: args.options.coercionMethods ? ok.filter((r) => r.coercion).length : undefined,
+        dynamicImportCountsDiffer: args.options.dynamicImport ? ok.filter((r) => r.dynImport).length : undefined,
         refMs: Math.round(sum(results.map((r) => r.refMs))),
         rsMs: Math.round(sum(results.map((r) => r.rsMs))),
         wallS: (Date.now() - t0) / 1e3,
@@ -164,6 +175,7 @@ async function main() {
         extraInfo: {byKind: tally(extra, "extraInfo"), units: extra.map((r) => ({id: r.id, extraInfo: r.extraInfo}))},
         harnessErrors: results.filter((r) => r.harnessError),
         coercionCountsDiffer: ok.filter((r) => r.coercion).map((r) => ({id: r.id, ...r.coercion})),
+        dynamicImportCountsDiffer: ok.filter((r) => r.dynImport).map((r) => ({id: r.id, ...r.dynImport})),
         timings: results.filter((r) => r.status).map((r) => ({id: r.id, size: r.size, refMs: r.refMs, rsMs: r.rsMs})),
     };
     console.log(JSON.stringify(summary, null, 2));

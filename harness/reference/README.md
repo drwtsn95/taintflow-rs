@@ -70,4 +70,12 @@ reading of the specification.
   literals and escapes, `delete x`, duplicate parameters, `let` or `static` as a name,
   assignment to `eval` or `arguments`, …) is a syntax error.
 
+- `assignLocation` (default: false). An `AssignmentExpression` visitor is added: on exit,
+  `location = v` whose target is the identifier `location` with no binding in scope
+  (`path.scope.getBinding`) becomes `<runtimeName>.assignLocation(v)` (default runtime
+  `taintflow`), `v` already instrumented; compound forms arrive as
+  `location = location op x` from the assignments plugin. The node is changed in place,
+  so the call is not visited again. Bound `location`, member targets, patterns, updates
+  and `for…in` heads are left alone.
+
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

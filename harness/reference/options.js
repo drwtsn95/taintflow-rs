@@ -23,6 +23,7 @@ const IMPLEMENTED = new Set([
     "strictDescriptions",
     "directEval",
     "strictContext",
+    "assignLocation",
     // Lowering options.
     // Pre-pass options.
     // Post-pass options.
@@ -57,11 +58,13 @@ function pipelineFor(options) {
     if (typeof directEval !== "boolean") throw new Error(`reference: invalid directEval ${JSON.stringify(directEval)}`);
     const strictContext = o.strictContext ?? false;
     if (typeof strictContext !== "boolean") throw new Error(`reference: invalid strictContext ${JSON.stringify(strictContext)}`);
+    const assignLocation = o.assignLocation ?? false;
+    if (typeof assignLocation !== "boolean") throw new Error(`reference: invalid assignLocation ${JSON.stringify(assignLocation)}`);
     // Lowering options.
     // Pre-pass options.
     // Post-pass options.
     // Source options.
-    const plugin = taintflowPlugin(runtimeName, strict, directEval);
+    const plugin = taintflowPlugin(runtimeName, strict, directEval, assignLocation);
     // The strict parts of the source, for both options that depend on them.
     const taintflowItem = (source, sourceType) => strict || directEval
         ? [plugin, {strictCode: strictCode(source, sourceType, strictContext)}] : plugin;
@@ -93,14 +96,15 @@ const RESERVED_RUNTIME_NAMES = new Set(["arguments", "eval", "undefined", "NaN",
 const PLACEHOLDERS = new Set(["DESCRIPTION", "IDENTIFIER", "EXPRESSION", "TARGET"]);
 const variants = new Map();
 
-function taintflowPlugin(runtimeName, strict, directEval) {
-    const key = JSON.stringify([runtimeName ?? null, strict, directEval]);
+function taintflowPlugin(runtimeName, strict, directEval, assignLocation) {
+    const key = JSON.stringify([runtimeName ?? null, strict, directEval, assignLocation]);
     let p = variants.get(key);
     if (!p) {
         p = runtimeName === undefined ? require("@taintflow/babel-plugin-transform").default
             : exempting(loadRenamed(runtimeName), runtimeName);
         if (strict) p = strictDescribing(p);
         if (directEval) p = directEvaling(p, runtimeName ?? DEFAULT_RUNTIME);
+        if (assignLocation) p = assignLocationing(p, runtimeName ?? DEFAULT_RUNTIME);
         variants.set(key, p);
     }
     return p;
@@ -312,6 +316,39 @@ function directEvaling(plugin, runtimeName) {
             const prepare = t.memberExpression(t.identifier(runtimeName), t.identifier(name));
             node.arguments = [t.callExpression(prepare, node.arguments)];
         }};
+        return {...p, visitor};
+    };
+}
+
+// ---- assignLocation ----
+//
+// An assignment `location = v` whose target is the identifier `location` with no binding
+// in scope (`path.scope.getBinding`) becomes `<runtime>.assignLocation(v)`, on exit, after
+// `v` was instrumented. The assignments plugin runs in the same traversal and has already
+// turned `location op= x` into `location = location op x`. The node is changed in place
+// into the call, so it is not visited again (nor intercepted as a call). A bound
+// `location`, member targets (intercepted by the plugin), patterns, updates and `for…in`
+// heads are left alone.
+
+function isLocationAssign(path) {
+    const {node} = path;
+    return node.operator === "=" && t.isIdentifier(node.left, {name: "location"}) && !path.scope.getBinding("location");
+}
+
+/** `plugin` with assignments to the global `location` made through the runtime. */
+function assignLocationing(plugin, runtimeName) {
+    return (api, opts, dirname) => {
+        const p = plugin(api, opts, dirname);
+        if (p.visitor.AssignmentExpression) throw new Error("reference: unexpected AssignmentExpression visitor in the plugin");
+        const visitor = {...p.visitor, AssignmentExpression: {exit(path) {
+            if (!isLocationAssign(path)) return;
+            const {node} = path;
+            const value = node.right;
+            delete node.operator;
+            delete node.left;
+            delete node.right;
+            Object.assign(node, t.callExpression(t.memberExpression(t.identifier(runtimeName), t.identifier("assignLocation")), [value]));
+        }}};
         return {...p, visitor};
     };
 }

@@ -41,6 +41,7 @@ pub const OPTION_KEYS: &[(&str, Option<&str>)] = &[
     ("_lowering", None),
     // Instrumentation options.
     ("runtimeName", Some("runtime-name")),
+    ("strictDescriptions", Some("strict-descriptions")),
     // Lowering options.
     // Pre-pass options.
     // Post-pass options.
@@ -81,6 +82,9 @@ pub fn apply(opts: &mut Options, d: &Decoder) -> Result<(), Error> {
     // Instrumentation options.
     if let Some(s) = d.string("runtimeName")? {
         opts.runtime_name = Some(s);
+    }
+    if let Some(b) = d.bool("strictDescriptions")? {
+        opts.strict_descriptions = b;
     }
 
     // Lowering options.

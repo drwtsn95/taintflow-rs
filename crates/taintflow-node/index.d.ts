@@ -19,6 +19,12 @@ export interface TransformOptions {
    * intercepted.
    */
   runtimeName?: string;
+  /**
+   * In strict code (module code, a `"use strict"` script or function, class
+   * bodies), member expression and `delete` descriptions get `strict: true`.
+   * Default false.
+   */
+  strictDescriptions?: boolean;
 
   // Lowering options.
 

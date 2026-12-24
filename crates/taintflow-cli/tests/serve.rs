@@ -168,6 +168,29 @@ fn err_code(r: &Value) -> &str {
     assert!(res[0]["features"].as_array().unwrap().contains(&json!("runtime-name")));
 }
 
+#[test] fn strict_descriptions_option() {
+    let src = "'use strict'; a.b = 1; delete a.c;";
+    let with = |id: u64, v: Value| json!({"id": id, "source": src, "sourceType": "script", "filename": "u.js",
+        "options": {"runtimeName": "__rt", "strictDescriptions": v}});
+    let reqs = vec![with(1, json!(true)), with(2, json!(false)), with(3, Value::Null), with(4, json!("yes"))];
+    let (code, res, err) = session(&[], frames(&reqs));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(res.len(), reqs.len() + 1);
+    let mut o = Options::new(SourceType::Script, "u.js");
+    o.runtime_name = Some("__rt".into());
+    let plain = transform(src, &o).unwrap();
+    o.strict_descriptions = true;
+    let want = transform(src, &o).unwrap();
+    assert!(want.code.contains(",strict:true}"), "{}", want.code);
+    assert_eq!(res[1]["code"].as_str(), Some(want.code.as_str()));
+    // false and null are the default.
+    assert_eq!(res[2]["code"].as_str(), Some(plain.code.as_str()));
+    assert_eq!(res[3]["code"].as_str(), Some(plain.code.as_str()));
+    assert_eq!(err_code(&res[4]), "Transform");
+    assert_eq!(res[4]["error"]["message"], "options.strictDescriptions must be a boolean, got \"yes\"");
+    assert!(res[0]["features"].as_array().unwrap().contains(&json!("strict-descriptions")));
+}
+
 /// Errors (parse, nesting, limit, panic, bad field types) are answered and
 /// the session goes on.
 #[test] fn errors_do_not_break_the_session() {

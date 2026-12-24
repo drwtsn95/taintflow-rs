@@ -68,6 +68,11 @@ pub struct Options {
     /// `new rt.C(…)`, with `rt` the identifier of that name) are not intercepted;
     /// without it every member expression is, as in v1.
     pub runtime_name: Option<String>,
+    /// In strict code (module code; a script, function or arrow with a
+    /// `"use strict"` directive; class bodies, decided on the source as
+    /// ECMAScript does), the description of every member expression and of
+    /// every `delete` gets a last property `strict: true`.
+    pub strict_descriptions: bool,
 
     // Lowering options.
 
@@ -91,6 +96,7 @@ impl Options {
             max_output_ratio: None,
             // Instrumentation options.
             runtime_name: None,
+            strict_descriptions: false,
             // Lowering options.
             // Pre-pass options.
             // Post-pass options.
@@ -146,7 +152,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// What this build supports, for clients that negotiate capabilities
 /// (the `serve` handshake of the CLI): source types, `source-map`,
 /// `wrap-try-catch`, `output-limit` (`max_output_bytes`/`_ratio`), then one
-/// entry per option (`runtime-name`: [`Options::runtime_name`]).
+/// entry per option (`runtime-name`: [`Options::runtime_name`],
+/// `strict-descriptions`: [`Options::strict_descriptions`]).
 pub const FEATURES: &[&str] = &[
     "script",
     "module",
@@ -155,6 +162,7 @@ pub const FEATURES: &[&str] = &[
     "output-limit",
     // Instrumentation options.
     "runtime-name",
+    "strict-descriptions",
     // Lowering options.
     // Pre-pass options.
     // Post-pass options.
@@ -212,10 +220,11 @@ fn output_limit(opts: &Options, source_len: usize) -> Result<emit::Limit, Error>
 /// The configuration of the taint pass for `opts`.
 fn taint_config(opts: &Options) -> Result<taintflow_transform::TaintConfig, Error> {
     // Instrumentation options.
-    let config = match &opts.runtime_name {
+    let mut config = match &opts.runtime_name {
         Some(name) => taintflow_transform::TaintConfig::with_runtime_name(name).map_err(Error::Transform)?,
         None => taintflow_transform::TaintConfig::default(),
     };
+    config.strict_descriptions = opts.strict_descriptions;
     Ok(config)
 }
 

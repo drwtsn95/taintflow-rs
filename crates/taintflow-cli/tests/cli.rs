@@ -90,6 +90,12 @@ fn run_bytes(args: &[&str], stdin: &[u8]) -> (i32, String, String) {
     let (c, _, err) = run(&["--options", r#"{"runtimeName":1}"#, "-"], "a.b");
     assert_eq!(c, 1);
     assert!(err.contains("options.runtimeName must be a string"), "{err}");
+    let (c, out, err) = run(&["--module", "--options", r#"{"strictDescriptions":true}"#, "-"], "a.b;\n");
+    assert_eq!(c, 0, "{err}");
+    assert_eq!(
+        out,
+        r#"/* taintflow:transformed */taintflow.intercept({type:"MemberExpression",object:()=>new taintflow.Identifier(()=>a),property:()=>new taintflow.RValue("b"),strict:true}).value;"#
+    );
     for bad in ["[]", "{", "1"] {
         let (c, _, err) = run(&["--options", bad, "-"], "a.b");
         assert_eq!(c, 1, "{bad}");

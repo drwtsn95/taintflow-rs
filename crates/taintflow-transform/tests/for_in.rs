@@ -166,8 +166,8 @@ fn location_head_with_assign_location() {
         shape("o", "", &format!("__rt.assignLocation({KEY})"), "")
     );
     assert_eq!(
-        strip(taint_str_with("var location; for (location in o);", &c)),
-        format!("var location;{}", shape("o", "", &format!("location={KEY}"), ""))
+        strip(taint_str_with("function f() { var location; for (location in o); }", &c)),
+        format!("function f(){{var location;{}}}", shape("o", "", &format!("location={KEY}"), ""))
     );
 }
 

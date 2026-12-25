@@ -87,8 +87,10 @@ pub struct Options {
     /// An assignment to the global `location` (`location = v`, also the
     /// lowered compound forms, the identifier with no binding in scope)
     /// becomes `rt.assignLocation(v)`, `v` instrumented; the runtime assigns
-    /// and returns `v`. A bound `location` and member targets
-    /// (`window.location = v`, intercepted as usual) are unchanged.
+    /// and returns `v`. In a classic script a top-level `var location` is
+    /// the global (`var location = v` becomes `rt.assignLocation(v);`). A
+    /// bound `location` and member targets (`window.location = v`,
+    /// intercepted as usual) are unchanged.
     pub assign_location: bool,
     /// A `for (k in o)` loop enumerates the object a taint wrapper stands
     /// for, its keys tainted like the object: `{ const $o = o; for (const $k

@@ -24,7 +24,9 @@
 //! is `RT.prepareEvalStrict(a, …)`.
 //!
 //! With `assign_location`, `location = v` (target the unresolved identifier
-//! `location`) becomes `RT.assignLocation(v)`, also when it suspends.
+//! `location`) becomes `RT.assignLocation(v)`, also when it suspends. In a
+//! classic script a top-level `var location` is the global too (see
+//! `script_location`): `var location = v` becomes `RT.assignLocation(v);`.
 //!
 //! With `for_in`, a `for (LEFT in RIGHT) BODY` statement (with its labels)
 //! becomes, on exit, `{ const $o = RIGHT; for (const $k in
@@ -35,7 +37,7 @@ use rustc_hash::FxHashSet as HashSet;
 use swc_core::atoms::Atom;
 use swc_core::common::{Mark, Span, Spanned, SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::*;
-use swc_core::ecma::visit::{VisitMut, VisitMutWith, VisitWith};
+use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 
 use crate::strict::{body_is_strict, has_use_strict, StrictCode};
 use crate::{release, TaintConfig};
@@ -65,6 +67,14 @@ pub(crate) struct Intercept<'a> {
     names: HashSet<Atom>,
     /// Context of the `for_in` temporaries.
     temp_ctxt: SyntaxContext,
+    /// With `assign_location`, in a classic script: the context of a
+    /// top-level `var location`, which declares nothing new in a browser
+    /// (the global object has its own unforgeable `location`), so it is the
+    /// global `location` as an unresolved identifier is.
+    script_location: Option<SyntaxContext>,
+    /// The statement being entered is an element of a statement list (a
+    /// `var location = v` is split there rather than put in a block).
+    list_item: bool,
 }
 
 impl<'a> Intercept<'a> {
@@ -79,7 +89,57 @@ impl<'a> Intercept<'a> {
             label_body: false,
             names: HashSet::default(),
             temp_ctxt: SyntaxContext::empty().apply_mark(Mark::new()),
+            script_location: None,
+            list_item: false,
         }
+    }
+
+    /// With `assign_location`, records the top-level `var location` of a
+    /// classic script (see `script_location`).
+    pub(crate) fn find_script_location(&mut self, program: &Program) {
+        if let Program::Script(s) = program {
+            self.script_location = script_location(s);
+        }
+    }
+
+    /// The identifier is the global `location`: unresolved, or a top-level
+    /// `var location` of a classic script.
+    fn is_global_location(&self, i: &Ident) -> bool {
+        &*i.sym == "location" && (i.ctxt == self.rt_ctxt || Some(i.ctxt) == self.script_location)
+    }
+
+    /// `var …, location = v, …` with `location` the global
+    /// ([`Self::is_global_location`]) → the other declarators as `var`
+    /// statements and `RT.assignLocation(v);` in their order; `location`
+    /// without an initializer is dropped. `None` if there is no such
+    /// declarator (or `assign_location` is off).
+    fn split_location_decl(&self, d: &mut VarDecl) -> Option<Vec<Stmt>> {
+        if !self.config.assign_location || d.kind != VarDeclKind::Var {
+            return None;
+        }
+        let global = |x: &VarDeclarator| matches!(&x.name, Pat::Ident(i) if self.is_global_location(&i.id));
+        if !d.decls.iter().any(global) {
+            return None;
+        }
+        let mut out = vec![];
+        let mut run: Vec<VarDeclarator> = vec![];
+        for x in std::mem::take(&mut d.decls) {
+            if !global(&x) {
+                run.push(x);
+                continue;
+            }
+            if !run.is_empty() {
+                out.push(Stmt::Decl(Decl::Var(Box::new(VarDecl { decls: std::mem::take(&mut run), ..d.clone() }))));
+            }
+            if let Some(init) = x.init {
+                let call = self.rt_call("assignLocation", vec![*init]);
+                out.push(Stmt::Expr(ExprStmt { span: x.span, expr: Box::new(call) }));
+            }
+        }
+        if !run.is_empty() {
+            out.push(Stmt::Decl(Decl::Var(Box::new(VarDecl { decls: run, ..d.clone() }))));
+        }
+        Some(out)
     }
 
     /// Records the identifier names of `program` (and the runtime name) for
@@ -204,7 +264,7 @@ impl<'a> Intercept<'a> {
     fn is_location_assign(&self, e: &Expr) -> bool {
         self.config.assign_location
             && matches!(e, Expr::Assign(AssignExpr { op: AssignOp::Assign, left: AssignTarget::Simple(SimpleAssignTarget::Ident(i)), .. })
-                if &*i.id.sym == "location" && i.id.ctxt == self.rt_ctxt)
+                if self.is_global_location(&i.id))
     }
 
     /// `location = v` → `RT.assignLocation(v)`, with the span of the
@@ -294,6 +354,20 @@ impl<'a> Intercept<'a> {
             _ => None,
         };
         let mut prologue = vec![];
+        // `for (var location in o)`: the head declares nothing new, the key
+        // is assigned to the global.
+        let head = match head {
+            ForHead::VarDecl(mut d) if self.config.assign_location && d.kind == VarDeclKind::Var && d.decls.len() == 1
+                && matches!(&d.decls[0].name, Pat::Ident(i) if self.is_global_location(&i.id)) =>
+            {
+                let x = d.decls.pop().expect("one declarator");
+                if let Some(init) = x.init {
+                    prologue.push(Stmt::Expr(ExprStmt { span: x.span, expr: Box::new(self.rt_call("assignLocation", vec![*init])) }));
+                }
+                ForHead::Pat(Box::new(x.name))
+            }
+            head => head,
+        };
         let assign_stmt = match head {
             ForHead::VarDecl(mut d) => {
                 for decl in &mut d.decls {
@@ -590,14 +664,41 @@ impl VisitMut for Intercept<'_> {
         self.strict_here = strict_here;
     }
 
+    fn visit_mut_stmts(&mut self, stmts: &mut Vec<Stmt>) {
+        let mut i = 0;
+        while i < stmts.len() {
+            self.list_item = true;
+            stmts[i].visit_mut_with(self);
+            self.list_item = false;
+            if let Stmt::Decl(Decl::Var(d)) = &mut stmts[i] {
+                if let Some(split) = self.split_location_decl(d) {
+                    let n = split.len();
+                    stmts.splice(i..=i, split);
+                    i += n;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
     fn visit_mut_stmt(&mut self, s: &mut Stmt) {
         let strict_here = self.enter(s.span());
+        let list_item = std::mem::take(&mut self.list_item);
         let label_body = std::mem::take(&mut self.label_body);
         self.label_body = matches!(s, Stmt::Labeled(_));
         s.visit_mut_children_with(self);
         self.label_body = false;
         if self.config.for_in && !label_body {
             self.rewrite_for_in(s);
+        }
+        // Not in a list (`if (c) var location = v;`): a block of the parts.
+        if !list_item {
+            if let Stmt::Decl(Decl::Var(d)) = s {
+                if let Some(split) = self.split_location_decl(d) {
+                    *s = Stmt::Block(BlockStmt { span: d.span, ctxt: SyntaxContext::empty(), stmts: split });
+                }
+            }
         }
         self.strict_here = strict_here;
     }
@@ -686,6 +787,29 @@ impl VisitMut for Intercept<'_> {
 
     fn visit_mut_for_stmt(&mut self, n: &mut ForStmt) {
         n.visit_mut_children_with(self);
+        // `for (var location = v; …)`: only when every declarator is the
+        // global `location`, the init becomes the calls (a mixed list would
+        // need its other declarations hoisted; it is left as it is).
+        if let Some(VarDeclOrExpr::VarDecl(d)) = &mut n.init {
+            let all = d.kind == VarDeclKind::Var
+                && d.decls.iter().all(|x| matches!(&x.name, Pat::Ident(i) if self.is_global_location(&i.id)));
+            if all {
+                if let Some(split) = self.split_location_decl(d) {
+                    let exprs: Vec<Box<Expr>> = split
+                        .into_iter()
+                        .map(|s| match s {
+                            Stmt::Expr(e) => e.expr,
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    n.init = match exprs.len() {
+                        0 => None,
+                        1 => Some(VarDeclOrExpr::Expr(exprs.into_iter().next().unwrap())),
+                        _ => Some(VarDeclOrExpr::Expr(Box::new(Expr::Seq(SeqExpr { span: DUMMY_SP, exprs })))),
+                    };
+                }
+            }
+        }
         if let Some(t) = &mut n.test {
             release::release(self.rt(), t);
         }
@@ -755,6 +879,57 @@ fn arrow(body: Expr) -> Expr {
         return_type: None,
     }
     .into()
+}
+
+/// The context of the top-level `var location` of a classic script: a
+/// `var` declarator `location` outside functions (not the one of a catch
+/// parameter `location`, which a `var` in its block assigns). `None` if
+/// there is none, or if the script also has a top-level function, class,
+/// `let` or `const` named `location` (a browser refuses to run such a
+/// script: the global object's `location` is not configurable).
+fn script_location(s: &Script) -> Option<SyntaxContext> {
+    let lexical = s.body.iter().any(|st| match st {
+        Stmt::Decl(Decl::Fn(f)) => &*f.ident.sym == "location",
+        Stmt::Decl(Decl::Class(c)) => &*c.ident.sym == "location",
+        Stmt::Decl(Decl::Var(d)) => {
+            d.kind != VarDeclKind::Var && d.decls.iter().any(|x| matches!(&x.name, Pat::Ident(i) if &*i.id.sym == "location"))
+        }
+        _ => false,
+    });
+    if lexical {
+        return None;
+    }
+    let mut v = TopVars(None);
+    s.visit_with(&mut v);
+    v.0
+}
+
+struct TopVars(Option<SyntaxContext>);
+
+impl Visit for TopVars {
+    fn visit_var_decl(&mut self, d: &VarDecl) {
+        if d.kind == VarDeclKind::Var {
+            for x in &d.decls {
+                if let Pat::Ident(i) = &x.name {
+                    if &*i.id.sym == "location" {
+                        self.0.get_or_insert(i.id.ctxt);
+                    }
+                }
+            }
+        }
+        d.visit_children_with(self);
+    }
+    fn visit_catch_clause(&mut self, c: &CatchClause) {
+        let binds = matches!(&c.param, Some(Pat::Ident(i)) if &*i.id.sym == "location");
+        if !binds {
+            c.visit_children_with(self);
+        }
+    }
+    fn visit_function(&mut self, _: &Function) {}
+    fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
+    fn visit_class(&mut self, _: &Class) {}
+    fn visit_getter_prop(&mut self, _: &GetterProp) {}
+    fn visit_setter_prop(&mut self, _: &SetterProp) {}
 }
 
 /// The names a binding pattern declares (not those in default values).

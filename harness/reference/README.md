@@ -76,7 +76,12 @@ reading of the specification.
   `taintflow`), `v` already instrumented; compound forms arrive as
   `location = location op x` from the assignments plugin. The node is changed in place,
   so the call is not visited again. Bound `location`, member targets, patterns, updates
-  and `for…in` heads are left alone.
+  and `for…in` heads are left alone. In a classic script a program-scope `var location`
+  is the global (unless each of its declarations is in a `catch (location)` block); a
+  `VariableDeclaration` visitor turns `var …, location = v, …` into the other
+  declarators as `var` statements and `<runtimeName>.assignLocation(v);`, spliced into the
+  statement list in place (or a block where a single statement stands; in a `for` init
+  only when every declarator is `location`).
 
 - `forIn` (default: false). A `ForInStatement` visitor is added: on exit, after RIGHT
   and BODY were instrumented, the loop with its labels becomes

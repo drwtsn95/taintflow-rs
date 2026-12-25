@@ -221,9 +221,27 @@ Instrumentation (the taint pass):
   - Inside `with (o)`, `location = u` is still rewritten and navigates the global even
     if `o` has a `location` property. This is deliberate and consistent with
     `directEval`: a missed sink is worse than a wrong one.
-  - A classic script's top-level `var location` is `window.location`, but it counts as
-    a binding, so `var location = u` and `var location; location = u` are not
-    rewritten (as in the reference).
+  - In a classic script a top-level `var location` declares nothing new in a browser:
+    the global object's own `location` is unforgeable, so the name stays the global,
+    and `var location = u` navigates. Such a `var` therefore does not count as a
+    binding: `var location = u` becomes `<runtimeName>.assignLocation(u);` (other
+    declarators of the statement stay `var` statements, in their order; a declarator
+    without initializer is dropped), and later assignments are rewritten too. In a
+    `for (var …; …; …)` init this applies only when every declarator is `location`;
+    a mixed list is left as it is, as is a `var location` head of a for-in without
+    `forIn` and the `var` in a `catch (location)` block (which assigns the parameter;
+    if that is the program's only `var location`, other assignments are not
+    rewritten either). Inside functions and in modules `var location` is a binding. A
+    top-level function, class, `let` or `const` named `location` is a binding too:
+    browsers refuse to run such a script (`Identifier 'location' has already been
+    declared`), so it is left alone.
+  - With ES5 lowering, a top-level block's `let location` can become a top-level
+    `var location` (unless it is renamed to avoid an outer `location`). The lowered
+    code then assigns the global in a browser, and so it is rewritten.
+  - With `directEval`, eval code is instrumented as a program of its own:
+    `eval("location = x")` inside a function with a local `location` is rewritten as
+    if `location` were the global, since the eval program does not see the function's
+    bindings.
   - With `forIn`, a `for (location in o)` head becomes an assignment of each key, which
     goes through `assignLocation` too.
 - `forIn`: a tainted object is a wrapper, and `for (k in wrapper)` would enumerate the

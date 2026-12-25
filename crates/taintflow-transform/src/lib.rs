@@ -62,7 +62,10 @@ pub struct TaintConfig {
     /// binding in scope (the global, which navigates and cannot be hooked at
     /// run time) becomes `RT.assignLocation(v)`, `v` instrumented; the
     /// runtime does the assignment and returns `v`, the value of the
-    /// expression. Compound assignments arrive lowered by
+    /// expression. In a classic script a top-level `var location` is the
+    /// global too (a browser declares nothing new): `var location = v`
+    /// becomes `RT.assignLocation(v);`, other declarators kept as `var`s.
+    /// Compound assignments arrive lowered by
     /// [`assignments_pass`] (`location = location + x`). A bound `location`,
     /// member targets (`window.location = v`, intercepted as usual) and
     /// other targets (patterns, `location++`, `for (location in o)`) are
@@ -208,6 +211,9 @@ impl Pass for TaintPass<'_> {
         let mut intercept = intercept::Intercept::new(self.unresolved_mark, self.config, strict);
         if self.config.for_in {
             intercept.collect_names(program);
+        }
+        if self.config.assign_location {
+            intercept.find_script_location(program);
         }
         program.visit_mut_with(&mut intercept);
         marker::add(self.comments, program);

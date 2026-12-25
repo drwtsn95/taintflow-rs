@@ -464,6 +464,14 @@ test('assignLocation: vm differential with a recording runtime', () => {
     ["r = location = location.toUpperCase();", ['START']],
     ["var o = { location: 1 }; o.location = 2; r = o.location;", []],
     ["location++; r = location;", []],
+    // A classic script's top-level `var location` is the global (no new binding).
+    ["var location = 'a'; r = location;", ['a']],
+    ["var a = 1, location = 'b', c = location; r = c;", ['b']],
+    ["var location; location = 'c'; r = location;", ['c']],
+    ["if (true) var location = 'i'; r = location;", ['i']],
+    ["for (var location = 'f'; false;); r = location;", ['f']],
+    ["var location; function k() { location = 'k' } k(); r = location;", ['k']],
+    ["function m() { var location = 'x'; location = 'y'; return location } r = [m(), location];", []],
   ];
   const profile = { runtimeName: '__rt', strictDescriptions: true, directEval: true, assignLocation: true };
   for (const [src, calls] of cases) {
@@ -480,6 +488,10 @@ test('assignLocation: vm differential with a recording runtime', () => {
       if (lowering === undefined) assert.deepEqual(got.calls, calls, `${src}\n${out}`);
     }
   }
+  // In a module a top-level `var location` is a binding of the module.
+  const mod = transform("var location = 'm'; location = 'n'; export {};", { ...profile, sourceType: 'module', filename: 'u.js', sourceMap: false }).code;
+  assert.ok(!mod.includes('assignLocation'), mod);
+  assert.ok(transform("var location = 'm';", { ...opts, ...profile }).code.endsWith("__rt.assignLocation('m');".replace(/'/g, '"')));
   // Off by default, type check.
   assert.ok(!transform('location = u', opts).code.includes('assignLocation'));
   assert.equal(transform('location = u', { ...opts, assignLocation: true }).code, '/* taintflow:transformed */taintflow.assignLocation(u);');

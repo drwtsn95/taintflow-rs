@@ -333,10 +333,60 @@ function directEvaling(plugin, runtimeName) {
 // into the call, so it is not visited again (nor intercepted as a call). A bound
 // `location`, member targets (intercepted by the plugin), patterns, updates and `for…in`
 // heads are left alone.
+//
+// In a classic script a top-level `var location` declares nothing new in a browser (the
+// global object's own `location` is unforgeable), so a program-scope `var` binding counts
+// as the global too, unless each of its declarations is inside a `catch (location)` (whose
+// `var` assigns the parameter). A `VariableDeclaration` visitor turns, on exit,
+// `var …, location = v, …` into the other declarators as `var` statements and
+// `<runtime>.assignLocation(v);` in their order (a declarator without initializer is
+// dropped), spliced into the statement list, or in a block where a single statement
+// stands; in a `for (var location = v; …)` init only when every declarator is `location`.
+// A top-level function, class, `let` or `const` named `location` is a binding (a browser
+// refuses to run such a script).
+
+function inCatchOfLocation(path) {
+    return !!path.findParent((p) => p.isCatchClause() && t.isIdentifier(p.node.param, {name: "location"}));
+}
+
+function isGlobalLocation(scope) {
+    const b = scope.getBinding("location");
+    if (!b) return true;
+    const program = scope.getProgramParent();
+    if (b.kind !== "var" || b.scope !== program || program.path.node.sourceType !== "script") return false;
+    return [b.path, ...b.constantViolations].some((p) => p.isVariableDeclarator() && !inCatchOfLocation(p));
+}
 
 function isLocationAssign(path) {
     const {node} = path;
-    return node.operator === "=" && t.isIdentifier(node.left, {name: "location"}) && !path.scope.getBinding("location");
+    return node.operator === "=" && t.isIdentifier(node.left, {name: "location"}) && isGlobalLocation(path.scope);
+}
+
+/** The parts of `var …, location = v, …` (`location` the global), or null. */
+function splitLocationDecl(path, runtimeName) {
+    const {node} = path;
+    if (node.kind !== "var") return null;
+    const global = (d) => t.isIdentifier(d.id, {name: "location"}) && isGlobalLocation(path.scope);
+    if (!node.declarations.some(global)) return null;
+    const out = [];
+    let run = [];
+    for (const d of node.declarations) {
+        if (!global(d)) { run.push(d); continue; }
+        if (run.length) out.push(t.variableDeclaration("var", run));
+        run = [];
+        if (d.init) out.push(t.expressionStatement(locationCall(runtimeName, d.init)));
+    }
+    if (run.length) out.push(t.variableDeclaration("var", run));
+    return out;
+}
+
+const locationCall = (runtimeName, value) =>
+    t.callExpression(t.memberExpression(t.identifier(runtimeName), t.identifier("assignLocation")), [value]);
+
+/** Replaces `node` by `replacement` in place (not visited). */
+function become(node, replacement) {
+    for (const k of Object.keys(node)) delete node[k];
+    Object.assign(node, replacement);
 }
 
 /** `plugin` with assignments to the global `location` made through the runtime. */
@@ -344,14 +394,34 @@ function assignLocationing(plugin, runtimeName) {
     return (api, opts, dirname) => {
         const p = plugin(api, opts, dirname);
         if (p.visitor.AssignmentExpression) throw new Error("reference: unexpected AssignmentExpression visitor in the plugin");
-        const visitor = {...p.visitor, AssignmentExpression: {exit(path) {
+        if (p.visitor.VariableDeclaration) throw new Error("reference: unexpected VariableDeclaration visitor in the plugin");
+        const visitor = {...p.visitor, VariableDeclaration: {exit(path) {
+            const {parentPath, node} = path;
+            if ((parentPath.isForInStatement() || parentPath.isForOfStatement()) && path.key === "left") return;
+            if (parentPath.isForStatement() && path.key === "init") {
+                if (!node.declarations.every((d) => t.isIdentifier(d.id, {name: "location"}))) return;
+                const parts = splitLocationDecl(path, runtimeName);
+                if (!parts) return;
+                const exprs = parts.map((s) => s.expression);
+                if (exprs.length === 0) parentPath.node.init = null;
+                else become(node, exprs.length === 1 ? exprs[0] : t.sequenceExpression(exprs));
+                return;
+            }
+            const parts = splitLocationDecl(path, runtimeName);
+            if (!parts) return;
+            if (Array.isArray(path.container)) {
+                path.container.splice(path.key, 1, ...parts);
+            } else {
+                become(node, t.blockStatement(parts));
+            }
+        }}, AssignmentExpression: {exit(path) {
             if (!isLocationAssign(path)) return;
             const {node} = path;
             const value = node.right;
             delete node.operator;
             delete node.left;
             delete node.right;
-            Object.assign(node, t.callExpression(t.memberExpression(t.identifier(runtimeName), t.identifier("assignLocation")), [value]));
+            Object.assign(node, locationCall(runtimeName, value));
         }}};
         return {...p, visitor};
     };
@@ -408,11 +478,19 @@ function forInning(plugin, runtimeName, assignLocation) {
             const value = rt("forInKey", [t.cloneNode(obj), t.cloneNode(key)]);
             const prologue = [];
             let left;
+            const left0 = node.left;
+            if (assignLocation && t.isVariableDeclaration(left0) && left0.kind === "var" &&
+                t.isIdentifier(left0.declarations[0].id, {name: "location"}) && isGlobalLocation(path.scope)) {
+                // `for (var location in o)`: the head declares nothing new.
+                const [d] = left0.declarations;
+                if (d.init) prologue.push(t.expressionStatement(rt("assignLocation", [d.init])));
+                node.left = d.id;
+            }
             if (t.isVariableDeclaration(node.left)) {
                 const [d] = node.left.declarations;
                 if (d.init) prologue.push(t.variableDeclaration(node.left.kind, [t.variableDeclarator(t.cloneNode(d.id), d.init)]));
                 left = t.variableDeclaration(node.left.kind, [t.variableDeclarator(d.id, value)]);
-            } else if (assignLocation && t.isIdentifier(node.left, {name: "location"}) && !path.scope.getBinding("location")) {
+            } else if (assignLocation && t.isIdentifier(node.left, {name: "location"}) && isGlobalLocation(path.scope)) {
                 left = t.expressionStatement(rt("assignLocation", [value]));
             } else {
                 left = t.expressionStatement(t.assignmentExpression("=", node.left, value));

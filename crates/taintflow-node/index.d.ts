@@ -40,7 +40,8 @@ export interface TransformOptions {
   strictContext?: boolean;
   /**
    * An assignment to the global `location` (`location = v`, also compound,
-   * `location` not bound in scope) becomes
+   * `location` not bound in scope; in a classic script a top-level
+   * `var location` is the global, `var location = v` included) becomes
    * `<runtimeName>.assignLocation(v)`, which assigns and returns `v`.
    * Default false.
    */

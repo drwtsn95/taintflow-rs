@@ -54,6 +54,10 @@ const SLOPPY_ONLY: &[&str] = &[
     "function f(eval) {}",
     "var arguments;",
     "try {} catch (eval) {}",
+    "var {eval} = o;",
+    "let {arguments = 1} = o;",
+    "try {} catch ({eval}) {}",
+    "function f({arguments}) {}",
     "if (x) function f() {}",
     "label: function f() {}",
 ];

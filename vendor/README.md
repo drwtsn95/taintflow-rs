@@ -114,6 +114,13 @@ Each is covered by cases of `crates/taintflow/tests/fixtures/parser_conformance.
   names: arrow functions, methods (object and class, constructors too) and functions
   with a non-simple parameter list (`function f(a, [a]) {}`, `function f(a, a = 1) {}`).
   A sloppy function with a simple list (`function f(a, a) {}`) stays valid.
+- `eval` and `arguments` as a shorthand binding of an object pattern in strict code
+  (`var {eval} = o`, `catch ({arguments = 1})`, `function f({eval}) {}`).
+- A function or arrow that is strict only through its body's own `"use strict"`:
+  its name and parameters were read as sloppy code, so `function eval() { "use strict" }`,
+  `function f(eval) { "use strict" }`, `(arguments) => { "use strict" }` and the
+  reserved words of strict code there (`function f(package) { "use strict" }`) were
+  accepted; they are reported once the body is parsed.
 
 ### Re-applying on an swc upgrade
 

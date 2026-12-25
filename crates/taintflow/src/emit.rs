@@ -21,6 +21,7 @@ pub(crate) fn emit(
     cm: &Lrc<SourceMap>,
     program: &mut Program,
     opts: &Options,
+    limit: Limit,
 ) -> Result<crate::Output, Error> {
     // The hashbang must stay the very first line, before the marker and
     // `try {`, so it is printed here rather than by the emitter.
@@ -31,8 +32,21 @@ pub(crate) fn emit(
     // Pure-flagged spans (`PURE_SP`) would print `/*#__PURE__*/` even
     // without a comments store.
     stage("strip_pure", || program.visit_mut_with(&mut StripPure));
+    let (open, close) = if opts.wrap_try_catch { (TRY_OPEN, TRY_CLOSE) } else { ("", "") };
+    let prefix = format!("{open}/*{MARKER}*/");
+    let hashbang = shebang.map(|s| format!("#!{s}\n")).unwrap_or_default();
+    // What the emitter may write: the total limit minus the fixed parts,
+    // and the body limit.
+    let fixed = hashbang.len() + prefix.len() + close.len();
+    let by_total = match limit.total {
+        Some(l) => l.checked_sub(fixed).ok_or_else(|| limit.exceeded(false))?,
+        None => usize::MAX,
+    };
+    let by_body = limit.body.unwrap_or(usize::MAX);
+    let budget = by_total.min(by_body);
     let mut buf = vec![];
     let mut mappings: Vec<(BytePos, LineCol)> = vec![];
+    let mut over = false;
     {
         let srcmap = opts.source_map.then_some(&mut mappings);
         let mut emitter = Emitter {
@@ -43,15 +57,16 @@ pub(crate) fn emit(
                 .with_ascii_only(false),
             cm: cm.clone(),
             comments: None,
-            wr: JsWriter::new(cm.clone(), "\n", &mut buf, srcmap),
+            wr: JsWriter::new(cm.clone(), "\n", Bounded { buf: &mut buf, budget, over: &mut over }, srcmap),
         };
-        stage("codegen", || emitter.emit_program(&*program)).map_err(|e| Error::Internal(format!("codegen: {e}")))?;
+        let r = stage("codegen", || emitter.emit_program(&*program));
+        if over {
+            return Err(limit.exceeded(by_body < by_total));
+        }
+        r.map_err(|e| Error::Internal(format!("codegen: {e}")))?;
     }
     let code = String::from_utf8(buf).map_err(|e| Error::Internal(format!("codegen: {e}")))?;
 
-    let (open, close) = if opts.wrap_try_catch { (TRY_OPEN, TRY_CLOSE) } else { ("", "") };
-    let prefix = format!("{open}/*{MARKER}*/");
-    let hashbang = shebang.map(|s| format!("#!{s}\n")).unwrap_or_default();
     let code = format!("{hashbang}{prefix}{code}{close}");
     // The hashbang line moves every line down by one; the prefix precedes the
     // first line of the program (UTF-16 columns; it is ASCII).
@@ -72,6 +87,52 @@ pub(crate) fn emit(
         None
     };
     Ok(crate::Output { code, map })
+}
+
+/// Output limits: of the whole code, and of the generated program alone
+/// (the code without hashbang, marker and wrapper).
+pub(crate) struct Limit {
+    pub(crate) total: Option<usize>,
+    pub(crate) body: Option<usize>,
+}
+
+impl Limit {
+    fn exceeded(&self, body: bool) -> Error {
+        Error::Limit(match (body, self.total, self.body) {
+            (true, _, Some(b)) => format!("generated code exceeds {b} bytes (output ratio limit)"),
+            (_, Some(t), _) => format!("output exceeds {t} bytes"),
+            _ => "output limit".into(),
+        })
+    }
+}
+
+/// The emitter's output buffer: a write that would take it past `budget`
+/// bytes fails (and sets `over`), which aborts code generation.
+struct Bounded<'a> {
+    buf: &'a mut Vec<u8>,
+    budget: usize,
+    over: &'a mut bool,
+}
+
+impl std::io::Write for Bounded<'_> {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > self.budget - self.buf.len() {
+            *self.over = true;
+            return Err(std::io::Error::other("output limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.write(data).map(|_| ())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Replaces pure-flagged spans with `DUMMY_SP` (real spans are untouched,

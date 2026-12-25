@@ -55,3 +55,23 @@ fn run_bytes(args: &[&str], stdin: &[u8]) -> (i32, String, String) {
     assert!(out.is_empty());
     assert!(err.contains("input nesting too deep"), "{err}");
 }
+
+/// Output limits: over the limit is an error (exit 1), at the limit not.
+#[test] fn output_limit() {
+    let (c, full, _) = run(&["-"], "a.b\n");
+    assert_eq!(c, 0);
+    let n = full.len().to_string();
+    let (c, out, _) = run(&["--max-output-bytes", &n, "-"], "a.b\n");
+    assert_eq!((c, out), (0, full.clone()));
+    let less = (full.len() - 1).to_string();
+    let (c, out, err) = run(&["--max-output-bytes", &less, "-"], "a.b\n");
+    assert_eq!(c, 1);
+    assert!(out.is_empty());
+    assert!(err.contains("limit exceeded: output exceeds"), "{err}");
+    let (c, _, err) = run(&["--max-output-ratio", "1", "-"], "a.b\n");
+    assert_eq!(c, 1);
+    assert!(err.contains("limit exceeded"), "{err}");
+    let (c, _, err) = run(&["--max-output-ratio", "nan", "-"], "a.b\n");
+    assert_eq!(c, 1);
+    assert!(err.contains("invalid ratio"), "{err}");
+}

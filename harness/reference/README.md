@@ -95,4 +95,9 @@ reading of the specification.
   place, so nothing generated is visited. `lib/es5check.js` accepts these two `const`s
   in ES5 output.
 
+`conformance.test.js` checks the accept/reject verdicts of the parser conformance
+fixture (`crates/taintflow/tests/fixtures/parser_conformance.json`, which the Rust test
+`parser_conformance` runs through `transform`) against V8 (`vm.Script`,
+`vm.SourceTextModule`) and Babel's parser.
+
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

@@ -287,7 +287,11 @@ impl<I: Tokens> Parser<I> {
             let decl = if should_include_in {
                 with_grammar_context!(self, [+In, ?Yield, ?Await], |p| p.parse_var_declarator(for_loop, kind))
             } else {
-                self.parse_var_declarator(for_loop, kind)
+                // taintflow patch: `for (var x = 1 in o)`: the initializer of
+                // a `var` in a `for` head never includes `in`, also where the
+                // `for` statement itself is in an `[+In]` context (a function
+                // body).
+                with_grammar_context!(self, [~In, ?Yield, ?Await], |p| p.parse_var_declarator(for_loop, kind))
             }?;
 
             decls.push(decl);
@@ -413,7 +417,13 @@ impl<I: Tokens> Parser<I> {
                         self.emit_err(d.name.span(), SyntaxError::TooManyVarInForInHead);
                     }
                 } else {
-                    if (self.ctx().contains(Context::Strict) || self.input().is(Token::Of))
+                    // taintflow patch: the Annex B initializer is allowed for a
+                    // `var` binding identifier only (B.3.5), not a pattern or
+                    // `let`/`const`.
+                    if (self.ctx().contains(Context::Strict)
+                        || self.input().is(Token::Of)
+                        || decl.kind != VarDeclKind::Var
+                        || !matches!(decl.decls[0].name, Pat::Ident(..)))
                         && decl.decls[0].init.is_some()
                     {
                         self.emit_err(

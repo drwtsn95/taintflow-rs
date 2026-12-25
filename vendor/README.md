@@ -83,6 +83,18 @@ identifier (`delete (x)`). Sloppy code parses as before. A strict function with
 duplicate parameters is refused also when only its body's directive makes it strict
 (`function f(a, a) { "use strict" }`).
 
+**Conformance fixes**, where upstream accepts or refuses differently from engines.
+Each is covered by cases of `crates/taintflow/tests/fixtures/parser_conformance.json`
+(the verdicts of V8 and Babel 7.29, which agree on all of them; the harness test
+`reference/conformance.test.js` checks the fixture against both):
+
+- `for (var k = 1 in o)` (Annex B.3.5, sloppy code) in a function body. The
+  initializer of a `var` in a `for` head inherited the `[+In]` context of the
+  statement, which every function body has, so `1 in o` was read as the initializer
+  and the head failed; it is now parsed `[~In]` everywhere, as the grammar says (which
+  also refuses `for (var k = 1 in o;;)` there). The initializer is refused for a
+  pattern (`for (var [a] = 1 in o)`), as for `let`/`const` and in strict code.
+
 ### Re-applying on an swc upgrade
 
 As for `swc_ecma_transforms_base` above: copy the new `swc_ecma_parser` from

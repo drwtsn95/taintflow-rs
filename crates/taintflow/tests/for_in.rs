@@ -106,6 +106,17 @@ fn names_and_source_types() {
     assert!(out.starts_with(&format!("{M}\"use strict\";{{const _tfForInObject=o;")), "{out}");
 }
 
+/// `for (var k = init in o)` (Annex B) parses in a function body as at the
+/// top level, and is rewritten the same way there.
+#[test]
+fn annex_b_initializer_in_a_function_body() {
+    let top = run("for (var k = g() in o) f(k);");
+    let body = top.strip_prefix(M).unwrap();
+    assert_eq!(run("function h() { for (var k = g() in o) f(k); }"), format!("{M}function h(){{{body}}}"));
+    let out = run("var h = () => { l: for (var k = 1 in o); };");
+    assert!(out.contains("{var k=1;const _tfForInObject=o;l:for(const _tfForInKey"), "{out}");
+}
+
 /// The generated `for` keeps the span of the loop: the map points at it.
 #[test]
 fn source_map_points_to_the_loop() {

@@ -1,6 +1,6 @@
 diff -ruN a/src/error.rs b/src/error.rs
---- a/src/error.rs	2026-12-24 22:10:11.000349504 +0000
-+++ b/src/error.rs	2026-12-24 22:10:11.011306370 +0000
+--- a/src/error.rs	2026-12-25 02:16:17.861365325 +0000
++++ b/src/error.rs	2026-12-25 02:16:17.878568696 +0000
 @@ -68,6 +68,8 @@
      SetterReturnType,
  
@@ -38,8 +38,8 @@ diff -ruN a/src/error.rs b/src/error.rs
                  format!("'{modifier}' modifier cannot be used with a private identifier").into()
              }
 diff -ruN a/src/lexer/mod.rs b/src/lexer/mod.rs
---- a/src/lexer/mod.rs	2026-12-24 22:10:11.001417467 +0000
-+++ b/src/lexer/mod.rs	2026-12-24 22:10:11.012322158 +0000
+--- a/src/lexer/mod.rs	2026-12-25 02:16:17.863201811 +0000
++++ b/src/lexer/mod.rs	2026-12-25 02:16:17.879403942 +0000
 @@ -1785,6 +1785,12 @@
  
                  return Ok(CodePoint::from_u32(value as u32));
@@ -54,8 +54,8 @@ diff -ruN a/src/lexer/mod.rs b/src/lexer/mod.rs
          };
  
 diff -ruN a/src/parser/class_and_fn.rs b/src/parser/class_and_fn.rs
---- a/src/parser/class_and_fn.rs	2026-12-24 22:10:11.002708658 +0000
-+++ b/src/parser/class_and_fn.rs	2026-12-24 22:10:11.019813150 +0000
+--- a/src/parser/class_and_fn.rs	2026-12-25 02:16:17.867088209 +0000
++++ b/src/parser/class_and_fn.rs	2026-12-25 02:16:17.880572987 +0000
 @@ -13,7 +13,7 @@
          util::{is_ts_ambient_initializer, IsInvalidClassName, IsSimpleParameterList},
          BoundaryContext, FunctionKind, StatementContext, SyntaxContext, TypeContext,
@@ -120,8 +120,8 @@ diff -ruN a/src/parser/class_and_fn.rs b/src/parser/class_and_fn.rs
      block
          .stmts
 diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
---- a/src/parser/expr.rs	2026-12-24 22:10:11.003262169 +0000
-+++ b/src/parser/expr.rs	2026-12-24 22:10:11.013787919 +0000
+--- a/src/parser/expr.rs	2026-12-25 02:16:17.868069428 +0000
++++ b/src/parser/expr.rs	2026-12-25 02:16:17.880857779 +0000
 @@ -153,7 +153,12 @@
          all(debug_assertions, feature = "tracing-spans"),
          tracing::instrument(level = "debug", skip_all)
@@ -264,8 +264,8 @@ diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
  
      /// Returns `(left, Some(next_prec))` or `(expr, None)`.
 diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
---- a/src/parser/mod.rs	2026-12-24 22:10:11.004215993 +0000
-+++ b/src/parser/mod.rs	2026-12-24 22:10:11.014556041 +0000
+--- a/src/parser/mod.rs	2026-12-25 02:16:17.871077013 +0000
++++ b/src/parser/mod.rs	2026-12-25 02:16:17.881688005 +0000
 @@ -161,9 +161,66 @@
      program_parse_mode: ProgramParseMode,
      #[cfg(feature = "flow")]
@@ -344,8 +344,8 @@ diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
  
          // consume EOF
 diff -ruN a/src/parser/pat.rs b/src/parser/pat.rs
---- a/src/parser/pat.rs	2026-12-24 22:10:11.004775615 +0000
-+++ b/src/parser/pat.rs	2026-12-24 22:10:11.014956584 +0000
+--- a/src/parser/pat.rs	2026-12-25 02:16:17.871854012 +0000
++++ b/src/parser/pat.rs	2026-12-25 02:16:17.882103559 +0000
 @@ -368,6 +368,10 @@
                              match prop {
                                  PropOrSpread::Prop(prop) => match *prop {
@@ -390,9 +390,37 @@ diff -ruN a/src/parser/pat.rs b/src/parser/pat.rs
          Ok(params)
      }
 diff -ruN a/src/parser/stmt.rs b/src/parser/stmt.rs
---- a/src/parser/stmt.rs	2026-12-24 22:10:11.005522534 +0000
-+++ b/src/parser/stmt.rs	2026-12-24 22:10:11.015309282 +0000
-@@ -748,14 +748,16 @@
+--- a/src/parser/stmt.rs	2026-12-25 02:16:17.872347302 +0000
++++ b/src/parser/stmt.rs	2026-12-25 02:16:17.882488962 +0000
+@@ -287,7 +287,11 @@
+             let decl = if should_include_in {
+                 with_grammar_context!(self, [+In, ?Yield, ?Await], |p| p.parse_var_declarator(for_loop, kind))
+             } else {
+-                self.parse_var_declarator(for_loop, kind)
++                // taintflow patch: `for (var x = 1 in o)`: the initializer of
++                // a `var` in a `for` head never includes `in`, also where the
++                // `for` statement itself is in an `[+In]` context (a function
++                // body).
++                with_grammar_context!(self, [~In, ?Yield, ?Await], |p| p.parse_var_declarator(for_loop, kind))
+             }?;
+ 
+             decls.push(decl);
+@@ -413,7 +417,13 @@
+                         self.emit_err(d.name.span(), SyntaxError::TooManyVarInForInHead);
+                     }
+                 } else {
+-                    if (self.ctx().contains(Context::Strict) || self.input().is(Token::Of))
++                    // taintflow patch: the Annex B initializer is allowed for a
++                    // `var` binding identifier only (B.3.5), not a pattern or
++                    // `let`/`const`.
++                    if (self.ctx().contains(Context::Strict)
++                        || self.input().is(Token::Of)
++                        || decl.kind != VarDeclKind::Var
++                        || !matches!(decl.decls[0].name, Pat::Ident(..)))
+                         && decl.decls[0].init.is_some()
+                     {
+                         self.emit_err(
+@@ -748,14 +758,16 @@
          } else {
              let mut cur = None;
  
@@ -414,7 +442,7 @@ diff -ruN a/src/parser/stmt.rs b/src/parser/stmt.rs
                          StatementContext::IgnoreElseClause,
                          |p| {
                              p.do_outside_of_boundary_context(
-@@ -764,25 +766,25 @@
+@@ -764,25 +776,25 @@
                              )
                          },
                      )?;
@@ -444,7 +472,7 @@ diff -ruN a/src/parser/stmt.rs b/src/parser/stmt.rs
  
              match cur {
                  Some(mut cur) => {
-@@ -1933,6 +1935,16 @@
+@@ -1933,6 +1945,16 @@
          &mut self,
          grammar: StatementGrammar,
          handle_import_export: impl Fn(&mut Self, Vec<Decorator>) -> PResult<Type>,

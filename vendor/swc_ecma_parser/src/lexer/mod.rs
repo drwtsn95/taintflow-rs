@@ -1786,8 +1786,12 @@ impl<'a> Lexer<'a> {
                 return Ok(CodePoint::from_u32(value as u32));
             }
             // taintflow patch: `\8` and `\9` (NonOctalDecimalEscapeSequence)
-            // are not allowed in strict code.
-            '8' | '9' if !in_template => {
+            // are not allowed in strict code, nor in a template (where a
+            // tagged template has an undefined cooked value instead).
+            '8' | '9' => {
+                if in_template {
+                    self.error(start, SyntaxError::LegacyOctal)?
+                }
                 self.emit_strict_mode_error(start, SyntaxError::LegacyOctal);
                 c
             }

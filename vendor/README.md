@@ -94,6 +94,9 @@ Each is covered by cases of `crates/taintflow/tests/fixtures/parser_conformance.
   and the head failed; it is now parsed `[~In]` everywhere, as the grammar says (which
   also refuses `for (var k = 1 in o;;)` there). The initializer is refused for a
   pattern (`for (var [a] = 1 in o)`), as for `let`/`const` and in strict code.
+- `\8` and `\9` in a template: refused in an untagged template, sloppy code too; in a
+  tagged one the cooked string is undefined (as for `\01` or `\xg`), where upstream
+  accepted both and cooked them as `8` and `9`.
 
 ### Re-applying on an swc upgrade
 

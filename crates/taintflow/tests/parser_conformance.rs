@@ -49,3 +49,15 @@ fn accepts_what_v8_and_babel_accept() {
     }
     assert!(wrong.is_empty(), "{} mismatches:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// A tagged template with `\8` or `\9` has an undefined cooked string (as for
+/// any other invalid escape) and keeps its raw string.
+#[test]
+fn tagged_template_with_8_or_9_is_cooked_undefined() {
+    for (src, raw) in [("f`\\8`;", r#"["\\8"]"#), ("f`a${x}\\9`;", r#"["a","\\9"]"#)] {
+        let code = transform(src, &Options::new(SourceType::Script, "c.js")).unwrap().code;
+        let cooked_undefined = r#"operator:"void",argument:()=>new taintflow.RValue(0)}).value"#;
+        assert!(code.contains(cooked_undefined), "{src}: {code}");
+        assert!(code.contains(&format!("new taintflow.RValue({raw})")), "{src}: {code}");
+    }
+}

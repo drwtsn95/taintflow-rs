@@ -329,3 +329,119 @@ test('class method named like an outer binding it references', () => {
     assert.equal(runIdentity(out.code, sourceType), original, sourceType);
   }
 });
+
+// Runs `code` in a fresh vm context (a sloppy or strict script, or a module)
+// with the identity runtime. Returns what it prints and the global properties
+// it added, each with whether it already existed when the code started to run
+// (a top-level declaration of a script does, an assignment to an undeclared
+// name does not).
+function runVm(code, kind) {
+  const cp = require('node:child_process');
+  const path = require('node:path');
+  const runtime = path.join(__dirname, 'fixtures', 'identity-runtime.js');
+  const driver = `
+    const vm = require('node:vm'), fs = require('node:fs');
+    const out = [];
+    let declared = null;
+    const ctx = vm.createContext({ print: (s) => out.push(String(s)), snap: () => { declared = new Set(Object.getOwnPropertyNames(g())); } });
+    const g = () => vm.runInContext('globalThis', ctx);
+    // In strict code the runtime's member assignments are strict too (a
+    // non-writable property throws).
+    vm.runInContext(${JSON.stringify(kind === 'sloppy' ? '' : '"use strict";')} + fs.readFileSync(${JSON.stringify(runtime)}, 'utf8'), ctx);
+    const before = new Set(Object.getOwnPropertyNames(g()));
+    // \`snap()\` right after the directive prologue.
+    const code = fs.readFileSync(0, 'utf8').replace(/^(\\/\\*[^*]*\\*\\/)?("use strict";)?/, (m) => m + 'snap();');
+    const done = () => {
+      const added = Object.getOwnPropertyNames(g()).filter((n) => !before.has(n))
+        .map((n) => [n, !!declared && declared.has(n)]);
+      process.stdout.write(JSON.stringify({ out, added }));
+    };
+    (async () => {
+      try {
+        if (${JSON.stringify(kind)} === 'module') {
+          const m = new vm.SourceTextModule(code, { context: ctx });
+          await m.link(() => { throw new Error('no imports'); });
+          await m.evaluate();
+        } else {
+          vm.runInContext(code, ctx);
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      } catch (e) { out.push('THROW ' + e.constructor.name); }
+      done();
+    })();`;
+  const r = cp.spawnSync(process.execPath, ['--experimental-vm-modules', '--no-warnings', '-e', driver], { input: code, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+// A for-in/for-of whose head is a member expression is ES5 already and must
+// stay as it is: no temporary (an undeclared one would be an implicit global
+// in a sloppy script and a ReferenceError in strict code, and would make a
+// user binding of the same name get renamed). A destructuring head gets a
+// declared temporary. Getters, setters and the member's object and key are
+// evaluated once per iteration, as in the original.
+test('for-in and for-of with a member or pattern head', () => {
+  const members = `
+    var log = [], n = 0;
+    var o = { get x() { log.push('get'); return this._x; }, set x(v) { log.push('set:' + v); this._x = v; } };
+    var obj = { a: 1, b: 2 }, arr = ['p', 'q'];
+    function tgt() { log.push('tgt' + (++n)); return o; }
+    function key() { log.push('key'); return 'x'; }
+    for (o.x in obj) log.push('body:' + o._x);
+    for (tgt().x in obj);
+    for (tgt()[key()] in obj);
+    for ((o.x) in obj);
+    for (o.x of arr) log.push(o._x);
+    for (tgt()[key()] of arr);
+    l1: for (o.x in obj) { for (o.w in obj) { if (o.w === 'a') continue l1; log.push('inner'); } log.push('never'); }
+    l2: for (o.x of arr) { if (o._x === 'q') break l2; log.push('l2:' + o._x); }
+    function fi() { var r = []; for (this.x in obj) r.push(this.x); return r.join(); }
+    function fo() { var r = []; for (this.x of arr) r.push(this.x); return r.join(); }
+    log.push(fi.call({}), fo.call({}));
+    function* g() { for (o.x in obj) yield o._x; for (o.x of arr) yield o._x; }
+    var it = g(), s; while (!(s = it.next()).done) log.push('gen:' + s.value);
+    async function h() { var r = []; for (o.x in obj) r.push(await o._x); for (tgt().x of arr) r.push(await o._x); return r.join(); }
+    var ro = Object.defineProperty({}, 'x', { value: 0, writable: false });
+    try { for (ro.x in obj) log.push('ro:' + ro.x); } catch (e) { log.push(e.constructor.name); }
+    try { for (ro.x of arr) log.push('ro:' + ro.x); } catch (e) { log.push(e.constructor.name); }
+    var ref = 'user', _ref = 'user2';
+    function inner() { var ref = 'in'; for (o.x in obj); return ref; }
+    log.push(ref, _ref, inner());
+    print(log.join('|'));
+    h().then((v) => print('async:' + v));`;
+  const patterns = `
+    var log = [], a = {}, c = {}, d = 'k', o = {}, obj = { ab: 1, cd: 2 };
+    var p = { set v(x) { log.push('set:' + x); } };
+    for ([a.b, c[d]] of [[1, 2], [3, 4]]) log.push(a.b + ',' + c.k);
+    for ({ length: o.y } in obj) log.push(o.y);
+    for ([o.z, p.v] in obj) log.push(o.z);
+    function fp() { var ref = 'in', r = []; for ([this.m] in obj) r.push(this.m); for ({ 1: this.m } in obj) r.push(this.m); return r.join() + ref; }
+    log.push(fp.call({}));
+    function* g() { for ([a.b] in obj) yield a.b; for ({ 0: a.c } in obj) yield a.c; }
+    var it = g(), s; while (!(s = it.next()).done) log.push('gen:' + s.value);
+    l: for ([o.z] in obj) { for ({ 0: o.w } in obj) continue l; }
+    log.push(o.z, o.w);
+    var ref = 'user';
+    log.push(ref);
+    print(log.join('|'));`;
+  for (const [name, body] of [['members', members], ['patterns', patterns]]) {
+    for (const kind of ['sloppy', 'strict', 'module']) {
+      const src = (kind === 'strict' ? '"use strict";' : '') + body;
+      const sourceType = kind === 'module' ? 'module' : 'script';
+      const original = runVm(src, kind);
+      assert.equal(original.out.length, name === 'members' ? 2 : 1, `${name} ${kind}: ${original.out}`);
+      assert.ok(!original.out.some((l) => l.startsWith('THROW')), `${name} ${kind}: ${original.out}`);
+      const out = transform(src, { sourceType, filename: 'u.js', sourceMap: false });
+      const lowered = runVm(out.code, kind);
+      assert.deepEqual(lowered.out, original.out, `${name} ${kind}\n${out.code}`);
+      const orig = new Set(original.added.map(([n]) => n));
+      const extra = lowered.added.filter(([n]) => !orig.has(n));
+      // Nothing assigned to an undeclared name (a module declares no globals).
+      assert.deepEqual(extra.filter(([, decl]) => !decl || kind === 'module'), [], `${name} ${kind}`);
+      // The user's `ref` keeps its name; no temporary named like it.
+      if (kind !== 'module') assert.ok(lowered.added.some(([n]) => n === 'ref'), `${name} ${kind}`);
+      const refs = extra.map(([n]) => n).filter((n) => /ref/i.test(n));
+      if (name === 'members' || kind === 'module') assert.deepEqual(refs, [], `${name} ${kind}`);
+    }
+  }
+});

@@ -281,3 +281,40 @@ fn generated_binding_does_not_capture_user_global() {
     assert!(o.code.contains("var _this1=this"), "{}", o.code);
     assert!(o.code.contains("return[_this1,_this]"), "{}", o.code);
 }
+
+#[test]
+fn for_in_member_head_is_kept() {
+    // `for (o.x in obj)` is ES5: it stays a member head, with no temporary
+    // (an undeclared one would be an implicit global, or a ReferenceError in
+    // strict code), and the user's own `ref` keeps its name.
+    let head = r#"for(taintflow.intercept({type:"MemberExpression",object:()=>new taintflow.Identifier(()=>o),property:()=>new taintflow.RValue("x")}).value in obj)"#;
+    for src in [
+        "var ref=1; for (o.x in obj) f(ref);",
+        "\"use strict\"; var ref=1; for (o.x in obj) f(ref);",
+        "var ref=1; for ((o.x) in obj) f(ref);",
+        "var ref=1; function g(){ l: for (o.x in obj) { if (ref) continue l; } }",
+    ] {
+        let o = es5(src);
+        assert!(o.code.contains(head), "{}", o.code);
+        assert!(o.code.contains("var ref=1;"), "{}", o.code);
+        assert!(!o.code.contains("ref1") && !o.code.contains("_$ref"), "{}", o.code);
+    }
+    let o = es5m("export var ref=1; for (o[k] in obj) f(ref);");
+    assert!(o.code.contains("var ref=1;"), "{}", o.code);
+    assert!(o.code.contains(").value in obj)"), "{}", o.code);
+    assert!(!o.code.contains("ref1"), "{}", o.code);
+    // for-of lowering assigns the member each iteration, also without a temporary.
+    let o = es5("var ref=1; function g(){ for (this.x of arr) f(ref); }");
+    assert!(o.code.contains("var ref=1;") && !o.code.contains("ref1"), "{}", o.code);
+}
+
+#[test]
+fn for_in_pattern_head_declares_its_temporary() {
+    // `for ({x: o.y} in obj)` → `for (var ref in obj) { ({x: o.y} = ref); … }`.
+    let o = es5("for ({x: o.y} in obj) f();");
+    assert!(o.code.contains("for(var ref1 in obj){"), "{}", o.code);
+    assert!(o.code.contains("var ref;"), "{}", o.code);
+    let o = es5("var ref=1; function g(){ for ([a.b, c[d]] in obj) f(ref); }");
+    assert!(o.code.contains("var ref=1;"), "{}", o.code);
+    assert!(o.code.contains("for(var ref2 in obj){"), "{}", o.code);
+}

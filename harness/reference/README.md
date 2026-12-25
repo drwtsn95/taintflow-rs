@@ -139,7 +139,7 @@ fixture (`crates/taintflow/tests/fixtures/parser_conformance.json`, which the Ru
 `vm.SourceTextModule`) and Babel's parser.
 
 - `lowering` (`{exclude: [names]}`; default: absent, full lowering). Implemented names:
-  `block-scoping`, `function-name` (another name throws).
+  `block-scoping`, `function-name`, `reserved-words` (another name throws).
   - preset-env's own `exclude` option, with `transform-<name>`.
   - With `block-scoping`: `generator-body-scoping.js`, a plugin run together with
     preset-env (plugins come before presets in the same traversal), applies
@@ -158,5 +158,11 @@ fixture (`crates/taintflow/tests/fixtures/parser_conformance.json`, which the Ru
     anonymous generator function expression or generator method after a temporary
     (`var g = function* () {}` gives `g.name === "_callee"` or `_callee2`, …); the Rust
     side leaves it anonymous, so the engine infers `g`.
+  - With `reserved-words`, both sides keep every identifier. Without it they rename
+    differently (not a property of the option): Babel renames only bindings and their
+    references, but also strict-mode reserved words (`var static` becomes `_static`);
+    the Rust side renames only the ES3-only words, but also references to globals
+    (`return final` becomes `return _final`). Babel quotes object keys spelled like such
+    a word (`{"int": 1}`), the Rust side does not; the two are equivalent.
 
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

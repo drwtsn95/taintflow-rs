@@ -457,3 +457,21 @@ test("lowering.exclude function-name: functions stay anonymous, names inferred",
     // Babel's regenerator names an anonymous generator function after a temporary.
     assert.match((await runRef(M + "var r = function* () {}; console.log(r.name);", FN)).log, /^_callee\d*$/);
 });
+
+test("lowering.exclude reserved-words: ES3-only reserved words keep their names", async () => {
+    const RW = {runtimeName: "__rt", lowering: {exclude: ["reserved-words"]}};
+    const all = {runtimeName: "__rt", lowering: {exclude: ["block-scoping", "function-name", "reserved-words"]}};
+    const M = "/* taintflow:transformed */";
+    // Marked as transformed: the lowering alone.
+    const ref = (src, options) => refTransform(src, {sourceType: "script", filename: "u.js", options}).code;
+    assert.equal(ref(M + "function double() {} var int = 1; o.byte = int;", RW), M + 'function double(){}var int=1;o["byte"]=int;');
+    // With the plugin the bindings are renamed (property names are not).
+    assert.equal(ref(M + "function double() {} var int = 1; o.byte = int;", {runtimeName: "__rt"}), M + 'function _double(){}var _int=1;o["byte"]=_int;');
+    assert.deepEqual(referenceOptions(all), all);
+    // Globals the source declares are visible under their own names.
+    const src = 'var int = 1; function double(x) { var char = x; return char * 2 } let long = 3;' +
+        'console.log(new Function("return int + double(2)")(), typeof globalThis.double, eval("int"));';
+    for (const options of [RW, all]) assert.equal((await runRef(M + src, options)).log, "5 function 1");
+    // With the plugin `new Function` sees no `int`.
+    await assert.rejects(runRef(M + src, {runtimeName: "__rt"}), /int is not defined/);
+});

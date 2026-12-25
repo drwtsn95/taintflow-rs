@@ -4,7 +4,8 @@
 // The plugin in `taintflow-babel-plugin-transform-v0.0.0.tgz` takes no options. Each option
 // below is implemented here, on top of that plugin, as described next to it.
 // `pipelineFor(options)` → {pre, taintflow: <plugin>, taintflowItem(source, sourceType), parserOpts,
-// envExclude: [<preset-env plugin>], lowering: [<plugin run with preset-env>]}; the
+// envExclude: [<preset-env plugin>], lowering: [<plugin run with preset-env>],
+// helperSuffix: <string or undefined>}; the
 // item is the plugin, or `[plugin, pluginOptions]` when an option needs the source;
 // `parserOpts` are Babel's parser options for the source (`undefined`: the defaults). Options the reference does not implement
 // throw (`referenceOptions`), so that a run never compares against a reference that
@@ -14,6 +15,7 @@ const babel = require("@babel/core");
 const {sourceMarkersPlugin} = require("./source-markers.js");
 const {coercionMethodsPlugin, isCoercionCallee} = require("./coercion-methods.js");
 const {dynamicImportPlugin} = require("./dynamic-import.js");
+const {validSuffix} = require("./helper-suffix.js");
 
 const PLUGIN_DIR = path.dirname(require.resolve("@taintflow/babel-plugin-transform/package.json"));
 const DEFAULT_RUNTIME = "taintflow";
@@ -37,6 +39,7 @@ const IMPLEMENTED = new Set([
     "coercionMethods",
     "dynamicImport",
     // Post-pass options.
+    "helperSuffix",
     // Source options.
 ]);
 
@@ -87,7 +90,11 @@ function pipelineFor(options) {
     if (coercion) pre.push(coercionMethodsPlugin(runtimeName ?? DEFAULT_RUNTIME));
     // Main traversal, `CallExpression` enter (after the sub-traversals above).
     if (o.dynamicImport !== undefined) pre.push(dynamicImportPlugin(o.dynamicImport, runtimeName ?? DEFAULT_RUNTIME));
-    // Post-pass options.
+    // Post-pass options (`helper-suffix.js`).
+    const helperSuffix = o.helperSuffix ?? undefined;
+    if (helperSuffix !== undefined && !validSuffix(helperSuffix)) {
+        throw new Error(`reference: invalid helperSuffix ${JSON.stringify(helperSuffix)}`);
+    }
     // Source options.
     const plugin = taintflowPlugin(runtimeName, coercion, strict, directEval, assignLocation, forIn, classicScript);
     // The strict parts of the source, for both options that depend on them.
@@ -96,7 +103,7 @@ function pipelineFor(options) {
     // `strictContext`: the source is parsed as strict code, so what only sloppy code
     // allows is a syntax error.
     const parserOpts = strictContext ? {strictMode: true} : undefined;
-    return {pre, taintflow: plugin, taintflowItem, parserOpts, envExclude, lowering};
+    return {pre, taintflow: plugin, taintflowItem, parserOpts, envExclude, lowering, helperSuffix};
 }
 
 // ---- lowering ----

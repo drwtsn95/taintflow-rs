@@ -7,9 +7,16 @@
 const babel = require("@babel/core");
 const {pipelineFor} = require("./options.js");
 const assignmentsPlugin = require("./plugin-transform-assignments.js").default;
+const {recordTopLevel, isolatePlugins} = require("./helper-suffix.js");
+
+/** With `helperSuffix`, for a classic script: the set the source's top-level names go to. */
+function topLevelOf(p, sourceType) {
+    return p.helperSuffix !== undefined && sourceType === "script" ? new Set() : null;
+}
 
 function refTransform(source, {sourceType, filename, options}) {
     const p = pipelineFor(options);
+    const top = topLevelOf(p, sourceType);
     const es5 = babel.transformSync(source, {
         filename,
         sourceMaps: false,
@@ -19,15 +26,16 @@ function refTransform(source, {sourceType, filename, options}) {
         minified: true,
         babelrc: false,
         configFile: false,
-        plugins: [...p.pre, ...p.lowering],
+        plugins: [...(top ? [recordTopLevel(top, source.includes("eval"))] : []), ...p.pre, ...p.lowering],
         presets: [[require.resolve("@babel/preset-env"), {modules: false, ...(p.envExclude.length ? {exclude: p.envExclude} : {})}]],
         cwd: __dirname,
         code: false,
         ast: true,
     });
     if (!es5 || !es5.ast) throw new Error("AST after ES5 transpilation is null or undefined");
+    const [before, after] = top ? isolatePlugins(top, p.helperSuffix) : [];
     const result = babel.transformFromAstSync(es5.ast, undefined, {
-        plugins: [assignmentsPlugin, p.taintflowItem(source, sourceType)],
+        plugins: top ? [before, assignmentsPlugin, p.taintflowItem(source, sourceType), after] : [assignmentsPlugin, p.taintflowItem(source, sourceType)],
         filename,
         sourceMaps: true,
         sourceType,
@@ -43,8 +51,11 @@ function refTransform(source, {sourceType, filename, options}) {
 
 function refTaintOnly(source, {sourceType, options}) {
     const p = pipelineFor(options);
+    const top = topLevelOf(p, sourceType);
+    const [before, after] = top ? isolatePlugins(top, p.helperSuffix) : [];
     const result = babel.transformSync(source, {
-        plugins: [...p.pre, assignmentsPlugin, p.taintflowItem(source, sourceType)],
+        plugins: top ? [recordTopLevel(top, source.includes("eval")), ...p.pre, before, assignmentsPlugin, p.taintflowItem(source, sourceType), after]
+            : [...p.pre, assignmentsPlugin, p.taintflowItem(source, sourceType)],
         sourceType,
         ...(p.parserOpts && {parserOpts: p.parserOpts}),
         compact: true,

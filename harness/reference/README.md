@@ -165,4 +165,32 @@ fixture (`crates/taintflow/tests/fixtures/parser_conformance.json`, which the Ru
     (`return final` becomes `return _final`). Babel quotes object keys spelled like such
     a word (`{"int": 1}`), the Rust side does not; the two are equivalent.
 
+- `helperSuffix` (default: absent). `helper-suffix.js`; classic scripts only (ignored
+  for modules).
+  - A plugin run first (before the lowering plugins and preset-env, on `Program` enter)
+    records the names of the program-scope bindings of the source; if the source text
+    contains `eval`, the names of its bindings in every scope (code a direct `eval` runs
+    may name a block binding that lowering hoists to the program scope: it keeps its
+    name, as on the Rust side).
+  - In the instrumentation traversal, a plugin run before the assignment transform (on
+    `Program` enter, on the lowered program) renames every program-scope binding whose
+    name was not recorded, at its declaration and every identifier that resolves to it
+    (as `scope.rename` would, in one traversal for all), to `<name><suffix>`, or
+    `<name><n><suffix>` (n = 2, 3, …) if an identifier of the program already has that
+    name or it is a reserved word. A plugin run after the taintflow plugin (on `Program`
+    exit) renames the assignment transform's program-level temporaries (`_a`, …) the same
+    way, as the Rust side does with its `_t<n>`; they are uids, unique in the program, so
+    a walk of the AST by name is enough (no scope analysis of the much larger
+    instrumented program).
+  - A program-level `let`/`const` whose declarators are all identifiers renamed this
+    way becomes `var` (decided by "was renamed", not by the name's ending).
+  - The suffix must be a non-empty string of identifier-part characters
+    (`t.isValidIdentifier("a" + suffix)`), as on the Rust side.
+  - Corpus runs: with the option, robustness also checks each classic script's Rust
+    output with `lib/isolation.js` (every top-level binding not in the source has the
+    suffix, no top-level `let`/`const` of such bindings only, no source top-level name
+    lost, and no name that only the renaming could have left undeclared). Contract runs
+    compare after normalisation, where suffixed names are temporaries like any other
+    name absent from the input.
+
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

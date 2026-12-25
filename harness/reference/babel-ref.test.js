@@ -475,3 +475,70 @@ test("lowering.exclude reserved-words: ES3-only reserved words keep their names"
     // With the plugin `new Function` sees no `int`.
     await assert.rejects(runRef(M + src, {runtimeName: "__rt"}), /int is not defined/);
 });
+
+// ---- helperSuffix ----
+const {topLevelNames, isolationCheck} = require("../lib/isolation.js");
+const topNames = (code) => [...topLevelNames(acorn.parse(code, {ecmaVersion: "latest"}))].map(([n, k]) => `${[...k].join("+")} ${n}`);
+
+test("helperSuffix: the vectors of the option", () => {
+    const o = {runtimeName: "__rt", helperSuffix: "$sfx"};
+    const ref = (src, options = o) => refTransform(src, {sourceType: "script", filename: "u.js", options}).code;
+    const v1 = ref("var {a, ...rest} = o; function q({b, ...c}) { return c } var t = String.raw`x`;");
+    assert.deepEqual(topNames(v1).sort(), ["function _objectWithoutProperties$sfx", "function _objectWithoutPropertiesLoose$sfx",
+        "function _taggedTemplateLiteral$sfx", "function q", "var _excluded$sfx", "var _o$sfx", "var _templateObject$sfx",
+        "var a", "var rest", "var t"]);
+    assert.ok(v1.includes('var _excluded$sfx=["b"]'), v1);
+    const v2 = ref("const _excluded = 1; function f({k, ...r}) { return r }", {...o, lowering: {exclude: ["block-scoping"]}});
+    assert.ok(v2.includes("const _excluded=1;") && v2.includes('var _excluded2$sfx=["k"]'), v2);
+    // `_t<n>`-like temporaries of the assignment transform are suffixed too.
+    const v3 = refTaintOnly("var f = function () { return this }; a.b += 1;", {...S, options: o}).code;
+    assert.ok(v3.startsWith("/* taintflow:transformed */var _a$sfx;") && v3.includes("_a$sfx=a"), v3);
+    // Modules: ignored.
+    const m = "class A {} export {A};";
+    assert.equal(refTransform(m, {sourceType: "module", filename: "u.js", options: o}).code,
+        refTransform(m, {sourceType: "module", filename: "u.js", options: {runtimeName: "__rt"}}).code);
+    for (const s of ["", "a-b", 1, "$h.1"]) assert.throws(() => ref("a", {helperSuffix: s}), /invalid helperSuffix/);
+    assert.deepEqual(referenceOptions(o), o);
+});
+
+test("helperSuffix: two scripts and the same script twice in one context", () => {
+    const M = "/* taintflow:transformed */";
+    const all = {runtimeName: "__rt", lowering: {exclude: ["block-scoping", "function-name", "reserved-words"]}};
+    const out = (src, helperSuffix) => refTransform(M + src, {sourceType: "script", filename: "u.js", options: {...all, helperSuffix}}).code;
+    const a = "var s = () => [1, 2]; const [x1, y1] = s(); var {p, ...ra} = {p: 1, q: 2}; var ta = () => String.raw`A${x1}`;";
+    const b = "var s = () => [3, 4]; const [x2, y2] = s(); var {k, ...rb} = {k: 1, m: 3}; var tb = () => String.raw`B${x2}`;";
+    const ctx = vm.createContext({});
+    vm.runInContext(out(a, "$h1"), ctx);
+    vm.runInContext(out(b, "$h2"), ctx);
+    assert.equal(vm.runInContext("[x1 + y1, x2 + y2, JSON.stringify(ra), JSON.stringify(rb), ta(), tb()].join()", ctx), '3,7,{"q":2},{"m":3},A1,B3');
+    // Without the suffix the second `const _s` throws.
+    const plain = vm.createContext({});
+    vm.runInContext(out(a), plain);
+    assert.throws(() => vm.runInContext(out(b), plain), /Identifier '_s' has already been declared/);
+    // The same script twice.
+    const twice = "var n = (typeof n === 'number' ? n : 0) + 1; var {p, ...r} = {p: 1, q: n}; for (var [i] of [[n]]) {} var t = String.raw`${i}`;";
+    const c2 = vm.createContext({});
+    vm.runInContext(out(twice, "$h1"), c2);
+    vm.runInContext(out(twice, "$h1"), c2);
+    assert.equal(vm.runInContext("[n, r.q, t].join()", c2), "2,2,2");
+});
+
+test("isolationCheck: what it reports", () => {
+    const p = (c) => acorn.parse(c, {ecmaVersion: "latest"});
+    assert.equal(isolationCheck(p("var a; { function g() {} }"), p("var a, _t$h; var g; function _h$h() { _h$h() }"), p("var a, _t; var g; function _h() { _h() }"), "$h"), null);
+    assert.deepEqual(isolationCheck(p("var a;"), p("var a, _t$h; function _h$h() { _h() }"), p("var a, _t; function _h() { _h() }"), "$h"), {error: "reference not renamed", names: ["_h"]});
+    assert.deepEqual(isolationCheck(p("var a;"), p("var a, _t;"), p("var a, _t;"), "$h"), {error: "generated top-level binding without the suffix", names: ["_t"]});
+    assert.deepEqual(isolationCheck(p("var a;"), p("const _x$h = 1"), p("const _x = 1"), "$h"), {error: "top-level const of generated bindings only", names: ["_x$h"]});
+    assert.deepEqual(isolationCheck(p("var a;"), p("var a$h;"), p("var a;"), "$h"), {error: "source top-level binding renamed", names: ["a"]});
+});
+
+test("helperSuffix: with eval in the source, hoisted block bindings keep their names", () => {
+    const o = {runtimeName: "__rt", helperSuffix: "$h"};
+    const ref = (src) => refTransform(src, {sourceType: "script", filename: "u.js", options: o}).code;
+    assert.ok(ref('{ let i = 1; eval("i") } class A {}').includes("{var i=1;"));
+    assert.ok(ref('{ let i = 1; eval("i") } class A {}').includes("function _classCallCheck$h("));
+    assert.ok(ref("{ let i = 1; f(i) }").includes("{var i$h=1;"));
+    const p = (c) => acorn.parse(c, {ecmaVersion: "latest"});
+    assert.equal(isolationCheck(p("{ let i; eval('i') }"), p("{ var i; }"), p("{ var i; }"), "$h", "{ let i; eval('i') }"), null);
+    assert.deepEqual(isolationCheck(p("{ let i; }"), p("{ var i; }"), p("{ var i; }"), "$h", "{ let i; }"), {error: "generated top-level binding without the suffix", names: ["i"]});
+});

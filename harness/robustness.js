@@ -6,7 +6,9 @@
 // (that the output contains). With `coercionMethods`: the number of `coercionResult(` calls
 // of both outputs (information only: a unit whose counts differ is listed, not failed;
 // Rust drops some functions the reference keeps, see `droppedFunctions`). With
-// `dynamicImport`: the number of references to the helper, the same way.
+// `dynamicImport`: the number of references to the helper, the same way. With
+// `helperSuffix`, a classic script's output is also checked against the output made
+// without it (`lib/isolation.js`).
 const acorn = require("acorn");
 const {serve, runPool, cliArgs, selectUnits, isMainThread} = require("./lib/pool.js");
 const {listUnits, loadUnit} = require("./lib/units.js");
@@ -17,6 +19,7 @@ const {RUNTIME} = require("./lib/normalize.js");
 const {moduleApi, lowerNamespaceExports} = require("./lib/modapi.js");
 const {writeReport, sum} = require("./lib/report.js");
 const {markersOf, markerLikeComments, expectedMarkers, droppedFunctions} = require("./reference/source-markers.js");
+const {isolationCheck} = require("./lib/isolation.js");
 
 const MARKER = "/* taintflow:transformed */";
 
@@ -95,7 +98,21 @@ function checkRs(r, sourceType, source, runtime, options = {}) {
     if (Object.keys(c.forbidden).length) {
         return {error: "post-ES5 syntax", forbidden: c.forbidden, samples: c.samples.map((s) => ({...s, code: snippet(r.code, s.start)})), info: c.info};
     }
-    return {info: c.info};
+    return {info: c.info, ast};
+}
+
+/** `helperSuffix` on a classic script: null or {error, …} (see `lib/isolation.js`). */
+function checkIsolation(source, ast, options, id) {
+    let sourceAst;
+    try {
+        sourceAst = parseOut(source, "script");
+    } catch (e) {
+        return null;
+    }
+    const {helperSuffix, ...rest} = options;
+    const without = rs(source, {...rest, sourceType: "script", filename: id, sourceMap: false});
+    if (!without.ok) return {error: `without helperSuffix: ${without.errorCode}: ${without.error}`};
+    return isolationCheck(sourceAst, ast, parseOut(without.code, "script"), helperSuffix, source);
 }
 
 /** `{ref, rs}` counts of `.coercionResult(` calls when they differ. */
@@ -129,6 +146,11 @@ function task(meta, {options}) {
     }
     const r = rs(source, {...options, sourceType, filename: id, sourceMap: true});
     const c = checkRs(r, sourceType, source, runtime, options);
+    if (!c.error && options.helperSuffix != null && sourceType === "script") {
+        const e = checkIsolation(source, c.ast, options, id);
+        if (e) Object.assign(c, e);
+    }
+    delete c.ast;
     const base = {id, sourceType, size: source.length, refMs: ref.ms, rsMs: r.ms};
     // Post-ES5 syntax Rust leaves that Babel does not (information only).
     const extraInfo = c.info ? Object.fromEntries(Object.entries(c.info).filter(([k, v]) => v > ((refInfo || {})[k] || 0))) : undefined;

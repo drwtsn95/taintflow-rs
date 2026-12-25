@@ -202,7 +202,8 @@ Instrumentation (the taint pass):
   changes.
 - `strictContext`: the code runs in a strict context (for example as the body of a strict
   function a host builds): all of it is strict code, as if it began with `"use strict"`,
-  for `strictDescriptions` and `directEval`. No directive is added to the text and no
+  for `strictDescriptions`, `directEval` and lowering (a function declared in a block
+  gets no Annex B `var`). No directive is added to the text and no
   offset moves. A script is parsed as strict code, so syntax that only sloppy code
   allows is a `Parse` error, as in a strict function body: `with`, legacy octal
   literals (`010`, `08`) and escapes (`"\01"`, `"\8"`), `delete x`, duplicate
@@ -507,7 +508,7 @@ body is read (so a garbled length cannot make the server swallow later requests)
 **Handshake.** On start, before reading anything, the server sends:
 
 ```json
-{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location","assign-location-classic","for-in","lowering-exclude:block-scoping","lowering-exclude:function-name","lowering-exclude:reserved-words","isolate-helpers"]}
+{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location","assign-location-classic","for-in","lowering-exclude:block-scoping","lowering-exclude:function-name","lowering-exclude:reserved-words","source-markers","coercion-methods","dynamic-import","dynamic-import-resolver","isolate-helpers"]}
 ```
 
 `version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
@@ -754,9 +755,10 @@ Details and numbers: [docs/perf.md](docs/perf.md).
   declaration is evaluated, which assigns it: `{ function g() {} } g()` becomes
   `var g; { var _$g = function g() {}; g = _$g; } g()`, and another script sees
   `globalThis.g`. Not where a `var g` would clash with a `let`, `const`, `class` or
-  parameter around the block, nor in strict mode code or modules; there the function
-  is only the block's, also with `lowering.exclude: ["block-scoping"]`. A generator or
-  async function declared in a `case` clause stays the switch's own. Babel's
+  parameter around the block, nor in strict mode code (also with `strictContext`) or
+  modules; there the function is only the block's, also with
+  `lowering.exclude: ["block-scoping"]`. A generator or async function declared in a
+  `case` clause stays the switch's own. Babel's
   `transform-block-scoped-functions` renames the function (`_g`) and leaves `g()`
   outside the block unresolved. Left as before: a name bound by an enclosing simple
   catch parameter, `arguments`, and blocks inside `with`.

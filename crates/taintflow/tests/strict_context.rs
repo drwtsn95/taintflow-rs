@@ -98,7 +98,8 @@ fn strict_functions_and_classes() {
 }
 
 /// Valid strict code: the output is the same with and without the option
-/// (alone it changes nothing), and ordinary sloppy-compatible forms parse.
+/// (alone it changes nothing but a function declared in a block, see
+/// below), and ordinary sloppy-compatible forms parse.
 #[test]
 fn valid_code_is_unchanged() {
     for src in [
@@ -107,7 +108,7 @@ fn valid_code_is_unchanged() {
         "<!-- an html comment in a script\nx = 1;",
         "var await = 1; async function g() { await x }",
         "function f(a, b = 1, ...c) {} (a, b) => a; ({ m(a, b) {} });",
-        "if (x) { function f() {} } l: for (;;) break l;",
+        "l: for (;;) break l;",
         "class A { static m() { return new.target } }",
         "var t = `\\0`;",
     ] {
@@ -122,6 +123,22 @@ fn valid_code_is_unchanged() {
             assert_eq!(a.map, b.map, "{src}");
         }
     }
+}
+
+/// A function declared in a block: in strict code it is the block's only,
+/// without the `var` sloppy mode code gives it (Annex B.3.3).
+#[test]
+fn block_function_has_no_annex_b_var() {
+    let src = "if (x) { function f() {} } l: for (;;) break l;";
+    let on = transform(src, &opts(SourceType::Script, true)).unwrap().code;
+    assert_eq!(on, "/* taintflow:transformed */if(taintflow.Flow.of(x).release()){var f=function f(){};}l:for(;;)break l;");
+    let off = transform(src, &opts(SourceType::Script, false)).unwrap().code;
+    assert!(off.contains("var f;if("), "{off}");
+    let mut none = opts(SourceType::Script, true);
+    none.lowering = Lowering::None;
+    let mut none_off = opts(SourceType::Script, false);
+    none_off.lowering = Lowering::None;
+    assert_eq!(transform(src, &none).unwrap().code, transform(src, &none_off).unwrap().code);
 }
 
 /// Modules are strict anyway: the option does not change what they accept.

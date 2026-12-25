@@ -1690,6 +1690,29 @@ test('Annex B block functions: lowered as the engine runs them', () => {
     'after function function undefined undefined');
 });
 
+// strictContext: the script is strict code without a directive; Annex B
+// does not apply. Native: the same source after "use strict".
+test('Annex B block functions: strictContext', () => {
+  const after = 'console.log("after", typeof f, typeof globalThis.f)';
+  const shapes = [
+    '{ function f(){ return 1 } console.log(f()) } console.log(typeof f)',
+    'function h(){ { function f(){} } return typeof f } console.log(h())',
+    'var r = []; for (var i = 0; i < 2; i++) { function f(){ return i } r.push(f()) } console.log(r.join(), typeof f)',
+    'switch (1) { case 1: function* f(){ yield 2 } console.log(f().next().value) } console.log(typeof f)',
+    '{ async function f(){} } console.log(typeof f)',
+  ];
+  for (const src of shapes) {
+    const want = runScripts(['"use strict";\n' + src, after]).log;
+    assert.doesNotMatch(want, /THROW/, src);
+    for (const o of [{ runtimeName: '__rt', sourceMap: false }, { runtimeName: '__rt', sourceMap: false, helperSuffix: '$h1' }, keepBlockScoping]) {
+      const out = transform(src, { ...opts, ...o, strictContext: true }).code;
+      assert.ok(!/var f[;,]/.test(out), `${src}\n${out}`);
+      assert.equal(runScripts(['"use strict";\n' + out, after]).log, want, `${src}\n${JSON.stringify(o)}\n${out}`);
+    }
+  }
+  assert.equal(runScripts(['"use strict";\n' + transform('{function f(){}} console.log(typeof f)', { ...opts, runtimeName: '__rt', sourceMap: false, strictContext: true }).code]).log, 'undefined');
+});
+
 test('Annex B block functions: modules unchanged', () => {
   const src = '{ function g(){ return 1 } console.log(g()) } console.log(typeof g, typeof globalThis.g);';
   assert.equal(runIdentity(src, 'module'), '1\nundefined undefined\n');

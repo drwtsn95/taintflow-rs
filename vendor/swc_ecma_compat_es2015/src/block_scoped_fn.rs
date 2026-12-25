@@ -42,6 +42,20 @@ pub fn set_async_declarations(ids: rustc_hash::FxHashSet<swc_common::BytePos>) {
     ASYNC_DECLARATIONS.with(|a| *a.borrow_mut() = ids);
 }
 
+thread_local! {
+    static STRICT_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// taintflow-rs patch: the script runs in a strict context (all of it is
+/// strict code without a "use strict" directive), for the passes that
+/// follow on this thread: Annex B.3.3 never applies. The resolver does not
+/// know it and hoists block functions as in sloppy mode code, so they are
+/// still made the block's own (as where a `var` would clash). Default
+/// `false`.
+pub fn set_strict_context(strict: bool) {
+    STRICT_CONTEXT.set(strict);
+}
+
 #[derive(Default)]
 struct BlockScopedFns {
     /// taintflow-rs patch: see [generator_block_scoped_functions].
@@ -53,6 +67,9 @@ struct BlockScopedFns {
     /// taintflow-rs patch (Annex B.3.3, see [BlockScopedFns::annex_b]): in
     /// strict mode code (a module, a class, a "use strict" function).
     strict: bool,
+    /// taintflow-rs patch: a script in a strict context (see
+    /// [set_strict_context]).
+    strict_context: bool,
     /// taintflow-rs patch: the names declared with `let`, `const`, `class`
     /// or `using`, or bound by a parameter or a destructuring catch
     /// parameter, by the enclosing scopes; those of the current function
@@ -268,7 +285,9 @@ impl BlockScopedFns {
             // Only plain functions (not generators, not async functions,
             // which async lowering made plain before this pass).
             let plain = !not_plain(decl);
-            let applies = plain && !self.lexical[self.lexical_base..].contains(sym);
+            let applies = plain
+                && !self.strict_context
+                && !self.lexical[self.lexical_base..].contains(sym);
             // Kept as a declaration, the engine applies Annex B itself.
             if applies && (self.frozen || IdentUsageFinder::find(&decl.ident, &decl.function)) {
                 continue;
@@ -342,6 +361,7 @@ impl VisitMut for BlockScopedFns {
 
     fn visit_mut_script(&mut self, n: &mut Script) {
         self.strict = has_use_strict(&n.body);
+        self.strict_context = STRICT_CONTEXT.get();
         lexical_names(&n.body, false, &mut self.lexical);
         n.visit_mut_children_with(self);
         let vars = self.vars.take();

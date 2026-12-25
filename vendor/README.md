@@ -312,7 +312,10 @@ parameter) around the block clashes, the resolver still hoists the
 declaration, but binds references inside the block to that `let`.
 
 Now, in sloppy mode code (not in a module, a class or a "use strict"
-function), the references inside the block get a binding of their own, and
+function), and also in a script the caller declares strict
+(`set_strict_context`, thread-local: the resolver does not know it and
+hoists as in sloppy mode code, so there Annex B never applies but the rest
+below does), the references inside the block get a binding of their own, and
 the declaration becomes a `let` of it, with the function named as in the
 source (`let _$f = function f() {}`; a declaration that refers to its own name
 is kept as upstream does, where Annex B applies):

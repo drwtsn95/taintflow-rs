@@ -16,6 +16,7 @@ pub use self::{
 // taintflow-rs patch.
 pub use self::{
     block_scoped_fn::generator_block_scoped_functions, block_scoped_fn::set_async_declarations,
+    block_scoped_fn::set_strict_context,
     block_scoping::generator_block_scoping,
 };
 

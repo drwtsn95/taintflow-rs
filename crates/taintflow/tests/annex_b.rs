@@ -183,3 +183,21 @@ fn case_clause_generators() {
     assert_eq!(run("switch (x) { case 1: function g(){} }"), "switch(__rt.Flow.of(x).release()){case __rt.Flow.of(1).release():function g(){}}");
     assert!(run("\"use strict\"; switch (x) { case 1: function* g(){} }").contains("case __rt.Flow.of(1).release():function g(){"));
 }
+
+/// A script in a strict context (`strict_context`, no directive) is strict
+/// code: Annex B never applies, and references outside the block do not
+/// name the block's function (the resolver, which does not know the
+/// context, hoisted it).
+#[test]
+fn strict_context() {
+    for exclude in [&[][..], &["block-scoping"][..]] {
+        let mut o = opts(SourceType::Script);
+        o.strict_context = true;
+        o.lowering_exclude = exclude.iter().map(|s| s.to_string()).collect();
+        let kind = if exclude.is_empty() { "var" } else { "let" };
+        let out = transform("{function f(){}} f;", &o).unwrap().code;
+        assert_eq!(out, format!("/* taintflow:transformed */{{{kind} _$f=function f(){{}};}}f;"), "{exclude:?}");
+        let out = transform("function h(){ {function f(){}} return f }", &o).unwrap().code;
+        assert_eq!(out, format!("/* taintflow:transformed */function h(){{{{{kind} _$f=function f(){{}};}}return f;}}"), "{exclude:?}");
+    }
+}

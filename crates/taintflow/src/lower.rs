@@ -165,6 +165,7 @@ use swc_core::ecma::transforms::proposal::explicit_resource_management::explicit
 use crate::timing::stage;
 use swc_ecma_compat_es2015::{
     generator::generator, generator_block_scoped_functions, generator_block_scoping, set_async_declarations,
+    set_strict_context,
     work_budget,
 };
 use swc_ecma_compat_es3::{es3, member_expression_literals, property_literals};
@@ -210,6 +211,7 @@ pub(crate) fn lower(
     comments: &SingleThreadedComments,
     significant: usize,
     keep_eval_scopes: bool,
+    strict_context: bool,
     exclude_plugins: Exclude,
 ) -> Result<(), TooMuchWork> {
     // The user's identifiers, before lowering adds any (only when a direct
@@ -269,14 +271,18 @@ pub(crate) fn lower(
     let mut async_decls = AsyncDecls { ids: HashSet::default() };
     stage("async_decls", || program.visit_with(&mut async_decls));
     set_async_declarations(async_decls.ids);
+    // A script in a strict context: no Annex B.3.3 (`set_strict_context`).
+    set_strict_context(strict_context);
     work_budget::set(crate::stack::lowering_work(significant), crate::stack::pattern_work(significant));
-    // Unlimited again, and no async declarations, however this ends (a
-    // panic in a pass included), for whatever runs next on this thread.
+    // Unlimited again, no async declarations and no strict context, however
+    // this ends (a panic in a pass included), for whatever runs next on this
+    // thread.
     struct Unlimited;
     impl Drop for Unlimited {
         fn drop(&mut self) {
             work_budget::set(u64::MAX, u64::MAX);
             set_async_declarations(HashSet::default());
+            set_strict_context(false);
         }
     }
     let unlimited = Unlimited;

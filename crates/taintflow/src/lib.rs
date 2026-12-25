@@ -96,8 +96,9 @@ pub struct Options {
     /// `strict_descriptions`) the call is `rt.prepareEvalStrict(a, …)`.
     pub direct_eval: bool,
     /// The program runs in a strict context: all of it is strict code, as
-    /// if it began with `"use strict"`, for `strict_descriptions` and
-    /// `direct_eval` (the text gets no directive).
+    /// if it began with `"use strict"`, for `strict_descriptions`,
+    /// `direct_eval` and lowering (no Annex B.3.3 `var` for a function
+    /// declared in a block; the text gets no directive).
     pub strict_context: bool,
     /// An assignment to the global `location` (`location = v`, also the
     /// lowered compound forms, the identifier with no binding in scope)
@@ -531,7 +532,7 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
             _ => Default::default(),
         };
         if opts.lowering == Lowering::Es5
-            && lower::lower(&mut program, unresolved_mark, top_level_mark, &comments, significant, taint.direct_eval, exclude)
+            && lower::lower(&mut program, unresolved_mark, top_level_mark, &comments, significant, taint.direct_eval, opts.strict_context, exclude)
                 .is_err()
         {
             // Too much quadratic work (`stack::lowering_work`), as deep

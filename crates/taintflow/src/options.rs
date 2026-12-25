@@ -44,6 +44,7 @@ pub const OPTION_KEYS: &[(&str, Option<&str>)] = &[
     ("strictDescriptions", Some("strict-descriptions")),
     ("directEval", Some("direct-eval")),
     ("strictContext", Some("direct-eval-strict")),
+    ("assignLocation", Some("assign-location")),
     // Lowering options.
     // Pre-pass options.
     ("sourceMarkers", Some("source-markers")),
@@ -96,6 +97,9 @@ pub fn apply(opts: &mut Options, d: &Decoder) -> Result<(), Error> {
     }
     if let Some(b) = d.bool("strictContext")? {
         opts.strict_context = b;
+    }
+    if let Some(b) = d.bool("assignLocation")? {
+        opts.assign_location = b;
     }
 
     // Lowering options.

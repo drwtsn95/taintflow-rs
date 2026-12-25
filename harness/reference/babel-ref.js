@@ -14,6 +14,7 @@ function refTransform(source, {sourceType, filename, options}) {
         filename,
         sourceMaps: false,
         sourceType,
+        ...(p.parserOpts && {parserOpts: p.parserOpts}),
         compact: true,
         minified: true,
         babelrc: false,
@@ -45,6 +46,7 @@ function refTaintOnly(source, {sourceType, options}) {
     const result = babel.transformSync(source, {
         plugins: [...p.pre, assignmentsPlugin, p.taintflowItem(source, sourceType)],
         sourceType,
+        ...(p.parserOpts && {parserOpts: p.parserOpts}),
         compact: true,
         minified: true,
         babelrc: false,

@@ -93,6 +93,12 @@ pub struct Options {
     /// if it began with `"use strict"`, for `strict_descriptions` and
     /// `direct_eval` (the text gets no directive).
     pub strict_context: bool,
+    /// An assignment to the global `location` (`location = v`, also the
+    /// lowered compound forms, the identifier with no binding in scope)
+    /// becomes `rt.assignLocation(v)`, `v` instrumented; the runtime assigns
+    /// and returns `v`. A bound `location` and member targets
+    /// (`window.location = v`, intercepted as usual) are unchanged.
+    pub assign_location: bool,
 
     // Lowering options.
 
@@ -180,6 +186,7 @@ impl Options {
             strict_descriptions: false,
             direct_eval: false,
             strict_context: false,
+            assign_location: false,
             // Lowering options.
             // Pre-pass options.
             source_markers: None,
@@ -242,6 +249,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `strict-descriptions`: [`Options::strict_descriptions`],
 /// `direct-eval`: [`Options::direct_eval`], `direct-eval-strict`:
 /// `prepareEvalStrict` in strict code and [`Options::strict_context`],
+/// `assign-location`: [`Options::assign_location`],
 /// `source-markers`: [`Options::source_markers`], `coercion-methods`:
 /// [`Options::coercion_methods`], `dynamic-import`:
 /// [`Options::dynamic_import`]; `dynamic-import-resolver`: its module form
@@ -257,6 +265,7 @@ pub const FEATURES: &[&str] = &[
     "strict-descriptions",
     "direct-eval",
     "direct-eval-strict",
+    "assign-location",
     // Lowering options.
     // Pre-pass options.
     "source-markers",
@@ -351,6 +360,7 @@ fn taint_config(opts: &Options) -> Result<taintflow_transform::TaintConfig, Erro
     config.strict_descriptions = opts.strict_descriptions;
     config.direct_eval = opts.direct_eval;
     config.strict_context = opts.strict_context;
+    config.assign_location = opts.assign_location;
     // Pre-pass options.
     config.skip_coercion_results = opts.coercion_methods;
     Ok(config)
@@ -392,7 +402,7 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         }
         // Comments of the input are only needed to detect the marker.
         let input_comments = SingleThreadedComments::default();
-        let mut program = match stage("parse", || parse::parse(&cm, &fm, opts.source_type, &input_comments, max_nesting)) {
+        let mut program = match stage("parse", || parse::parse(&cm, &fm, opts.source_type, &input_comments, max_nesting, opts.strict_context)) {
             Ok(p) => p,
             Err(e) => return reply.send(Err(e)),
         };

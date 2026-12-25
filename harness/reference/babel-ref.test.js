@@ -287,3 +287,37 @@ test("directEval: prepareEvalStrict in strict code; strictContext", () => {
     assert.equal(refTaintOnly(src, {...S, options: {runtimeName: "__rt", strictContext: true}}).code, refTaintOnly(src, {...S, options: {runtimeName: "__rt"}}).code);
     assert.throws(() => refTaintOnly(src, {...S, options: {strictContext: 1}}), /invalid strictContext/);
 });
+
+test("strictContext: sloppy-only syntax is a syntax error", () => {
+    for (const src of ["with (o) x;", "var a = 010;", "var s = '\\8';", "delete x;", "function f(a, a) {}",
+        "var let = 1;", "var static = 1;", "var implements = 1;", "eval = 1;", "({eval} = o);"]) {
+        for (const options of [{strictContext: true}, {runtimeName: "__rt", directEval: true, strictContext: true}]) {
+            assert.throws(() => refTransform(src, {...S, filename: "s.js", options}), SyntaxError, src);
+            assert.throws(() => refTaintOnly(src, {...S, options}), SyntaxError, src);
+        }
+        refTransform(src, {...S, filename: "s.js", options: {strictContext: false}});
+    }
+    const src = "var s = '\\0'; delete o.x; function f(a, b) { return a + b }";
+    assert.equal(refTransform(src, {...S, filename: "s.js", options: {strictContext: true}}).code,
+        refTransform(src, {...S, filename: "s.js", options: {}}).code);
+});
+
+test("assignLocation: the vector, compound and bound forms", () => {
+    const AL = {runtimeName: "__rt", assignLocation: true};
+    const al = (src, sourceType = "script") => refTaintOnly(src, {sourceType, options: AL}).code.replace("/* taintflow:transformed */", "");
+    assert.equal(al("location = u; location += '#x'; function g(location) { location = 1 } window.location = v;"),
+        '__rt.assignLocation(u);__rt.assignLocation(__rt.intercept({type:"BinaryExpression",operator:"+",left:()=>new __rt.Identifier(()=>location),right:()=>new __rt.RValue("#x")}).value);' +
+        'function g(location){location=1}' + `__rt.intercept(${member("window", "location")}).value=v;`);
+    assert.equal(al("a = location = x;"), "a=__rt.assignLocation(x);");
+    assert.equal(al("location = await x;", "module"), "__rt.assignLocation(await x);");
+    for (const src of ["var location; location = 1;", "[location] = a;", "location++;", "for (location in o);", "location ||= x;", "location.href = x;"]) {
+        assert.ok(!al(src).includes("assignLocation"), src);
+    }
+    // Through ES5 lowering destructuring, for-of and `**=` become plain assignments.
+    const full = refTransform("[location] = a; for (location of o); location **= 2;", {...S, filename: "u.js", options: AL}).code;
+    assert.equal(full.split("__rt.assignLocation(").length - 1, 3, full);
+    // The default runtime name; off by default; type check.
+    assert.equal(refTaintOnly("location = u", {...S, options: {assignLocation: true}}).code, "/* taintflow:transformed */taintflow.assignLocation(u);");
+    assert.equal(refTaintOnly("location = u", {...S, options: {runtimeName: "__rt"}}).code, "/* taintflow:transformed */location=u;");
+    assert.throws(() => refTaintOnly("location = u", {...S, options: {assignLocation: "yes"}}), /invalid assignLocation/);
+});

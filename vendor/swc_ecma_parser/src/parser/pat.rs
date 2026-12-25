@@ -368,6 +368,10 @@ impl<I: Tokens> Parser<I> {
                             match prop {
                                 PropOrSpread::Prop(prop) => match *prop {
                                     Prop::Shorthand(id) => {
+                                        // taintflow patch: `({eval} = o)` assigns to `eval`.
+                                        if self.ctx().contains(Context::Strict) && id.is_reserved_in_strict_bind() {
+                                            self.emit_err(id.span, SyntaxError::EvalAndArgumentsInStrict);
+                                        }
                                         Ok(ObjectPatProp::Assign(AssignPatProp {
                                             span: id.span(),
                                             key: id.into(),
@@ -384,6 +388,9 @@ impl<I: Tokens> Parser<I> {
                                         }))
                                     }
                                     Prop::Assign(assign_prop) => {
+                                        if self.ctx().contains(Context::Strict) && assign_prop.key.is_reserved_in_strict_bind() {
+                                            self.emit_err(assign_prop.key.span, SyntaxError::EvalAndArgumentsInStrict);
+                                        }
                                         Ok(ObjectPatProp::Assign(AssignPatProp {
                                             span,
                                             key: assign_prop.key.into(),
@@ -1137,6 +1144,8 @@ impl<I: Tokens> Parser<I> {
             for param in params.iter() {
                 self.pat_is_valid_argument_in_strict(param)
             }
+            // taintflow patch.
+            self.check_duplicate_params(params.iter());
         }
         Ok(params)
     }

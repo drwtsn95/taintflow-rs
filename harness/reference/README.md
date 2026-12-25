@@ -103,6 +103,17 @@ reading of the specification.
   option, which is passed with `directEval` too) the function is `prepareEvalStrict`.
   Babel's renaming already keeps user names next to generated bindings.
 - `strictContext` (default: false): `strictCode` treats the whole program as strict, as if
-  it began with `"use strict"`, without adding the directive.
+  it began with `"use strict"`, without adding the directive. The source is parsed with
+  Babel's `strictMode`, so syntax that only sloppy code allows (`with`, legacy octal
+  literals and escapes, `delete x`, duplicate parameters, `let` or `static` as a name,
+  assignment to `eval` or `arguments`, …) is a syntax error.
+
+- `assignLocation` (default: false). An `AssignmentExpression` visitor is added: on exit,
+  `location = v` whose target is the identifier `location` with no binding in scope
+  (`path.scope.getBinding`) becomes `<runtimeName>.assignLocation(v)` (default runtime
+  `taintflow`), `v` already instrumented; compound forms arrive as
+  `location = location op x` from the assignments plugin. The node is changed in place,
+  so the call is not visited again. Bound `location`, member targets, patterns, updates
+  and `for…in` heads are left alone.
 
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

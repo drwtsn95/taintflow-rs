@@ -63,6 +63,16 @@ pub struct TaintConfig {
     /// as if it began with `"use strict"` (no directive is added). Matters
     /// only with `strict_descriptions` or `direct_eval`.
     pub strict_context: bool,
+    /// An assignment `location = v` to the identifier `location` with no
+    /// binding in scope (the global, which navigates and cannot be hooked at
+    /// run time) becomes `RT.assignLocation(v)`, `v` instrumented; the
+    /// runtime does the assignment and returns `v`, the value of the
+    /// expression. Compound assignments arrive lowered by
+    /// [`assignments_pass`] (`location = location + x`). A bound `location`,
+    /// member targets (`window.location = v`, intercepted as usual) and
+    /// other targets (patterns, `location++`, `for (location in o)`) are
+    /// unchanged.
+    pub assign_location: bool,
 }
 
 impl Default for TaintConfig {
@@ -75,6 +85,7 @@ impl Default for TaintConfig {
             strict_descriptions: false,
             direct_eval: false,
             strict_context: false,
+            assign_location: false,
         }
     }
 }

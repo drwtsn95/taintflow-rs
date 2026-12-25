@@ -3,8 +3,9 @@
 //
 // The plugin in `taintflow-babel-plugin-transform-v0.0.0.tgz` takes no options. Each option
 // below is implemented here, on top of that plugin, as described next to it.
-// `pipelineFor(options)` → {pre, taintflow: <plugin>, taintflowItem(source, sourceType)}; the
-// item is the plugin, or `[plugin, pluginOptions]` when an option needs the source. Options the reference does not implement
+// `pipelineFor(options)` → {pre, taintflow: <plugin>, taintflowItem(source, sourceType), parserOpts}; the
+// item is the plugin, or `[plugin, pluginOptions]` when an option needs the source;
+// `parserOpts` are Babel's parser options for the source (`undefined`: the defaults). Options the reference does not implement
 // throw (`referenceOptions`), so that a run never compares against a reference that
 // ignored them.
 const path = require("node:path");
@@ -25,6 +26,7 @@ const IMPLEMENTED = new Set([
     "strictDescriptions",
     "directEval",
     "strictContext",
+    "assignLocation",
     // Lowering options.
     // Pre-pass options.
     "sourceMarkers",
@@ -62,6 +64,8 @@ function pipelineFor(options) {
     if (typeof directEval !== "boolean") throw new Error(`reference: invalid directEval ${JSON.stringify(directEval)}`);
     const strictContext = o.strictContext ?? false;
     if (typeof strictContext !== "boolean") throw new Error(`reference: invalid strictContext ${JSON.stringify(strictContext)}`);
+    const assignLocation = o.assignLocation ?? false;
+    if (typeof assignLocation !== "boolean") throw new Error(`reference: invalid assignLocation ${JSON.stringify(assignLocation)}`);
     // Lowering options.
     // Pre-pass options (plugins that run before everything else, on the original program).
     const pre = [];
@@ -76,11 +80,14 @@ function pipelineFor(options) {
     if (o.dynamicImport !== undefined) pre.push(dynamicImportPlugin(o.dynamicImport, runtimeName ?? DEFAULT_RUNTIME));
     // Post-pass options.
     // Source options.
-    const plugin = taintflowPlugin(runtimeName, coercion, strict, directEval);
+    const plugin = taintflowPlugin(runtimeName, coercion, strict, directEval, assignLocation);
     // The strict parts of the source, for both options that depend on them.
     const taintflowItem = (source, sourceType) => strict || directEval
         ? [plugin, {strictCode: strictCode(source, sourceType, strictContext)}] : plugin;
-    return {pre, taintflow: plugin, taintflowItem};
+    // `strictContext`: the source is parsed as strict code, so what only sloppy code
+    // allows is a syntax error.
+    const parserOpts = strictContext ? {strictMode: true} : undefined;
+    return {pre, taintflow: plugin, taintflowItem, parserOpts};
 }
 
 // ---- runtimeName ----
@@ -108,10 +115,10 @@ const RESERVED_RUNTIME_NAMES = new Set(["arguments", "eval", "undefined", "NaN",
 const PLACEHOLDERS = new Set(["DESCRIPTION", "IDENTIFIER", "EXPRESSION", "TARGET"]);
 const variants = new Map();
 
-function taintflowPlugin(runtimeName, coercion = false, strict = false, directEval = false) {
+function taintflowPlugin(runtimeName, coercion = false, strict = false, directEval = false, assignLocation = false) {
     // With `runtimeName`, the runtime-member exemption covers the coercion calls.
     const coercionOnly = runtimeName === undefined && coercion;
-    const key = JSON.stringify([runtimeName ?? null, coercionOnly, strict, directEval]);
+    const key = JSON.stringify([runtimeName ?? null, coercionOnly, strict, directEval, assignLocation]);
     let p = variants.get(key);
     if (!p) {
         if (runtimeName !== undefined) p = exempting(loadRenamed(runtimeName), runtimeName);
@@ -120,6 +127,7 @@ function taintflowPlugin(runtimeName, coercion = false, strict = false, directEv
         else p = require("@taintflow/babel-plugin-transform").default;
         if (strict) p = strictDescribing(p);
         if (directEval) p = directEvaling(p, runtimeName ?? DEFAULT_RUNTIME);
+        if (assignLocation) p = assignLocationing(p, runtimeName ?? DEFAULT_RUNTIME);
         variants.set(key, p);
     }
     return p;
@@ -340,6 +348,39 @@ function directEvaling(plugin, runtimeName) {
             const prepare = t.memberExpression(t.identifier(runtimeName), t.identifier(name));
             node.arguments = [t.callExpression(prepare, node.arguments)];
         }};
+        return {...p, visitor};
+    };
+}
+
+// ---- assignLocation ----
+//
+// An assignment `location = v` whose target is the identifier `location` with no binding
+// in scope (`path.scope.getBinding`) becomes `<runtime>.assignLocation(v)`, on exit, after
+// `v` was instrumented. The assignments plugin runs in the same traversal and has already
+// turned `location op= x` into `location = location op x`. The node is changed in place
+// into the call, so it is not visited again (nor intercepted as a call). A bound
+// `location`, member targets (intercepted by the plugin), patterns, updates and `for…in`
+// heads are left alone.
+
+function isLocationAssign(path) {
+    const {node} = path;
+    return node.operator === "=" && t.isIdentifier(node.left, {name: "location"}) && !path.scope.getBinding("location");
+}
+
+/** `plugin` with assignments to the global `location` made through the runtime. */
+function assignLocationing(plugin, runtimeName) {
+    return (api, opts, dirname) => {
+        const p = plugin(api, opts, dirname);
+        if (p.visitor.AssignmentExpression) throw new Error("reference: unexpected AssignmentExpression visitor in the plugin");
+        const visitor = {...p.visitor, AssignmentExpression: {exit(path) {
+            if (!isLocationAssign(path)) return;
+            const {node} = path;
+            const value = node.right;
+            delete node.operator;
+            delete node.left;
+            delete node.right;
+            Object.assign(node, t.callExpression(t.memberExpression(t.identifier(runtimeName), t.identifier("assignLocation")), [value]));
+        }}};
         return {...p, visitor};
     };
 }

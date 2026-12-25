@@ -91,7 +91,8 @@ patch on every unit of the benchmark corpus.
 
 Upstream: crates.io `swc_ecma_parser` **48.1.1** (the version `swc_core = "=86.0.2"`
 depends on), wired in with `[patch.crates-io]` in the root `Cargo.toml`. The crate
-is unchanged apart from `swc_ecma_parser.patch` (`src/error.rs`, `src/parser/{mod,expr,stmt,pat}.rs`).
+is unchanged apart from `swc_ecma_parser.patch` (`src/error.rs`, `src/lexer/mod.rs`,
+`src/parser/{mod,expr,stmt,pat,class_and_fn}.rs`).
 
 Besides the nesting limit below, `parse_if_stmt` links an `else if` chain once
 at its end instead of walking the chain to append each link (upstream
@@ -126,6 +127,16 @@ inside swc are unaffected). taintflow sets it from the stack size
 (`crates/taintflow/src/stack.rs`, `MAX_NESTING`), calibrated with
 `crates/taintflow/examples/depth_calibrate.rs` (docs/perf.md). Accepted input
 parses exactly as before.
+
+The patch also adds **strict-mode early errors** that upstream misses, in strict code
+only (modules, `"use strict"` code, classes, and scripts parsed strict for the
+`strictContext` option), as Babel and engines report them: `\8` and `\9` escapes
+in strings, duplicate parameter names (`SyntaxError::DuplicateParam`; functions,
+methods and arrows), `eval`/`arguments` as a shorthand target of an object pattern
+(`({eval} = o)`, `({arguments = 1} = o)`), and `delete` of a parenthesized
+identifier (`delete (x)`). Sloppy code parses as before. A strict function with
+duplicate parameters is refused also when only its body's directive makes it strict
+(`function f(a, a) { "use strict" }`).
 
 ### Re-applying on an swc upgrade
 

@@ -414,7 +414,12 @@ impl<I: Tokens> Parser<I> {
                     // semantic error that should be handled
                     // by the type checker, not the parser. See: https://github.com/swc-project/swc/issues/10558
                     if !self.input().syntax().typescript() {
-                        if let Expr::Ident(ref i) = *arg {
+                        // taintflow patch: also a parenthesized identifier.
+                        let mut target = &*arg;
+                        while let Expr::Paren(p) = target {
+                            target = &p.expr;
+                        }
+                        if let Expr::Ident(ref i) = *target {
                             self.emit_strict_mode_err(i.span, SyntaxError::TS1102)
                         }
                     }

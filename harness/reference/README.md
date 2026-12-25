@@ -74,5 +74,22 @@ reading of the specification.
   is and must differ from the runtime name (`taintflow` by default), `scriptUrl` must be a
   string; a spread argument throws. The robustness run lists the units where the two outputs
   have different numbers of references to the helper.
+- `strictDescriptions` (default: false). In strict code, the plugin's `MemberExpression`
+  visitor, and its `UnaryExpression` visitor for `delete`, add a last property
+  `strict: true` to the description they produce. Strict code follows ECMAScript and is
+  decided on the source: `strictCode` parses it and records the program's strictness
+  (module, or a `"use strict"` directive) and the source ranges of classes and of
+  functions with a `"use strict"` directive (for an object literal member, from the end
+  of its key). A node of the lowered program is strict if the program is, if it is inside
+  a function of the lowered program with a `"use strict"` directive (the strict wrapper
+  function of a lowered class; a computed key of an object member is not inside its
+  function, unlike in Babel's `path.isInStrictMode()`), or if the nearest node at or
+  above it with a source position (`loc`, which lowering keeps on clones) lies
+  entirely in a recorded range; program-level code without a position (helpers) follows the
+  program. The ranges reach the plugin as its `strictCode` option (`taintflowItem` in
+  `options.js`). Strictness read off the lowered program alone would leave the class
+  parts that lowering moves out of the wrapper (heritage, computed keys, static fields and
+  blocks) sloppy, which they are not in the original. ES5 units (the contract run)
+  contain no classes, so there the rule reduces to directives and modules.
 
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

@@ -147,6 +147,7 @@ Instrumentation (the taint pass):
 | key | `Options` field | type | default | feature |
 |---|---|---|---|---|
 | `runtimeName` | `runtime_name` | string | `taintflow` | `runtime-name` |
+| `strictDescriptions` | `strict_descriptions` | boolean | `false` | `strict-descriptions` |
 
 - `runtimeName`: the name of the runtime global in the generated code (`intercept`,
   `Identifier`, `RValue`, `Flow.of(…).release()`, in user code and inlined helpers alike).
@@ -162,6 +163,19 @@ Instrumentation (the taint pass):
   member (`__rt.f(a)`, `new __rt.C(a)`; the arguments are instrumented). Without the
   option every member expression is intercepted, `taintflow.x` included (v1). The
   marker comment stays `/* taintflow:transformed */`.
+- `strictDescriptions`: in strict code, the description of every member expression and
+  of every `delete` gets a last property `strict: true`, so that the runtime, which
+  performs assignments and deletes on behalf of the code, can throw where the original
+  throws (an assignment to a frozen object, a `delete` of a non-configurable property).
+  Strict code is decided on the source, as ECMAScript defines it: module code; a script
+  whose directive prologue holds `"use strict"`; a function, method, getter, setter or
+  arrow with a block body whose body's prologue holds it, with everything nested in it
+  (the computed key of an object literal member is outside its function); everything
+  inside a class (heritage, computed keys, methods, fields, static blocks). Lowering does
+  not change it: code moved by lowering keeps the strictness it had in the source, and
+  generated code takes that of the place it is inserted at (inlined helpers that of the
+  program, the wrapper function of a lowered class is strict). Other descriptions never
+  get the property; sloppy code gets nothing.
 
 Lowering: none yet.
 
@@ -264,7 +278,7 @@ body is read (so a garbled length cannot make the server swallow later requests)
 **Handshake.** On start, before reading anything, the server sends:
 
 ```json
-{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name"]}
+{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions"]}
 ```
 
 `version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
@@ -290,6 +304,7 @@ later versions add entries, so check for the ones you need rather than comparing
 | `source-map`, `wrap-try-catch` | the options `sourceMap`, `wrapTryCatch` |
 | `output-limit` | `--max-output-bytes`, `--max-output-ratio` (error `Limit`) |
 | `runtime-name` | the option `runtimeName` |
+| `strict-descriptions` | the option `strictDescriptions` |
 | `source-markers` | the option `sourceMarkers` |
 | `coercion-methods` | the option `coercionMethods` |
 | `dynamic-import` | the option `dynamicImport` |
@@ -490,6 +505,15 @@ Details and numbers: [docs/perf.md](docs/perf.md).
   pipeline the option comes from leaves it after the function. The range of a static
   method starts after `static` (the text `toString` returns). Markers in async and
   generator functions go into the outer function, not into the generator body inside it.
+
+Intended differences from the newer taintflow plugin (which these options follow):
+
+- `strictDescriptions`: that plugin decides strictness on the lowered program. In a
+  sloppy script it therefore gives no `strict` to the parts of a class that lowering
+  moves out of the strict wrapper function: the heritage (`class D extends a.b {}`),
+  computed keys (`[a.b]() {}`), static fields (`static x = a.c`) and static blocks. They
+  are strict code in the original (`class K { static x = (Object.freeze(o), o.y = 1) }`
+  throws), so here they get `strict: true`.
 
 ## Vendored swc patches
 

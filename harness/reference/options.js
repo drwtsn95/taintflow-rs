@@ -3,7 +3,8 @@
 //
 // The plugin in `taintflow-babel-plugin-transform-v0.0.0.tgz` takes no options. Each option
 // below is implemented here, on top of that plugin, as described next to it.
-// `pipelineFor(options)` → {taintflow: <plugin>}. Options the reference does not implement
+// `pipelineFor(options)` → {pre, taintflow: <plugin>, taintflowItem(source, sourceType)}; the
+// item is the plugin, or `[plugin, pluginOptions]` when an option needs the source. Options the reference does not implement
 // throw (`referenceOptions`), so that a run never compares against a reference that
 // ignored them.
 const path = require("node:path");
@@ -21,6 +22,7 @@ const RUST_ONLY = new Set(["sourceMap", "wrapTryCatch", "_lowering"]);
 const IMPLEMENTED = new Set([
     // Instrumentation options.
     "runtimeName",
+    "strictDescriptions",
     // Lowering options.
     // Pre-pass options.
     "sourceMarkers",
@@ -52,6 +54,8 @@ function pipelineFor(options) {
         !RESERVED_RUNTIME_NAMES.has(runtimeName))) {
         throw new Error(`reference: invalid runtimeName ${JSON.stringify(runtimeName)}`);
     }
+    const strict = o.strictDescriptions ?? false;
+    if (typeof strict !== "boolean") throw new Error(`reference: invalid strictDescriptions ${JSON.stringify(strict)}`);
     // Lowering options.
     // Pre-pass options (plugins that run before everything else, on the original program).
     const pre = [];
@@ -66,7 +70,9 @@ function pipelineFor(options) {
     if (o.dynamicImport !== undefined) pre.push(dynamicImportPlugin(o.dynamicImport, runtimeName ?? DEFAULT_RUNTIME));
     // Post-pass options.
     // Source options.
-    return {pre, taintflow: taintflowPlugin(runtimeName, coercion)};
+    const plugin = taintflowPlugin(runtimeName, coercion, strict);
+    const taintflowItem = (source, sourceType) => strict ? [plugin, {strictCode: strictCode(source, sourceType)}] : plugin;
+    return {pre, taintflow: plugin, taintflowItem};
 }
 
 // ---- runtimeName ----
@@ -94,21 +100,18 @@ const RESERVED_RUNTIME_NAMES = new Set(["arguments", "eval", "undefined", "NaN",
 const PLACEHOLDERS = new Set(["DESCRIPTION", "IDENTIFIER", "EXPRESSION", "TARGET"]);
 const variants = new Map();
 
-function taintflowPlugin(runtimeName, coercion = false) {
-    if (runtimeName === undefined) {
-        if (!coercion) return require("@taintflow/babel-plugin-transform").default;
-        let p = variants.get(null);
-        if (!p) {
-            // A separate instance (Babel normalises the visitor of the shared one in place).
-            p = exempting(loadRenamed(DEFAULT_RUNTIME), DEFAULT_RUNTIME, {members: false});
-            variants.set(null, p);
-        }
-        return p;
-    }
-    let p = variants.get(runtimeName);
+function taintflowPlugin(runtimeName, coercion = false, strict = false) {
+    // With `runtimeName`, the runtime-member exemption covers the coercion calls.
+    const coercionOnly = runtimeName === undefined && coercion;
+    const key = JSON.stringify([runtimeName ?? null, coercionOnly, strict]);
+    let p = variants.get(key);
     if (!p) {
-        p = exempting(loadRenamed(runtimeName), runtimeName);
-        variants.set(runtimeName, p);
+        if (runtimeName !== undefined) p = exempting(loadRenamed(runtimeName), runtimeName);
+        // A separate instance (Babel normalises the visitor of the shared one in place).
+        else if (coercionOnly) p = exempting(loadRenamed(DEFAULT_RUNTIME), DEFAULT_RUNTIME, {members: false});
+        else p = require("@taintflow/babel-plugin-transform").default;
+        if (strict) p = strictDescribing(p);
+        variants.set(key, p);
     }
     return p;
 }
@@ -169,4 +172,123 @@ function exempting(plugin, name, {members = true} = {}) {
     };
 }
 
-module.exports = {pipelineFor, referenceOptions, DEFAULT_RUNTIME};
+// ---- strictDescriptions ----
+//
+// In strict code, the description of a member expression, and of a `delete`, gets a last
+// property `strict: true`. Strict code is decided on the source, as ECMAScript defines it:
+// module code; a script with a "use strict" directive; a function (method, getter,
+// setter, arrow with a block body) whose body has one; everything inside a class
+// (heritage, computed keys, methods, fields, static blocks). The plugin runs on the
+// lowered program, where classes are gone and code may have moved, so `strictCode`
+// records the strict source ranges first. A node of the lowered program is strict if
+// the nearest node at or above it that has a source position lies entirely in such a
+// range, or
+// if it is strict by the lowered program itself (inside a function with a directive,
+// e.g. the strict wrapper function of a lowered class).
+//
+// Strictness read off the lowered program alone (Babel's `path.isInStrictMode()`) would
+// miss the parts of a class that lowering moves out of that wrapper (heritage, computed
+// keys, static fields and blocks); those are strict in the original, so they are strict
+// here.
+
+const t = babel.types;
+
+function isUseStrict(directives) {
+    return directives.some((d) => d.value.value === "use strict");
+}
+
+/** {program, ranges: [[start, end], …] sorted and disjoint} of the source. */
+function strictCode(source, sourceType) {
+    const ast = babel.parseSync(source, {sourceType, babelrc: false, configFile: false});
+    if (sourceType === "module" || isUseStrict(ast.program.directives)) return {program: true, ranges: []};
+    const ranges = [];
+    babel.traverse(ast, {
+        Class(path) {
+            ranges.push([path.node.start, path.node.end]);
+            path.skip();
+        },
+        Function(path) {
+            const {node} = path;
+            if (node.body.type !== "BlockStatement" || !isUseStrict(node.body.directives)) return;
+            // The computed key of an object member is evaluated outside its function.
+            const start = node.type === "ObjectMethod" ? node.key.end : node.start;
+            ranges.push([Math.max(start, node.start), node.end]);
+            path.skip();
+        },
+    });
+    ranges.sort((a, b) => a[0] - b[0]);
+    return {program: false, ranges};
+}
+
+/** Whether `[start, end]` lies entirely inside one of the ranges. */
+function inRanges(ranges, start, end) {
+    let lo = 0, hi = ranges.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (ranges[mid][0] <= start) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo > 0 && end <= ranges[lo - 1][1];
+}
+
+/**
+ * Strict by the lowered program itself: inside a class, or inside a function with a
+ * directive (the strict wrapper of a lowered class). Like `path.isInStrictMode()`, but a
+ * computed key of an object member is not inside the member's function.
+ */
+function inStrictScope(path) {
+    for (let p = path; p.parentPath; p = p.parentPath) {
+        const parent = p.parentPath;
+        if (parent.isClass()) return true;
+        if (parent.isFunction() && p.key !== "key" && t.isBlockStatement(parent.node.body) &&
+            isUseStrict(parent.node.body.directives)) return true;
+    }
+    return false;
+}
+
+function isStrict(path, code) {
+    if (code.program || inStrictScope(path)) return true;
+    // Program-level code without a position (helpers) is as strict as the program.
+    for (let p = path; p && !p.isProgram(); p = p.parentPath) {
+        // `loc` rather than `start`/`end`: clones made by the lowering keep only `loc`.
+        // Entirely inside: `function () { "use strict" }.call(x)` starts in a
+        // strict range but is not strict code.
+        const start = p.node.loc?.start.index ?? p.node.start;
+        const end = p.node.loc?.end.index ?? p.node.end;
+        if (typeof start === "number" && typeof end === "number") return inRanges(code.ranges, start, end);
+    }
+    return false;
+}
+
+/** `plugin` with `strict: true` added to the descriptions of strict members and deletes. */
+function strictDescribing(plugin) {
+    const addStrict = (path) => {
+        // `RT.intercept({…}).value`
+        const n = path.node;
+        const desc = t.isMemberExpression(n) && t.isCallExpression(n.object) && n.object.arguments[0];
+        if (!t.isObjectExpression(desc)) return;
+        desc.properties.push(t.objectProperty(t.identifier("strict"), t.booleanLiteral(true)));
+    };
+    return (api, opts, dirname) => {
+        const p = plugin(api, opts, dirname);
+        const visitor = {...p.visitor};
+        const wrap = (key, applies) => {
+            const v = visitor[key];
+            const exit = typeof v === "function" ? v : v.exit;
+            if (typeof v !== "object" || v.enter || !exit) throw new Error(`reference: unexpected visitor shape for ${key}`);
+            visitor[key] = {exit(path, state) {
+                const code = state.opts.strictCode;
+                if (!code) throw new Error("reference: strictDescriptions without strictCode");
+                const before = path.node;
+                const strict = applies(before) && isStrict(path, code);
+                exit.call(this, path, state);
+                if (strict && path.node !== before) addStrict(path);
+            }};
+        };
+        wrap("MemberExpression", () => true);
+        wrap("UnaryExpression", (node) => node.operator === "delete");
+        return {...p, visitor};
+    };
+}
+
+module.exports = {pipelineFor, referenceOptions, strictCode, DEFAULT_RUNTIME};

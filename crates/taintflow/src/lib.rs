@@ -77,6 +77,11 @@ pub struct Options {
     /// `new rt.C(…)`, with `rt` the identifier of that name) are not intercepted;
     /// without it every member expression is, as in v1.
     pub runtime_name: Option<String>,
+    /// In strict code (module code; a script, function or arrow with a
+    /// `"use strict"` directive; class bodies, decided on the source as
+    /// ECMAScript does), the description of every member expression and of
+    /// every `delete` gets a last property `strict: true`.
+    pub strict_descriptions: bool,
 
     // Lowering options.
 
@@ -161,6 +166,7 @@ impl Options {
             max_output_ratio: None,
             // Instrumentation options.
             runtime_name: None,
+            strict_descriptions: false,
             // Lowering options.
             // Pre-pass options.
             source_markers: None,
@@ -220,6 +226,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (the `serve` handshake of the CLI): source types, `source-map`,
 /// `wrap-try-catch`, `output-limit` (`max_output_bytes`/`_ratio`), then one
 /// entry per option (`runtime-name`: [`Options::runtime_name`],
+/// `strict-descriptions`: [`Options::strict_descriptions`],
 /// `source-markers`: [`Options::source_markers`], `coercion-methods`:
 /// [`Options::coercion_methods`], `dynamic-import`:
 /// [`Options::dynamic_import`]; `dynamic-import-resolver`: its module form
@@ -232,6 +239,7 @@ pub const FEATURES: &[&str] = &[
     "output-limit",
     // Instrumentation options.
     "runtime-name",
+    "strict-descriptions",
     // Lowering options.
     // Pre-pass options.
     "source-markers",
@@ -323,6 +331,7 @@ fn taint_config(opts: &Options) -> Result<taintflow_transform::TaintConfig, Erro
         Some(name) => taintflow_transform::TaintConfig::with_runtime_name(name).map_err(Error::Transform)?,
         None => taintflow_transform::TaintConfig::default(),
     };
+    config.strict_descriptions = opts.strict_descriptions;
     // Pre-pass options.
     config.skip_coercion_results = opts.coercion_methods;
     Ok(config)
@@ -370,6 +379,9 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         };
         let transformed = taintflow_transform::is_transformed(&input_comments, &program);
         let significant = significant_len(&fm, &input_comments);
+        // What the taint pass needs from the source (strictness), before
+        // the pre-passes and lowering.
+        let facts = taintflow_transform::SourceFacts::of(&program, &taint);
 
         // Pre-passes (on the source as parsed).
         // Source markers: skipped when already transformed (the markers
@@ -416,7 +428,7 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         // merged traversal, the assignments visitor included.
         if !transformed {
             stage("assignments", || program.mutate(taintflow_transform::assignments_pass(unresolved_mark)));
-            stage("taint", || program.mutate(taintflow_transform::taint_pass(&comments, unresolved_mark, &taint)));
+            stage("taint", || program.mutate(taintflow_transform::taint_pass(&comments, unresolved_mark, &taint, &facts)));
         }
         stage("fixer", || program.mutate(fixer(None)));
         if let Some(m) = &mut markers {

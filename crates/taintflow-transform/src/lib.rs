@@ -13,8 +13,10 @@ mod intercept;
 mod is_static;
 mod marker;
 mod release;
+mod strict;
 
 pub use assignments::assignments_pass;
+pub use strict::StrictCode;
 
 #[cfg(feature = "test-util")]
 pub mod test_util;
@@ -44,12 +46,22 @@ pub struct TaintConfig {
     /// callee; the arguments are. What the coercion-methods pre-pass
     /// generates; implied by `skip_runtime_members`.
     pub skip_coercion_results: bool,
+    /// In strict code, the description of a member expression, and of a
+    /// `delete`, gets a last property `strict: true` (the runtime then fails
+    /// like the strict original, e.g. on an assignment to a frozen object).
+    /// Strictness is that of the source ([`StrictCode`], via [`SourceFacts`]).
+    pub strict_descriptions: bool,
 }
 
 impl Default for TaintConfig {
     /// Runtime `taintflow`, every member expression intercepted.
     fn default() -> Self {
-        TaintConfig { runtime_name: RUNTIME.into(), skip_runtime_members: false, skip_coercion_results: false }
+        TaintConfig {
+            runtime_name: RUNTIME.into(),
+            skip_runtime_members: false,
+            skip_coercion_results: false,
+            strict_descriptions: false,
+        }
     }
 }
 
@@ -106,18 +118,49 @@ pub fn is_transformed(comments: &dyn Comments, program: &Program) -> bool {
     marker::is_transformed(comments, program)
 }
 
+/// What the taint pass needs to know about the source as parsed, before
+/// lowering moved or dropped anything: computed with [`SourceFacts::of`] on
+/// the program right after parsing, for the configuration it will run with.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct SourceFacts {
+    /// The strict parts of the source; `Some` with
+    /// [`TaintConfig::strict_descriptions`].
+    strict: Option<StrictCode>,
+}
+
+impl SourceFacts {
+    /// The facts `config` needs about `program`, which must be the program as
+    /// parsed (no lowering, spans of the source).
+    pub fn of(program: &Program, config: &TaintConfig) -> Self {
+        SourceFacts { strict: config.strict_descriptions.then(|| StrictCode::of(program)) }
+    }
+}
+
 /// The taintflow pass: interception + release + marker.
 ///
 /// A program already carrying the marker among the leading comments of its
 /// top-level statements is left untouched (Babel `Program.enter` → `stop()`).
-pub fn taint_pass<'a>(comments: &'a dyn Comments, unresolved_mark: Mark, config: &'a TaintConfig) -> impl Pass + 'a {
-    TaintPass { comments, unresolved_mark, config }
+///
+/// `source`: [`SourceFacts::of`] the program before lowering, with the same
+/// `config` (strictness read off the lowered program would be wrong where
+/// lowering moved code, e.g. class heritage, computed keys, static members,
+/// or dropped a directive). Panics if it was computed for a configuration
+/// without [`TaintConfig::strict_descriptions`] and `config` has it.
+pub fn taint_pass<'a>(
+    comments: &'a dyn Comments,
+    unresolved_mark: Mark,
+    config: &'a TaintConfig,
+    source: &'a SourceFacts,
+) -> impl Pass + 'a {
+    TaintPass { comments, unresolved_mark, config, source }
 }
 
 struct TaintPass<'a> {
     comments: &'a dyn Comments,
     unresolved_mark: Mark,
     config: &'a TaintConfig,
+    source: &'a SourceFacts,
 }
 
 impl Pass for TaintPass<'_> {
@@ -125,7 +168,16 @@ impl Pass for TaintPass<'_> {
         if marker::is_transformed(self.comments, program) {
             return;
         }
-        program.visit_mut_with(&mut intercept::Intercept::new(self.unresolved_mark, self.config));
+        let strict = match self.config.strict_descriptions {
+            false => None,
+            true => Some(
+                self.source
+                    .strict
+                    .as_ref()
+                    .expect("taint_pass: strict_descriptions needs the SourceFacts of the source"),
+            ),
+        };
+        program.visit_mut_with(&mut intercept::Intercept::new(self.unresolved_mark, self.config, strict));
         marker::add(self.comments, program);
     }
 }

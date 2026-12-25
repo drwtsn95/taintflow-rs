@@ -67,10 +67,11 @@ export interface TransformOptions {
    * preset-env plugins (without `@babel/plugin-transform-`) left out of the
    * lowering. `block-scoping`: `let`/`const` kept (generator and async bodies
    * are still block scoped). `function-name`: anonymous function expressions
-   * are not given a name (`var f = function () {}` stays as it is). Another
-   * name is a `Transform` error.
+   * are not given a name (`var f = function () {}` stays as it is).
+   * `reserved-words`: identifiers spelled like ES3-only reserved words
+   * (`int`, `double`, …) are not renamed. Another name is a `Transform` error.
    */
-  lowering?: { exclude?: Array<'block-scoping' | 'function-name'> };
+  lowering?: { exclude?: Array<'block-scoping' | 'function-name' | 'reserved-words'> };
 
   // Pre-pass options.
   /**

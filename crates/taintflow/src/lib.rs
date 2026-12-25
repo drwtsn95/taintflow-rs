@@ -121,7 +121,9 @@ pub struct Options {
     /// `let`/`const` (block scoping still applies inside generator and async
     /// function bodies, which are lowered with regenerator); `function-name`
     /// leaves anonymous function expressions unnamed (the engine infers
-    /// their `name` from the binding). Another name fails the transform with
+    /// their `name` from the binding); `reserved-words` keeps identifiers
+    /// spelled like ES3-only reserved words (`int`, `double`, …) instead of
+    /// renaming them to `_int` etc. Another name fails the transform with
     /// [`Error::Transform`]. Each name is announced as
     /// `lowering-exclude:<name>` in [`FEATURES`].
     pub lowering_exclude: BTreeSet<String>,
@@ -300,6 +302,7 @@ pub const FEATURES: &[&str] = &[
     // Lowering options.
     "lowering-exclude:block-scoping",
     "lowering-exclude:function-name",
+    "lowering-exclude:reserved-words",
     // Pre-pass options.
     "source-markers",
     "coercion-methods",

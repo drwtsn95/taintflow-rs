@@ -275,6 +275,8 @@ fn err_code(r: &Value) -> &str {
         with(5, json!({})),
         with(6, json!({"exclude": ["function-name"]})),
         with(7, json!({"exclude": ["function-name", "block-scoping"]})),
+        with(8, json!({"exclude": ["reserved-words"]})),
+        with(9, json!({"exclude": ["reserved-words", "function-name", "block-scoping"]})),
     ];
     let (code, res, err) = session(&[], frames(&reqs));
     assert_eq!(code, 0, "{err}");
@@ -302,9 +304,23 @@ fn err_code(r: &Value) -> &str {
     let fname = transform(src, &o).unwrap();
     assert_eq!(res[6]["code"].as_str(), Some(fname.code.as_str()));
     assert!(fname.code.contains("var a=1;{var a1=2;}") && fname.code.ends_with("var f=function(){return f;};"), "{}", fname.code);
+    // `src` has no ES3-only reserved word; `double` is one.
+    assert_eq!(res[8]["code"].as_str(), Some(full.code.as_str()));
+    o.lowering_exclude.insert("block-scoping".into());
+    assert_eq!(res[9]["code"].as_str(), Some(both.code.as_str()));
+    let rw = |exclude: &[&str]| {
+        let reqs = vec![json!({"id": 1, "source": "function double() { return int }", "sourceType": "script", "filename": "u.js",
+            "options": {"runtimeName": "__rt", "lowering": {"exclude": exclude}}})];
+        let (code, res, err) = session(&[], frames(&reqs));
+        assert_eq!(code, 0, "{err}");
+        res[1]["code"].as_str().unwrap().to_string()
+    };
+    assert!(rw(&["reserved-words"]).contains("function double(){"));
+    assert!(rw(&[]).contains("function _double(){"));
     let features = res[0]["features"].as_array().unwrap();
     assert!(features.contains(&json!("lowering-exclude:block-scoping")));
     assert!(features.contains(&json!("lowering-exclude:function-name")));
+    assert!(features.contains(&json!("lowering-exclude:reserved-words")));
 }
 
 /// Errors (parse, nesting, limit, panic, bad field types) are answered and

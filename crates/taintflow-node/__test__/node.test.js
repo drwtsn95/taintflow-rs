@@ -1396,9 +1396,52 @@ test('lowering.exclude function-name: known name differences', async () => {
   assert.equal(full, want.replace('function(){', 'function v(){'));
 });
 
+const keepReservedWords = { runtimeName: '__rt', lowering: { exclude: ['reserved-words'] }, sourceMap: false };
+const keepAll = { runtimeName: '__rt', lowering: { exclude: ['block-scoping', 'function-name', 'reserved-words'] }, sourceMap: false };
+
+// Identifiers spelled like ES3-only reserved words keep their names: globals
+// the script declares are seen by `new Function`, `eval`, the global object
+// and later scripts, and globals defined elsewhere are read under their names.
+test('lowering.exclude reserved-words: names as in the source', async () => {
+  const words = ['abstract', 'boolean', 'byte', 'char', 'double', 'final', 'float', 'goto', 'int', 'long', 'native',
+    'short', 'synchronized', 'throws', 'transient', 'volatile'];
+  const src = `
+    var log = [];
+    var int = 1; function double(x) { return x * 2 } var o = { byte: 3, char() { return 4 } };
+    log.push(new Function('return int + double(int)')(), eval('typeof double'), typeof globalThis.int, globalThis.double === double);
+    log.push(o.byte, o.char(), o['byte'], Object.keys(o).join('+'));
+    function f(long, short) { try { throw long } catch (native) { var goto = native } return goto + short + final }
+    log.push(f(5, 6), f.length);
+    var abstract = { float: function float() { return typeof float } }; log.push(abstract.float(), abstract.float.name);
+    var boolean = 7; log.push((function () { return eval('boolean') })());
+    ${words.map((w) => `var ${w}_ = typeof ${w};`).join(' ')}
+    console.log(log.join());`;
+  const prelude = 'globalThis.final = 100;';
+  const run = async (code) => {
+    const r = await runScript(prelude + code);
+    // A later script sees the globals.
+    const later = require('node:vm').runInContext('[typeof int, typeof double, typeof abstract, typeof volatile_].join()', r.ctx);
+    return r.log + ' / ' + later;
+  };
+  const original = await run(src);
+  assert.equal(original, '3,function,number,true,3,4,3,byte+char,111,2,function,float,7 / number,function,object,string');
+  for (const o of [keepReservedWords, keepAll]) {
+    const out = transform(src, { ...opts, ...o }).code;
+    assert.equal(await run(out), original, JSON.stringify(o));
+    for (const w of words) assert.ok(!out.includes('_' + w), `${JSON.stringify(o)}: _${w}`);
+  }
+  // Full lowering renames them: `new Function` sees no `int`.
+  const full = await run(transform(src, { ...opts, runtimeName: '__rt', sourceMap: false }).code);
+  assert.match(full, /^THROW ReferenceError: int is not defined \/ undefined,undefined,undefined,undefined$/);
+  // The same in a module.
+  const m = 'import * as ns from "node:path"; export var int = 1; export function double() { return int * 2 } console.log(int, double(), double.name, typeof ns.join);';
+  assert.equal(runIdentity(m, 'module'), '1 2 double function\n');
+  assert.equal(runIdentity(transform(m, { ...opts, ...keepAll, sourceType: 'module' }).code, 'module'), '1 2 double function\n');
+});
+
 test('lowering.exclude: unknown names and wrong types are Transform errors', () => {
   for (const [lowering, msg] of [
-    [{ exclude: ['transform-function-name'] }, /^unknown lowering\.exclude name "transform-function-name" \(known: block-scoping, function-name\)$/],
+    [{ exclude: ['transform-function-name'] }, /^unknown lowering\.exclude name "transform-function-name" \(known: block-scoping, function-name, reserved-words\)$/],
     [{ exclude: 'block-scoping' }, /^options\.lowering\.exclude must be an array of strings, got "block-scoping"$/],
     [{ exclude: ['block-scoping', 1] }, /^options\.lowering\.exclude\[1\] must be a string, got a number$/],
     [['block-scoping'], /^options\.lowering must be an object, got an array$/],

@@ -363,6 +363,20 @@ Lowering (the ES5 lowering, `@babel/preset-env` without targets):
     with static fields is named `_class`; Babel names both after the binding (renaming
     the outer binding to `_K` in the first case). `toString()` of a lowered function shows the
     lowered text in every case.
+  - `reserved-words`: identifiers spelled like a word that was reserved only in ES3
+    (`abstract`, `boolean`, `byte`, `char`, `double`, `final`, `float`, `goto`, `int`,
+    `long`, `native`, `short`, `synchronized`, `throws`, `transient`, `volatile`) keep
+    their names. With the plugin every such binding and reference is renamed (`var int`
+    becomes `var _int`, `function double() {}` becomes `function _double() {}`), top-level
+    and global ones included, so a global the source declares is not there under its name
+    for other scripts, `window.int`, `new Function("return int")` or direct `eval`, and a
+    reference to a global defined elsewhere reads `_int`. They are ordinary identifiers in
+    ES5 and later engines. Property names are not affected either way (`o.int`,
+    `{int: 1}`); member and key quoting (`o["class"]`) is done by the
+    member-expression-literals and property-literals plugins, which still run.
+    Identifiers spelled like an ES5 keyword that lowering itself produces (a class
+    assigned to the key `class` becomes `function _class() {}`) are still renamed: the
+    source cannot bind such a name.
 
 Pre-passes (on the program as parsed, before anything changes it):
 
@@ -463,7 +477,7 @@ body is read (so a garbled length cannot make the server swallow later requests)
 **Handshake.** On start, before reading anything, the server sends:
 
 ```json
-{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location","assign-location-classic","for-in","lowering-exclude:block-scoping","lowering-exclude:function-name"]}
+{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location","assign-location-classic","for-in","lowering-exclude:block-scoping","lowering-exclude:function-name","lowering-exclude:reserved-words"]}
 ```
 
 `version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
@@ -497,6 +511,7 @@ later versions add entries, so check for the ones you need rather than comparing
 | `for-in` | the option `forIn` |
 | `lowering-exclude:block-scoping` | `"block-scoping"` in the option `lowering.exclude` |
 | `lowering-exclude:function-name` | `"function-name"` in the option `lowering.exclude` |
+| `lowering-exclude:reserved-words` | `"reserved-words"` in the option `lowering.exclude` |
 | `source-markers` | the option `sourceMarkers` |
 | `coercion-methods` | the option `coercionMethods` |
 | `dynamic-import` | the option `dynamicImport` |
@@ -692,6 +707,9 @@ Details and numbers: [docs/perf.md](docs/perf.md).
 - Names of temporaries and the placement of their `var`s differ.
 - Regex `v` flag is kept verbatim; regexes with `s`, `u` or `y` become `new RegExp(...)`.
 - User top-level names are never renamed; generated helpers get fresh names instead.
+  (Exception: names that were reserved words in ES3, such as `int` or `double`, are
+  renamed `_int` etc. by the reserved-words plugin, as everywhere; see
+  `lowering.exclude` `reserved-words`.)
 - A marker after a directive prologue counts as "already transformed".
 - `(o?.m)(f())` is lowered to `(… : o.m.bind(o))(f())`, as Babel does: if `o.m` is
   not a function, the `TypeError` (reading `bind`) comes before `f()` is evaluated.

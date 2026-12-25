@@ -112,6 +112,20 @@
 //!   code keeps that syntactic position. Class lowering names the
 //!   constructor function itself (`transform-classes`, not this plugin), as
 //!   before.
+//! - `reserved-words`: env without `ReservedWords` (with block scoping
+//!   excluded too, the ES3 stage run after regenerator is only
+//!   `property_literals` and `member_expression_literals`). A binding or
+//!   reference spelled like a word reserved only in ES3 (`abstract`,
+//!   `boolean`, `byte`, `char`, `double`, `final`, `float`, `goto`, `int`,
+//!   `long`, `native`, `short`, `synchronized`, `throws`, `transient`,
+//!   `volatile`) keeps its name; with the pass it becomes `_int` etc., also
+//!   a global one, so `new Function`, direct `eval`, another script or
+//!   `window.int` no longer see the source's name. These are ordinary
+//!   identifiers in ES5 and later. Property names were never renamed by the
+//!   pass; quoting of keys and member names (`o["class"]`) belongs to the
+//!   member-expression- and property-literals passes, which stay.
+//!   [`KeywordIdents`] is independent of it: it renames identifiers spelled
+//!   like an ES5 keyword, which only lowering can produce.
 //!
 //! ³ In SWC the `TypeOfSymbol` feature also enables the `instanceof` →
 //!   `_instanceof(a, B)` helper transform, which preset-env does not have
@@ -145,7 +159,7 @@ use crate::timing::stage;
 use swc_ecma_compat_es2015::{
     generator::generator, generator_block_scoped_functions, generator_block_scoping, work_budget,
 };
-use swc_ecma_compat_es3::es3;
+use swc_ecma_compat_es3::{es3, member_expression_literals, property_literals};
 use swc_ecma_preset_env::{transform_from_env, Config, EnvConfig, Feature, FeatureOrModule, Targets, Versions};
 
 /// The preset-env plugins that [`lower`] leaves out (see the module docs).
@@ -153,10 +167,11 @@ use swc_ecma_preset_env::{transform_from_env, Config, EnvConfig, Feature, Featur
 pub(crate) struct Exclude {
     pub(crate) block_scoping: bool,
     pub(crate) function_name: bool,
+    pub(crate) reserved_words: bool,
 }
 
 /// Names accepted in `Options::lowering_exclude`.
-pub(crate) const EXCLUDABLE: &[&str] = &["block-scoping", "function-name"];
+pub(crate) const EXCLUDABLE: &[&str] = &["block-scoping", "function-name", "reserved-words"];
 
 impl Exclude {
     pub(crate) fn from_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Result<Self, String> {
@@ -165,6 +180,7 @@ impl Exclude {
             match n.as_str() {
                 "block-scoping" => e.block_scoping = true,
                 "function-name" => e.function_name = true,
+                "reserved-words" => e.reserved_words = true,
                 _ => return Err(format!("unknown lowering.exclude name {n:?} (known: {})", EXCLUDABLE.join(", "))),
             }
         }
@@ -205,6 +221,9 @@ pub(crate) fn lower(
     ];
     if exclude_plugins.function_name {
         exclude.push(Feature::FunctionName);
+    }
+    if exclude_plugins.reserved_words {
+        exclude.push(Feature::ReservedWords);
     }
     // The passes after block scoping in env, run below.
     let split = exclude_plugins.block_scoping;
@@ -267,7 +286,12 @@ pub(crate) fn lower(
             stage("generator_block_scoping", || program.mutate(generator_block_scoping(unresolved_mark)));
             stage("regenerator", || program.mutate(generator(unresolved_mark, Some(comments))));
             // Env's ES3 passes (`dynamic_import: true` keeps `import`).
-            stage("es3", || program.mutate(es3(true)));
+            if exclude_plugins.reserved_words {
+                // A hand-copied subset of `es3()`: a change there must be mirrored here.
+                stage("es3", || program.mutate((property_literals(), member_expression_literals())));
+            } else {
+                stage("es3", || program.mutate(es3(true)));
+            }
         }
         stage("typeof_symbol", || program.mutate(typeof_symbol(Default::default())));
         // Nothing hidden: the restoring walk would change nothing.

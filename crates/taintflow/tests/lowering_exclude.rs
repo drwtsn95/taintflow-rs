@@ -23,11 +23,14 @@ const BS: &[&str] = &["block-scoping"];
 
 const FN: &[&str] = &["function-name"];
 const ALL: &[&str] = &["block-scoping", "function-name"];
+const RW: &[&str] = &["reserved-words"];
+const ALL3: &[&str] = &["block-scoping", "function-name", "reserved-words"];
 
 #[test]
 fn feature_is_listed() {
     assert!(FEATURES.contains(&"lowering-exclude:block-scoping"));
     assert!(FEATURES.contains(&"lowering-exclude:function-name"));
+    assert!(FEATURES.contains(&"lowering-exclude:reserved-words"));
 }
 
 /// `let`/`const` stay, a block binding shadowing a top-level one keeps its
@@ -243,5 +246,88 @@ fn function_name_changes_nothing_else() {
     ] {
         assert_eq!(run(src, FN), run(src, &[]), "{src}");
         assert_eq!(run(src, ALL), run(src, BS), "{src}");
+    }
+}
+
+/// The spec vector's `function double() {}`: kept (full lowering renames it
+/// `_double`).
+#[test]
+fn reserved_words_spec_vector() {
+    let src = "function double() {}";
+    assert_eq!(run(src, RW), "/* taintflow:transformed */function double(){}");
+    assert_eq!(run(src, ALL3), "/* taintflow:transformed */function double(){}");
+    assert_eq!(run(src, &[]), "/* taintflow:transformed */function _double(){}");
+    // The spec vector's block-scoping, function-name and reserved-words parts.
+    let src = "let a = 1; const b = () => a; { let a = 2; } var f = function () { return f }; function double() {}";
+    assert_eq!(
+        run(src, ALL3),
+        "/* taintflow:transformed */let a=1;const b=function(){return a;};{let a=2;}var f=function(){return f;};function double(){}"
+    );
+}
+
+/// Every ES3-only reserved word keeps its name as a binding (`var`, `let`,
+/// function, parameter, catch parameter, class, import) and as a reference,
+/// global ones included; with the pass each becomes `_<word>`.
+#[test]
+fn reserved_words_keep_names() {
+    const WORDS: &[&str] = &[
+        "abstract", "boolean", "byte", "char", "double", "final", "float", "goto", "int", "long", "native", "short",
+        "synchronized", "throws", "transient", "volatile",
+    ];
+    for w in WORDS {
+        let src = format!("var {w} = 1; function f({w}) {{ try {{}} catch ({w}) {{}} return {w} }} g({w}, o.{w});");
+        let want = format!("var {w}=1;function f({w}){{try{{}}catch({w}){{}}return {w};}}g({w},o[\"{w}\"]);");
+        // Lowering alone (input marked as transformed), then with instrumentation.
+        let marked = format!("/* taintflow:transformed */{src}");
+        assert_eq!(transform(&marked, &opts(RW, SourceType::Script)).unwrap().code, format!("/* taintflow:transformed */{want}"), "{w}");
+        assert_eq!(transform(&marked, &opts(ALL3, SourceType::Script)).unwrap().code, format!("/* taintflow:transformed */{want}"), "{w}");
+        let full = transform(&marked, &opts(&[], SourceType::Script)).unwrap().code;
+        assert!(full.contains(&format!("var _{w}=1;")) && full.contains(&format!("g(_{w},o[\"{w}\"])")), "{w}: {full}");
+        assert!(!run(&src, RW).contains(&format!("_{w}")), "{w}");
+    }
+    let src = "/* taintflow:transformed */let int = 1; class float { m() { return float } } function* g(char) { let byte = yield char; return byte }";
+    let out = run(src, ALL3);
+    assert!(out.contains("let int=1;let float=function(){") && out.contains("function g(char){var byte;"), "{out}");
+    assert!(!out.contains("_int") && !out.contains("_float") && !out.contains("_char") && !out.contains("_byte"), "{out}");
+    let m = transform("import { int } from 'a'; export function char() { return int } export { int as long };", &opts(RW, SourceType::Module))
+        .unwrap()
+        .code;
+    assert_eq!(m, "/* taintflow:transformed */import{int}from\"a\";export function char(){return int;}export{int as long};");
+    // With the pass the bindings are renamed, the module's API is not.
+    let full = transform("import { int } from 'a'; export function char() { return int } export { int as long };", &opts(&[], SourceType::Module))
+        .unwrap()
+        .code;
+    assert!(full.ends_with("import{int as _int}from\"a\";function _char(){return _int;}export{_int as long};export{_char as char};"), "{full}");
+}
+
+/// Property names are never renamed; quoting by the member-expression- and
+/// property-literals passes stays. Keyword-named functions made by lowering
+/// (a class under the key `class`) are still renamed, the source cannot
+/// bind such a name.
+#[test]
+fn reserved_words_leave_properties_and_keywords() {
+    let src = "/* taintflow:transformed */var o = {int: 1, \"char\": 2, class: 3}; o.byte = o.int; o[\"goto\"] = o.class;";
+    let want = "/* taintflow:transformed */var o={int:1,char:2,\"class\":3};o[\"byte\"]=o[\"int\"];o[\"goto\"]=o[\"class\"];";
+    assert_eq!(run(src, RW), want);
+    assert_eq!(run(src, &[]), want);
+    assert_eq!(run(src, ALL3), want);
+    let src = "/* taintflow:transformed */var k = {class: class extends B {}};";
+    for ex in [RW, ALL3, &[][..]] {
+        let out = run(src, ex);
+        assert!(out.contains("function _class(){") && !out.contains("function class"), "{ex:?}: {out}");
+    }
+}
+
+/// Programs without such a word are unchanged by the exclusion.
+#[test]
+fn reserved_words_change_nothing_else() {
+    for src in [
+        "function f() { return f } var x = function named() {}; a.b = 1; let c = {d: 2}; c.e = c['f'];",
+        "class K { m() { return 1 } } let [p, ...q] = r; for (const i of j) k(`${i}`);",
+        "async function a(x) { for (let i of x) await i; } function* g() { yield 1 } var s = {...t};",
+    ] {
+        assert_eq!(run(src, RW), run(src, &[]), "{src}");
+        assert_eq!(run(src, ALL3), run(src, ALL), "{src}");
+        assert_eq!(run(src, &["block-scoping", "reserved-words"]), run(src, BS), "{src}");
     }
 }

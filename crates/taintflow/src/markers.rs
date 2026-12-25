@@ -166,6 +166,11 @@ impl Markers {
         }
     }
 
+    /// The original position of each internal one.
+    pub(crate) fn internal_positions(&self) -> impl Iterator<Item = (BytePos, BytePos)> + '_ {
+        self.fixups.iter().map(|(&k, &v)| (k, v))
+    }
+
     fn is_internal(&self, p: BytePos) -> bool {
         p.0 >= self.start && p.0 < self.end
     }

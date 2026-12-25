@@ -172,8 +172,7 @@ impl<'a> Intercept<'a> {
         match self.strict {
             None => false,
             Some(_) if self.strict_fn => true,
-            Some(c) if !span.is_dummy() => c.contains(span),
-            Some(_) => self.strict_here,
+            Some(c) => c.resolve(span).map_or(self.strict_here, |s| c.contains(s)),
         }
     }
 
@@ -181,8 +180,8 @@ impl<'a> Intercept<'a> {
     fn enter(&mut self, span: Span) -> bool {
         let outer = self.strict_here;
         if let Some(c) = self.strict {
-            if !span.is_dummy() {
-                self.strict_here = c.contains(span);
+            if let Some(s) = c.resolve(span) {
+                self.strict_here = c.contains(s);
             }
         }
         outer

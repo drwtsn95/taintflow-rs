@@ -187,6 +187,15 @@ impl SourceFacts {
         let strict = config.strict_descriptions || config.direct_eval;
         SourceFacts { strict: strict.then(|| StrictCode::of_in(program, config.strict_context)) }
     }
+
+    /// Declares where positions below the source stand in it (internal
+    /// position -> original one), for passes that tagged spans of the
+    /// program with such positions after [`SourceFacts::of`].
+    pub fn unmark(&mut self, internal: impl IntoIterator<Item = (swc_core::common::BytePos, swc_core::common::BytePos)>) {
+        if let Some(s) = &mut self.strict {
+            s.unmark(internal.into_iter().collect());
+        }
+    }
 }
 
 /// The taintflow pass: interception + release + marker.

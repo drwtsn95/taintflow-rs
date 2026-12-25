@@ -431,7 +431,7 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         let significant = significant_len(&fm, &input_comments);
         // What the taint pass needs from the source (strictness), before
         // the pre-passes and lowering.
-        let facts = taintflow_transform::SourceFacts::of(&program, &taint);
+        let mut facts = taintflow_transform::SourceFacts::of(&program, &taint);
 
         // Pre-passes (on the source as parsed).
         // Source markers: skipped when already transformed (the markers
@@ -447,6 +447,9 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         if opts.coercion_methods && !transformed {
             let runtime = opts.runtime_name.as_deref().unwrap_or(taintflow_transform::RUNTIME);
             stage("coercion", || coerce::pre_pass(&mut program, runtime, markers.as_mut()));
+        }
+        if let Some(m) = &markers {
+            facts.unmark(m.internal_positions());
         }
         // Dynamic import: also when already transformed. The form is that of
         // the program as parsed (script or module).

@@ -16,6 +16,8 @@
 //! of the lowered program with a `"use strict"` directive (the wrapper
 //! function of a lowered class) is strict as a whole.
 
+use std::collections::HashMap;
+
 use swc_core::common::{BytePos, Span, Spanned};
 use swc_core::ecma::ast::*;
 use swc_core::ecma::visit::{Visit, VisitWith};
@@ -28,6 +30,12 @@ pub struct StrictCode {
     program: bool,
     /// Disjoint byte ranges `[lo, hi]`, sorted.
     ranges: Vec<(BytePos, BytePos)>,
+    /// The first position of the source: a span starting below it is not a
+    /// position of the source (the source-markers pre-pass tags spans with
+    /// positions of an internal file placed before the source).
+    floor: BytePos,
+    /// The original position of each internal one (see [`Self::unmark`]).
+    internal: HashMap<BytePos, BytePos>,
 }
 
 impl StrictCode {
@@ -40,20 +48,21 @@ impl StrictCode {
     /// [`StrictCode::of`] for a program that runs in a strict context
     /// (`strict_context`: as if the script began with `"use strict"`).
     pub fn of_in(program: &Program, strict_context: bool) -> Self {
+        let floor = program.span().lo;
         let whole = strict_context
             || match program {
                 Program::Module(_) => true,
                 Program::Script(s) => has_use_strict(&s.body),
             };
         if whole {
-            return StrictCode { program: true, ranges: vec![] };
+            return StrictCode { program: true, ranges: vec![], floor, internal: HashMap::default() };
         }
         let mut c = Collect { ranges: vec![] };
         program.visit_with(&mut c);
         // No range is collected inside another one, so once sorted they are
         // disjoint.
         c.ranges.sort_unstable();
-        StrictCode { program: false, ranges: c.ranges }
+        StrictCode { program: false, ranges: c.ranges, floor, internal: HashMap::default() }
     }
 
     /// The whole program is strict.
@@ -61,7 +70,26 @@ impl StrictCode {
         self.program
     }
 
-    /// Whether a node with this (non-dummy) span is strict code: it lies
+    /// Tells where the internal positions below the source stand in it
+    /// (internal position -> original one): the source-markers pre-pass
+    /// tags spans of functions, bodies and first statements with them.
+    pub fn unmark(&mut self, internal: HashMap<BytePos, BytePos>) {
+        self.internal = internal;
+    }
+
+    /// `span` as a span of the source as parsed; `None` for a dummy span,
+    /// or an internal position that stands for none. Such code takes the
+    /// strictness of the place it sits at, like generated code.
+    pub(crate) fn resolve(&self, span: Span) -> Option<Span> {
+        let pos = |p: BytePos| match p {
+            _ if p.is_dummy() => None,
+            _ if p >= self.floor => Some(p),
+            _ => self.internal.get(&p).copied(),
+        };
+        Some(Span::new(pos(span.lo)?, pos(span.hi)?))
+    }
+
+    /// Whether a node with this (source) span is strict code: it lies
     /// entirely inside a strict range. A node that only starts in one is
     /// outside it (`function () { "use strict" }.call(x)` is sloppy, only the
     /// function is strict).

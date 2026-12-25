@@ -136,3 +136,45 @@ fn without_lowering() {
 fn feature_is_listed() {
     assert!(FEATURES.contains(&"strict-descriptions"));
 }
+
+/// `strict:true` count of the output, with or without source markers.
+fn strict_count(src: &str, markers: bool, lowering: Lowering) -> usize {
+    let mut o = Options::new(SourceType::Script, "u.js");
+    o.runtime_name = Some("__rt".into());
+    o.strict_descriptions = true;
+    o.lowering = lowering;
+    if markers {
+        o.source_markers = Some(taintflow::SourceMarkers::new("S"));
+    }
+    let code = transform(src, &o).unwrap_or_else(|e| panic!("{src}: {e}")).code;
+    code.matches("strict:true").count()
+}
+
+/// Source markers retag the spans of functions, bodies and first statements
+/// with positions below the source; the code generated from them keeps the
+/// strictness of its place.
+#[test]
+fn source_markers_keep_strictness() {
+    let repro = r#"try{"use strict"; class g { m(){ let {d:e} = h.get(); return e } } }catch(x){}"#;
+    let mut o = Options::new(SourceType::Script, "u.js");
+    o.runtime_name = Some("__rt".into());
+    o.strict_descriptions = true;
+    o.source_markers = Some(taintflow::SourceMarkers::new("S"));
+    let code = transform(repro, &o).unwrap().code;
+    assert!(code.contains(r#"property:()=>new __rt.RValue("d"),strict:true"#), "{code}");
+
+    let samples = [
+        repro,
+        "'use strict'; class A extends B { constructor(x = a.b) { super(x.c); } static s = q.r; get v() { return this.w.x } }",
+        "class A { m(a = b.c, {d} = e.f) { return a.g + d.h } static { z.y = 1 } }",
+        "function* g(a) { 'use strict'; var x = b.c; var y = yield a.d; return x.e }",
+        "function* g(a = b.c) { var x = yield a.d; return x.e } class K { *m() { yield p.q } }",
+        "var o = { m(x) { 'use strict'; return x.c }, n(y = d.e) { return y.f } }; (function () { 'use strict'; return (z = w.v) => z.u })();",
+        "async function f() { 'use strict'; for (const {a} of b.c) await a.d } class C { async m({e} = f.g) { await e.h } }",
+    ];
+    for lowering in [Lowering::Es5, Lowering::None] {
+        for src in samples {
+            assert_eq!(strict_count(src, true, lowering), strict_count(src, false, lowering), "{lowering:?}: {src}");
+        }
+    }
+}

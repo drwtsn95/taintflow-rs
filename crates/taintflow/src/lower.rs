@@ -42,7 +42,7 @@
 //! | transform-literals                        | codegen with `target = Es5` (binary/octal numbers, `\u{…}`) |
 //! | transform-function-name                   | env es2015 (`FunctionName`)                                 |
 //! | transform-arrow-functions                 | env `es2015::arrow` (`ArrowFunctions`)                      |
-//! | transform-block-scoped-functions          | env `es2015::block_scoped_functions`                        |
+//! | transform-block-scoped-functions          | env `es2015::block_scoped_functions` (Annex B.3.3 ⁴)        |
 //! | transform-classes                         | env `es2015::classes` (`Classes`)                           |
 //! | transform-object-super                    | env `es2015::object_super` (`ObjectSuper`)                  |
 //! | transform-shorthand-properties            | env es2015 (`ShorthandProperties`)                          |
@@ -132,13 +132,20 @@
 //!   (`@babel/plugin-transform-instanceof` is not part of it). It would turn
 //!   every `instanceof` BinaryExpression into a CallExpression, so the
 //!   feature is excluded and only `typeof_symbol` is run.
+//! ⁴ Patched (vendor/README.md): in sloppy mode code a plain function
+//!   declared in a block gets a block binding `_$f`, and, unless a `let`,
+//!   `const`, `class` or parameter around it has the name, also a `var f` of
+//!   the enclosing function or script, assigned where the declaration was
+//!   (`{ function f() {} }` → `var f; { var _$f = function f() {}; f = _$f; }`).
+//!   Async functions are plain by then: their ids are passed in
+//!   (`set_async_declarations`, [`AsyncDecls`]).
 
 use rustc_hash::FxHashSet as HashSet;
 use std::sync::Mutex;
 
 use swc_core::atoms::Atom;
 use swc_core::common::comments::SingleThreadedComments;
-use swc_core::common::{Mark, SyntaxContext};
+use swc_core::common::{BytePos, Mark, SyntaxContext};
 use swc_core::ecma::ast::{
     ArrowExpr, BindingIdent, CallExpr, Callee, CatchClause, Class, ClassDecl, ClassExpr, Constructor, Decl,
     DefaultDecl, DoWhileStmt, ExportDecl, ExportDefaultDecl, Expr, FnDecl, FnExpr, ForInStmt, ForOfStmt, ForStmt,
@@ -157,7 +164,8 @@ use swc_core::ecma::transforms::compat::es2015::typeof_symbol;
 use swc_core::ecma::transforms::proposal::explicit_resource_management::explicit_resource_management;
 use crate::timing::stage;
 use swc_ecma_compat_es2015::{
-    generator::generator, generator_block_scoped_functions, generator_block_scoping, work_budget,
+    generator::generator, generator_block_scoped_functions, generator_block_scoping, set_async_declarations,
+    work_budget,
 };
 use swc_ecma_compat_es3::{es3, member_expression_literals, property_literals};
 use swc_ecma_preset_env::{transform_from_env, Config, EnvConfig, Feature, FeatureOrModule, Targets, Versions};
@@ -256,13 +264,19 @@ pub(crate) fn lower(
     if split {
         stage("user_lexical", || program.visit_with(&mut lexical));
     }
+    // Async function declarations, which Annex B.3.3 leaves alone (see
+    // `set_async_declarations`).
+    let mut async_decls = AsyncDecls { ids: HashSet::default() };
+    stage("async_decls", || program.visit_with(&mut async_decls));
+    set_async_declarations(async_decls.ids);
     work_budget::set(crate::stack::lowering_work(significant), crate::stack::pattern_work(significant));
-    // Unlimited again however this ends (a panic in a pass included), for
-    // whatever runs next on this thread.
+    // Unlimited again, and no async declarations, however this ends (a
+    // panic in a pass included), for whatever runs next on this thread.
     struct Unlimited;
     impl Drop for Unlimited {
         fn drop(&mut self) {
             work_budget::set(u64::MAX, u64::MAX);
+            set_async_declarations(HashSet::default());
         }
     }
     let unlimited = Unlimited;
@@ -339,6 +353,22 @@ pub(crate) fn lower(
         },
     )));
     Ok(())
+}
+
+/// The source's async function (and async generator) declarations.
+struct AsyncDecls {
+    /// The start of each one's name (one declaration each, unlike an id: a
+    /// plain function of the same name may share its binding).
+    ids: HashSet<BytePos>,
+}
+
+impl Visit for AsyncDecls {
+    fn visit_fn_decl(&mut self, f: &FnDecl) {
+        if f.function.is_async && !f.ident.span.is_dummy() {
+            self.ids.insert(f.ident.span.lo);
+        }
+        f.visit_children_with(self);
+    }
 }
 
 /// Bindings the source declares with `let`, `const`, `using` or `class`,

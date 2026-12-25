@@ -301,6 +301,62 @@ from `lib.rs`; `block_scoping()` and `block_scoped_functions()` are unchanged
 
 Both expect async functions to be generators already (async-to-generator).
 
+Part 3: block-scoped functions follow Annex B.3.3 (`block_scoped_fn.rs`, in
+both entry points). Upstream turns a function declared in a block into
+`let f = function f() {}` at the start of the block, with the binding the
+resolver gave it; in sloppy mode code the resolver hoists that binding to the
+enclosing function (or script), so references outside the block named it too
+and block scoping renamed all of them to `_$f`: no `var f` of the function, no
+global `f` for another script. Where a `let f` (or `const`, `class`,
+parameter) around the block clashes, the resolver still hoists the
+declaration, but binds references inside the block to that `let`.
+
+Now, in sloppy mode code (not in a module, a class or a "use strict"
+function), the references inside the block get a binding of their own, and
+the declaration becomes a `let` of it, with the function named as in the
+source (`let _$f = function f() {}`; a declaration that refers to its own name
+is kept as upstream does, where Annex B applies):
+
+- Annex B applies (a plain function, not a generator or async function, and
+  no `let`, `const`, `class`, `using`, destructuring catch parameter or
+  parameter of that name in an enclosing scope up to the function, the
+  block's own `let`s included): the binding is `_$f`, `var f` is declared at
+  the start of the function (after its directives) or script, and `f = _$f;`
+  is put where the declaration was, so it runs each time the declaration is
+  evaluated (every loop iteration). As engines do, a plain function of the
+  same name declared in an enclosing block does not prevent it (a generator or
+  async one does). Where block scoping is
+  not applied (outside generator bodies with `generator_block_scoped_functions`)
+  the declaration is kept instead: the engine does the same.
+- It does not: the binding is a new `f` (`_$f` where block scoping is not
+  applied), every reference inside the block that is not to a binding
+  declared there is to it, references outside the block no longer name it,
+  and no `var` is declared. Also where block scoping is not applied: kept, the
+  declaration of a lowered async function (a plain function by then) would
+  be hoisted by the engine, and so would one whose clashing `let` the renamer
+  renamed. Async function declarations are recorded before lowering, by the
+  start of their name (`set_async_declarations`, thread-local, set by the
+  caller): not by id, which a plain function of the same name in the same
+  function shares. A `let` of the
+  block itself named like the function is a `for (let f of …)` head moved into
+  the body by `for…of` lowering (which runs before this pass where block
+  scoping is not applied); its declaration keeps its binding.
+
+A generator or async function declared directly in a `case` clause of sloppy
+mode code (upstream keeps it: once lowered it would be a plain function, which
+the engine makes a `var` of the enclosing function too) is the switch's own,
+hoisted to the start of its case block: `switch (d) { case 1: function* f()
+{} }` becomes `{ let _$f = function* f() {}; switch (d) { case 1: } }` (also
+where block scoping is not applied), with the references inside the cases to
+`_$f`; the discriminant stays outside that scope.
+
+Left as before: a name bound by an enclosing simple catch parameter (B.3.5:
+the engine assigns the function's `var`, which is not the binding the resolver
+gives references outside the `catch`), `arguments`, and blocks inside `with`
+(the assignment would go to the object's property). Declarations that are not
+directly in a block (`if (a) function f() {}`, `case` clauses, labelled
+declarations of plain functions) were never changed and stay so.
+
 ### Re-applying on an swc upgrade
 
 As for `swc_ecma_transforms_base` above: if the new version still has the

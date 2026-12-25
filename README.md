@@ -749,6 +749,17 @@ Details and numbers: [docs/perf.md](docs/perf.md).
   generator and async bodies stays a function declaration; Babel with the same
   `exclude` turns it into a `let` (`if (a) { function f() {} } f()` then throws in
   sloppy mode). Inside those bodies both block-scope it as with full lowering.
+- In sloppy mode code, a plain function (not a generator or async function) declared in
+  a block is also a `var` of the enclosing function or script (Annex B.3.3; a global for a script), `undefined` until the
+  declaration is evaluated, which assigns it: `{ function g() {} } g()` becomes
+  `var g; { var _$g = function g() {}; g = _$g; } g()`, and another script sees
+  `globalThis.g`. Not where a `var g` would clash with a `let`, `const`, `class` or
+  parameter around the block, nor in strict mode code or modules; there the function
+  is only the block's, also with `lowering.exclude: ["block-scoping"]`. A generator or
+  async function declared in a `case` clause stays the switch's own. Babel's
+  `transform-block-scoped-functions` renames the function (`_g`) and leaves `g()`
+  outside the block unresolved. Left as before: a name bound by an enclosing simple
+  catch parameter, `arguments`, and blocks inside `with`.
 - With `lowering: {exclude: ["function-name"]}`, an anonymous generator function
   expression or generator method (`var g = function* () {}`, `{*m() {}}`) keeps the
   `name` the engine infers (`g`, `m`); in the Babel reference with the same `exclude`,
@@ -807,7 +818,8 @@ and from re-walking nested blocks while hoisting (quadratic).
 `else if` chain; accepted input parses exactly as before. `swc_ecma_compat_es2015` 58.0.1
 is vendored with a block-scoping conflict analysis that is no longer cubic in the nesting
 depth (output byte-identical), and with block scoping (and block-scoped functions)
-applied to generator function bodies only, for `lowering.exclude: ["block-scoping"]`. `swc_ecma_compat_es2022` 56.0.3 is vendored so that
+applied to generator function bodies only, for `lowering.exclude: ["block-scoping"]`, and
+with block-scoped functions following Annex B.3.3 in sloppy mode code (below). `swc_ecma_compat_es2022` 56.0.3 is vendored so that
 `(a?.b)()` keeps `this` = `a` when the optional chain is lowered, as in Babel. See [vendor/README.md](vendor/README.md).
 
 ## License

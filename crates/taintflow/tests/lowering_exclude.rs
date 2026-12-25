@@ -88,9 +88,10 @@ fn block_functions_outside_generators() {
     let out = run("if (a) { function f(){} } f();", BS);
     assert!(out.contains("){function f(){}}"), "{out}");
     let out = run("function* g() { { function f(){} } yield f; }", BS);
-    // Hoisted out of its block: renamed, as with full lowering (`f` after
-    // the block is a global).
-    assert!(out.contains("function g(){var _$f;"), "{out}");
+    // Block scoped as with full lowering: a block binding `_$f`, and `f`, a
+    // `var` of the generator (Annex B), assigned where it was declared.
+    assert!(out.contains("function g(){var f,_$f;"), "{out}");
+    assert!(out.contains("{_$f=function f(){};f=_$f;}return[4,f];"), "{out}");
 }
 
 /// Lowering moves parameters into the body and unpacks destructured `var`

@@ -172,6 +172,13 @@ fn source_markers_keep_strictness() {
         "var o = { m(x) { 'use strict'; return x.c }, n(y = d.e) { return y.f } }; (function () { 'use strict'; return (z = w.v) => z.u })();",
         "async function f() { 'use strict'; for (const {a} of b.c) await a.d } class C { async m({e} = f.g) { await e.h } }",
     ];
+    // A strict generator is lowered to a state machine whose function and
+    // switch take the span of the original body: all five descriptions stay
+    // strict (four of them before the fix).
+    let gen = "function* g(a) { 'use strict'; var x = b.c; var y = yield a.d; return x.e }";
+    assert_eq!(strict_count(gen, false, Lowering::Es5), 5);
+    assert_eq!(strict_count(gen, true, Lowering::Es5), 5);
+
     for lowering in [Lowering::Es5, Lowering::None] {
         for src in samples {
             assert_eq!(strict_count(src, true, lowering), strict_count(src, false, lowering), "{lowering:?}: {src}");

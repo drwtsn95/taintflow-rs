@@ -92,7 +92,7 @@ patch on every unit of the benchmark corpus.
 Upstream: crates.io `swc_ecma_parser` **48.1.1** (the version `swc_core = "=86.0.2"`
 depends on), wired in with `[patch.crates-io]` in the root `Cargo.toml`. The crate
 is unchanged apart from `swc_ecma_parser.patch` (`src/error.rs`, `src/lexer/mod.rs`,
-`src/parser/{mod,expr,stmt,pat,class_and_fn}.rs`).
+`src/parser/{mod,expr,stmt,pat,class_and_fn,context,object,typescript}.rs`).
 
 Besides the nesting limit below, `parse_if_stmt` links an `else if` chain once
 at its end instead of walking the chain to append each link (upstream

@@ -1,7 +1,7 @@
 'use strict';
 // A minimal taintflow runtime for behavioural tests: no taint tracking, only the
 // evaluation contract of the descriptions (`intercept`, `Identifier`, `RValue`,
-// `Flow.of(…).release()`). A failed assignment or `delete` throws a TypeError when the
+// `Flow.of(…).release()`, `prepareEval`, `prepareEvalStrict`). A failed assignment or `delete` throws a TypeError when the
 // description says `strict: true`, as the strict original does.
 function createRuntime() {
   class Identifier {
@@ -64,7 +64,8 @@ function createRuntime() {
         }
         if (d.operator === 'typeof') {
           try { return new RValue(typeof value(d.argument)); } catch (e) {
-            if (e instanceof ReferenceError) return new RValue('undefined');
+            // By name: the error may come from another realm (a vm context).
+            if (e && e.name === 'ReferenceError') return new RValue('undefined');
             throw e;
           }
         }
@@ -74,7 +75,9 @@ function createRuntime() {
         throw new Error(`stub runtime: unexpected description ${d.type}`);
     }
   }
-  return { intercept, Identifier, RValue, Flow: { of: (v) => ({ release: () => v }) } };
+  // The argument of a direct eval: the code as it is (no instrumentation of eval code).
+  const prepareEval = (code) => code;
+  return { intercept, Identifier, RValue, prepareEval, prepareEvalStrict: prepareEval, Flow: { of: (v) => ({ release: () => v }) } };
 }
 
 module.exports = { createRuntime };

@@ -23,6 +23,8 @@ const IMPLEMENTED = new Set([
     // Instrumentation options.
     "runtimeName",
     "strictDescriptions",
+    "directEval",
+    "strictContext",
     // Lowering options.
     // Pre-pass options.
     "sourceMarkers",
@@ -56,6 +58,10 @@ function pipelineFor(options) {
     }
     const strict = o.strictDescriptions ?? false;
     if (typeof strict !== "boolean") throw new Error(`reference: invalid strictDescriptions ${JSON.stringify(strict)}`);
+    const directEval = o.directEval ?? false;
+    if (typeof directEval !== "boolean") throw new Error(`reference: invalid directEval ${JSON.stringify(directEval)}`);
+    const strictContext = o.strictContext ?? false;
+    if (typeof strictContext !== "boolean") throw new Error(`reference: invalid strictContext ${JSON.stringify(strictContext)}`);
     // Lowering options.
     // Pre-pass options (plugins that run before everything else, on the original program).
     const pre = [];
@@ -70,8 +76,10 @@ function pipelineFor(options) {
     if (o.dynamicImport !== undefined) pre.push(dynamicImportPlugin(o.dynamicImport, runtimeName ?? DEFAULT_RUNTIME));
     // Post-pass options.
     // Source options.
-    const plugin = taintflowPlugin(runtimeName, coercion, strict);
-    const taintflowItem = (source, sourceType) => strict ? [plugin, {strictCode: strictCode(source, sourceType)}] : plugin;
+    const plugin = taintflowPlugin(runtimeName, coercion, strict, directEval);
+    // The strict parts of the source, for both options that depend on them.
+    const taintflowItem = (source, sourceType) => strict || directEval
+        ? [plugin, {strictCode: strictCode(source, sourceType, strictContext)}] : plugin;
     return {pre, taintflow: plugin, taintflowItem};
 }
 
@@ -100,10 +108,10 @@ const RESERVED_RUNTIME_NAMES = new Set(["arguments", "eval", "undefined", "NaN",
 const PLACEHOLDERS = new Set(["DESCRIPTION", "IDENTIFIER", "EXPRESSION", "TARGET"]);
 const variants = new Map();
 
-function taintflowPlugin(runtimeName, coercion = false, strict = false) {
+function taintflowPlugin(runtimeName, coercion = false, strict = false, directEval = false) {
     // With `runtimeName`, the runtime-member exemption covers the coercion calls.
     const coercionOnly = runtimeName === undefined && coercion;
-    const key = JSON.stringify([runtimeName ?? null, coercionOnly, strict]);
+    const key = JSON.stringify([runtimeName ?? null, coercionOnly, strict, directEval]);
     let p = variants.get(key);
     if (!p) {
         if (runtimeName !== undefined) p = exempting(loadRenamed(runtimeName), runtimeName);
@@ -111,6 +119,7 @@ function taintflowPlugin(runtimeName, coercion = false, strict = false) {
         else if (coercionOnly) p = exempting(loadRenamed(DEFAULT_RUNTIME), DEFAULT_RUNTIME, {members: false});
         else p = require("@taintflow/babel-plugin-transform").default;
         if (strict) p = strictDescribing(p);
+        if (directEval) p = directEvaling(p, runtimeName ?? DEFAULT_RUNTIME);
         variants.set(key, p);
     }
     return p;
@@ -197,8 +206,12 @@ function isUseStrict(directives) {
     return directives.some((d) => d.value.value === "use strict");
 }
 
-/** {program, ranges: [[start, end], …] sorted and disjoint} of the source. */
-function strictCode(source, sourceType) {
+/**
+ * {program, ranges: [[start, end], …] sorted and disjoint} of the source. `strictContext`:
+ * the program runs in a strict context (strict as a whole, as if it began with "use strict").
+ */
+function strictCode(source, sourceType, strictContext = false) {
+    if (strictContext) return {program: true, ranges: []};
     const ast = babel.parseSync(source, {sourceType, babelrc: false, configFile: false});
     if (sourceType === "module" || isUseStrict(ast.program.directives)) return {program: true, ranges: []};
     const ranges = [];
@@ -287,6 +300,46 @@ function strictDescribing(plugin) {
         };
         wrap("MemberExpression", () => true);
         wrap("UnaryExpression", (node) => node.operator === "delete");
+        return {...p, visitor};
+    };
+}
+
+// ---- directEval ----
+//
+// A direct eval is a call whose callee is the identifier `eval` with no binding in scope
+// (`path.scope.getBinding`; Babel drops parentheses, so `(eval)(x)` is one too). It is
+// not intercepted, which would make it an indirect eval: on exit, after its arguments
+// were instrumented, its arguments become the arguments of `<runtime>.prepareEval(…)`,
+// the single argument of the call (`eval(a, b)` → `eval(__rt.prepareEval(a, b))`).
+// `eval()` is kept as it is. The node is changed in place, so the new call is not
+// visited. In strict code (decided as for `strictDescriptions`, from the `strictCode`
+// option, which the item passes with `directEval` too) the function is
+// `<runtime>.prepareEvalStrict`. Optional calls (`OptionalCallExpression`, lowered by preset-env into a call
+// of `(0, eval)`), `(0, eval)(x)`, members named `eval` and a bound `eval` are ordinary
+// calls.
+
+function isDirectEval(path) {
+    return t.isIdentifier(path.node.callee, {name: "eval"}) && !path.scope.getBinding("eval");
+}
+
+/** `plugin` with direct evals kept direct, their argument prepared by the runtime. */
+function directEvaling(plugin, runtimeName) {
+    return (api, opts, dirname) => {
+        const p = plugin(api, opts, dirname);
+        const visitor = {...p.visitor};
+        const v = visitor.CallExpression;
+        const exit = typeof v === "function" ? v : v.exit;
+        if (typeof v !== "object" || v.enter || !exit) throw new Error("reference: unexpected visitor shape for CallExpression");
+        visitor.CallExpression = {exit(path, state) {
+            if (!isDirectEval(path)) return exit.call(this, path, state);
+            const {node} = path;
+            if (node.arguments.length === 0) return;
+            const code = state.opts.strictCode;
+            if (!code) throw new Error("reference: directEval without strictCode");
+            const name = isStrict(path, code) ? "prepareEvalStrict" : "prepareEval";
+            const prepare = t.memberExpression(t.identifier(runtimeName), t.identifier(name));
+            node.arguments = [t.callExpression(prepare, node.arguments)];
+        }};
         return {...p, visitor};
     };
 }

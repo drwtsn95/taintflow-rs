@@ -26,12 +26,16 @@ fn empty_is_the_default() {
     let d = Options::new(SourceType::Script, "u.js");
     assert_eq!((o.source_map, o.wrap_try_catch, o.lowering, o.runtime_name), (d.source_map, d.wrap_try_catch, d.lowering, d.runtime_name));
     assert!(!o.strict_descriptions && !d.strict_descriptions);
+    assert!(!o.direct_eval && !d.direct_eval);
+    assert!(!o.strict_context && !d.strict_context);
 }
 
 #[test]
 fn known_keys() {
-    let o = decode(json!({"sourceMap": false, "wrapTryCatch": true, "_lowering": "none", "runtimeName": "__rt", "strictDescriptions": true})).unwrap();
+    let o = decode(json!({"sourceMap": false, "wrapTryCatch": true, "_lowering": "none", "runtimeName": "__rt", "strictDescriptions": true, "directEval": true, "strictContext": true})).unwrap();
+    assert!(o.strict_context);
     assert!(o.strict_descriptions);
+    assert!(o.direct_eval);
     assert!(!o.source_map);
     assert!(o.wrap_try_catch);
     assert_eq!(o.lowering, Lowering::None);
@@ -41,8 +45,10 @@ fn known_keys() {
 
 #[test]
 fn null_is_the_default_and_unknown_keys_are_ignored() {
-    let o = decode(json!({"sourceMap": null, "runtimeName": null, "strictDescriptions": null, "someFutureOption": {"x": [1]}, "sourceType": 3})).unwrap();
+    let o = decode(json!({"sourceMap": null, "runtimeName": null, "strictDescriptions": null, "directEval": null, "strictContext": null, "someFutureOption": {"x": [1]}, "sourceType": 3})).unwrap();
     assert!(!o.strict_descriptions);
+    assert!(!o.direct_eval);
+    assert!(!o.strict_context);
     assert!(o.source_map);
     assert_eq!(o.runtime_name, None);
 }
@@ -58,6 +64,9 @@ fn wrong_types() {
     assert_eq!(e(json!({"runtimeName": {}})), "options.runtimeName must be a string, got an object");
     assert_eq!(e(json!({"strictDescriptions": 1})), "options.strictDescriptions must be a boolean, got a number");
     assert_eq!(e(json!({"strictDescriptions": "true"})), "options.strictDescriptions must be a boolean, got \"true\"");
+    assert_eq!(e(json!({"directEval": 0})), "options.directEval must be a boolean, got a number");
+    assert_eq!(e(json!({"directEval": "yes"})), "options.directEval must be a boolean, got \"yes\"");
+    assert_eq!(e(json!({"strictContext": 1})), "options.strictContext must be a boolean, got a number");
 }
 
 /// The value is checked by `transform`, not by the decoder.

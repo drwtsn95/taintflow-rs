@@ -51,6 +51,18 @@ pub struct TaintConfig {
     /// like the strict original, e.g. on an assignment to a frozen object).
     /// Strictness is that of the source ([`StrictCode`], via [`SourceFacts`]).
     pub strict_descriptions: bool,
+    /// A direct eval (a call whose callee is the identifier `eval` with no
+    /// binding in scope, also parenthesised) is not intercepted, which would
+    /// make it an indirect eval: `eval(a, …)` becomes
+    /// `eval(RT.prepareEval(a, …))`, its arguments instrumented, and
+    /// `eval()` is kept. `eval?.(x)`, `(0, eval)(x)` and a bound `eval` are
+    /// ordinary calls. In strict code (as for `strict_descriptions`) the
+    /// runtime function is `prepareEvalStrict` instead.
+    pub direct_eval: bool,
+    /// The program runs in a strict context: it is strict code as a whole,
+    /// as if it began with `"use strict"` (no directive is added). Matters
+    /// only with `strict_descriptions` or `direct_eval`.
+    pub strict_context: bool,
 }
 
 impl Default for TaintConfig {
@@ -61,6 +73,8 @@ impl Default for TaintConfig {
             skip_runtime_members: false,
             skip_coercion_results: false,
             strict_descriptions: false,
+            direct_eval: false,
+            strict_context: false,
         }
     }
 }
@@ -125,7 +139,7 @@ pub fn is_transformed(comments: &dyn Comments, program: &Program) -> bool {
 #[non_exhaustive]
 pub struct SourceFacts {
     /// The strict parts of the source; `Some` with
-    /// [`TaintConfig::strict_descriptions`].
+    /// [`TaintConfig::strict_descriptions`] or [`TaintConfig::direct_eval`].
     strict: Option<StrictCode>,
 }
 
@@ -133,7 +147,8 @@ impl SourceFacts {
     /// The facts `config` needs about `program`, which must be the program as
     /// parsed (no lowering, spans of the source).
     pub fn of(program: &Program, config: &TaintConfig) -> Self {
-        SourceFacts { strict: config.strict_descriptions.then(|| StrictCode::of(program)) }
+        let strict = config.strict_descriptions || config.direct_eval;
+        SourceFacts { strict: strict.then(|| StrictCode::of_in(program, config.strict_context)) }
     }
 }
 
@@ -146,7 +161,8 @@ impl SourceFacts {
 /// `config` (strictness read off the lowered program would be wrong where
 /// lowering moved code, e.g. class heritage, computed keys, static members,
 /// or dropped a directive). Panics if it was computed for a configuration
-/// without [`TaintConfig::strict_descriptions`] and `config` has it.
+/// without [`TaintConfig::strict_descriptions`] and
+/// [`TaintConfig::direct_eval`] and `config` has one of them.
 pub fn taint_pass<'a>(
     comments: &'a dyn Comments,
     unresolved_mark: Mark,
@@ -168,13 +184,13 @@ impl Pass for TaintPass<'_> {
         if marker::is_transformed(self.comments, program) {
             return;
         }
-        let strict = match self.config.strict_descriptions {
+        let strict = match self.config.strict_descriptions || self.config.direct_eval {
             false => None,
             true => Some(
                 self.source
                     .strict
                     .as_ref()
-                    .expect("taint_pass: strict_descriptions needs the SourceFacts of the source"),
+                    .expect("taint_pass: strict_descriptions and direct_eval need the SourceFacts of the source"),
             ),
         };
         program.visit_mut_with(&mut intercept::Intercept::new(self.unresolved_mark, self.config, strict));

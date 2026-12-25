@@ -42,6 +42,8 @@ pub const OPTION_KEYS: &[(&str, Option<&str>)] = &[
     // Instrumentation options.
     ("runtimeName", Some("runtime-name")),
     ("strictDescriptions", Some("strict-descriptions")),
+    ("directEval", Some("direct-eval")),
+    ("strictContext", Some("direct-eval-strict")),
     // Lowering options.
     // Pre-pass options.
     ("sourceMarkers", Some("source-markers")),
@@ -88,6 +90,12 @@ pub fn apply(opts: &mut Options, d: &Decoder) -> Result<(), Error> {
     }
     if let Some(b) = d.bool("strictDescriptions")? {
         opts.strict_descriptions = b;
+    }
+    if let Some(b) = d.bool("directEval")? {
+        opts.direct_eval = b;
+    }
+    if let Some(b) = d.bool("strictContext")? {
+        opts.strict_context = b;
     }
 
     // Lowering options.

@@ -91,13 +91,13 @@ use swc_core::atoms::Atom;
 use swc_core::common::comments::SingleThreadedComments;
 use swc_core::common::{Mark, SyntaxContext};
 use swc_core::ecma::ast::{
-    ArrowExpr, BindingIdent, CatchClause, Class, ClassDecl, Constructor, FnDecl, Function, GetterProp, Id,
-    Ident, ImportSpecifier, ModuleExportName, Program, SetterProp,
+    ArrowExpr, BindingIdent, CallExpr, Callee, CatchClause, Class, ClassDecl, Constructor, Expr, FnDecl, FnExpr,
+    Function, GetterProp, Id, Ident, ImportSpecifier, ModuleExportName, Program, SetterProp,
 };
 use swc_core::ecma::transforms::base::assumptions::Assumptions;
 use swc_core::ecma::transforms::base::helpers::{inject_helpers, Helpers, HELPERS};
 use swc_core::ecma::transforms::base::hygiene;
-use swc_core::ecma::transforms::base::rename::{renamer_keep_contexts, Renamer};
+use swc_core::ecma::transforms::base::rename::{contains_eval, renamer_keep_contexts, Renamer};
 use swc_core::ecma::visit::{Visit, VisitMut, VisitMutWith, VisitWith};
 use swc_core::ecma::ast::Regex;
 use swc_core::ecma::transforms::compat::es2015::typeof_symbol;
@@ -110,13 +110,25 @@ use swc_ecma_preset_env::{transform_from_env, Config, EnvConfig, Feature, Featur
 /// (see [`KeepUserTopLevel`]). `program` must have gone through
 /// `resolver(unresolved_mark, top_level_mark, …)`; `significant` (its bytes
 /// that are neither whitespace nor comments) sets the work budget.
+///
+/// `keep_eval_scopes`: user bindings visible to a direct eval keep their
+/// names too (see [`EvalScopes`]); for a taint pass that keeps direct evals.
 pub(crate) fn lower(
     program: &mut Program,
     unresolved_mark: Mark,
     top_level_mark: Mark,
     comments: &SingleThreadedComments,
     significant: usize,
+    keep_eval_scopes: bool,
 ) -> Result<(), TooMuchWork> {
+    // The user's identifiers, before lowering adds any (only when a direct
+    // eval may need them).
+    let unresolved_ctxt = SyntaxContext::empty().apply_mark(unresolved_mark);
+    let source_ids = (keep_eval_scopes && contains_eval(&*program, false)).then(|| {
+        let mut ids = SourceIds { unresolved: unresolved_ctxt, ids: HashSet::default() };
+        program.visit_with(&mut ids);
+        ids.ids
+    });
     let exclude = [
         Feature::TypeOfSymbol,
         Feature::BugfixAsyncArrowsInClass,
@@ -178,12 +190,25 @@ pub(crate) fn lower(
     stage("top_level_names", || program.visit_with(&mut names));
     let mut generated = GeneratedTopLevel { user_ctxt: top_level_ctxt, ids: HashSet::default() };
     stage("top_level_names", || program.visit_with(&mut generated));
+    let mut eval_scopes =
+        EvalScopes { unresolved: unresolved_ctxt, frames: vec![], user: HashSet::default(), fn_names: HashSet::default() };
+    if let Some(source_ids) = &source_ids {
+        eval_scopes.frames.push(Frame::default());
+        stage("eval_scopes", || program.visit_with(&mut eval_scopes));
+        eval_scopes.pop();
+        eval_scopes.user.retain(|id| source_ids.contains(id));
+    }
+    let eval_names: HashSet<Atom> = eval_scopes.user.iter().map(|id| id.0.clone()).collect();
     stage("renamer", || program.mutate(renamer_keep_contexts(
         hygiene::Config::hygiene_default(),
         KeepUserTopLevel {
             user_ctxt: top_level_ctxt,
             reserved: names.names,
             generated_top_level: generated.ids,
+            eval_user: eval_scopes.user,
+            fn_names: eval_scopes.fn_names,
+            eval_names,
+            source_ids: source_ids.unwrap_or_default(),
             offered: Default::default(),
         },
     )));
@@ -214,6 +239,15 @@ pub(crate) struct TooMuchWork;
 /// scope (`RESET_N`), so a user binding named after a renamed helper would be
 /// offered `name2` first; a user top-level binding is therefore always
 /// offered its own name on the first call.
+///
+/// Inside functions only real clashes are resolved, and SWC may rename the
+/// user's binding rather than the generated one (`var _this = this` of a
+/// lowered arrow next to a user `_this`). That is invisible, except to a
+/// direct eval, which names the original binding in a string. With
+/// [`EvalScopes`], the user bindings declared in a function that contains a
+/// direct eval are treated like user top-level bindings: offered their own
+/// name first, and bindings that lowering made, or a rename in progress,
+/// avoid their names.
 struct KeepUserTopLevel {
     /// Context of the source's top-level bindings (`top_level_mark`).
     user_ctxt: SyntaxContext,
@@ -224,6 +258,19 @@ struct KeepUserTopLevel {
     /// Bindings of the top-level scope that are not the user's (helpers,
     /// lowering temporaries, hoisted block-scoped `var`s).
     generated_top_level: HashSet<Id>,
+    /// User bindings visible to a direct eval ([`EvalScopes`]).
+    eval_user: HashSet<Id>,
+    /// Their names.
+    eval_names: HashSet<Atom>,
+    /// The identifiers of the source (empty unless `eval_names` is used).
+    source_ids: HashSet<Id>,
+    /// Own names of function expressions and nested function declarations:
+    /// not avoided. Lowering makes them to give a function its `name`
+    /// (`var g = function g() {}`, the constructor `function A() {}` inside
+    /// the wrapper of a lowered class), where they name the function itself,
+    /// as the source's name does. (Top-level declarations made by lowering
+    /// are the helpers, which do avoid the names.)
+    fn_names: HashSet<Id>,
 }
 
 impl Renamer for KeepUserTopLevel {
@@ -233,19 +280,121 @@ impl Renamer for KeepUserTopLevel {
     const RESET_N: bool = true;
 
     fn new_name_for(&self, orig: &Id, n: &mut usize) -> Atom {
-        if orig.1 == self.user_ctxt
+        if (orig.1 == self.user_ctxt || self.eval_user.contains(orig))
             && self.offered.lock().unwrap_or_else(|e| e.into_inner()).insert(orig.clone())
         {
             return orig.0.clone();
         }
         let avoid_reserved = *n > 0 || self.generated_top_level.contains(orig);
+        let avoid_eval = !self.eval_names.is_empty()
+            && (*n > 0 || !(self.source_ids.contains(orig) || self.fn_names.contains(orig)));
         loop {
             let name: Atom = if *n == 0 { orig.0.clone() } else { format!("{}{}", orig.0, n).into() };
             *n += 1;
-            if !(avoid_reserved && self.reserved.contains(&name)) {
+            if !(avoid_reserved && self.reserved.contains(&name)) && !(avoid_eval && self.eval_names.contains(&name)) {
                 return name;
             }
         }
+    }
+}
+
+/// Every identifier of the program that is not a global (bindings and their
+/// references).
+struct SourceIds {
+    unresolved: SyntaxContext,
+    ids: HashSet<Id>,
+}
+
+impl Visit for SourceIds {
+    fn visit_ident(&mut self, i: &Ident) {
+        if i.ctxt != self.unresolved {
+            self.ids.insert(i.to_id());
+        }
+    }
+}
+
+/// The bindings declared in each function (and the program) that contains a
+/// direct eval, i.e. a call of the unresolved `eval`, in its body or in a
+/// nested function: a direct eval sees them all by name.
+struct EvalScopes {
+    unresolved: SyntaxContext,
+    frames: Vec<Frame>,
+    /// Bindings of the frames that contain a direct eval.
+    user: HashSet<Id>,
+    /// Own names of function expressions and nested function declarations.
+    fn_names: HashSet<Id>,
+}
+
+#[derive(Default)]
+struct Frame {
+    declared: Vec<Id>,
+    has_eval: bool,
+}
+
+impl EvalScopes {
+    fn declare(&mut self, i: &Ident) {
+        if let Some(f) = self.frames.last_mut() {
+            f.declared.push(i.to_id());
+        }
+    }
+
+    fn pop(&mut self) {
+        let Some(f) = self.frames.pop() else { return };
+        if f.has_eval {
+            self.user.extend(f.declared);
+            if let Some(outer) = self.frames.last_mut() {
+                outer.has_eval = true;
+            }
+        }
+    }
+
+    fn in_frame<N: VisitWith<Self>>(&mut self, name: Option<&Ident>, n: &N) {
+        self.frames.push(Frame::default());
+        if let Some(name) = name {
+            self.declare(name);
+        }
+        n.visit_children_with(self);
+        self.pop();
+    }
+}
+
+impl Visit for EvalScopes {
+    fn visit_function(&mut self, f: &Function) {
+        self.in_frame(None, f);
+    }
+    fn visit_arrow_expr(&mut self, a: &ArrowExpr) {
+        self.in_frame(None, a);
+    }
+    fn visit_fn_expr(&mut self, f: &FnExpr) {
+        // The name of a function expression is bound inside it.
+        if let Some(i) = &f.ident {
+            self.fn_names.insert(i.to_id());
+        }
+        self.in_frame(f.ident.as_ref(), &*f.function);
+    }
+    fn visit_fn_decl(&mut self, f: &FnDecl) {
+        self.declare(&f.ident);
+        if self.frames.len() > 1 {
+            self.fn_names.insert(f.ident.to_id());
+        }
+        f.function.visit_with(self);
+    }
+    fn visit_class_decl(&mut self, c: &ClassDecl) {
+        self.declare(&c.ident);
+        c.class.visit_with(self);
+    }
+    fn visit_binding_ident(&mut self, b: &BindingIdent) {
+        // Parameters, `var`/`let`/`const` patterns, catch parameters (and
+        // simple assignment targets, which only widens the set).
+        self.declare(&b.id);
+    }
+    fn visit_call_expr(&mut self, c: &CallExpr) {
+        if matches!(&c.callee, Callee::Expr(e) if matches!(&**e, Expr::Ident(i) if &*i.sym == "eval" && i.ctxt == self.unresolved)) {
+            if let Some(f) = self.frames.last_mut() {
+                f.has_eval = true;
+            }
+        }
+        c.visit_children_with(self);
     }
 }
 

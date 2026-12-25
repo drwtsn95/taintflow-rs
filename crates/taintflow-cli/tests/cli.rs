@@ -96,6 +96,9 @@ fn run_bytes(args: &[&str], stdin: &[u8]) -> (i32, String, String) {
         out,
         r#"/* taintflow:transformed */taintflow.intercept({type:"MemberExpression",object:()=>new taintflow.Identifier(()=>a),property:()=>new taintflow.RValue("b"),strict:true}).value;"#
     );
+    let (c, out, err) = run(&["--options", r#"{"runtimeName":"__rt","directEval":true}"#, "-"], "eval(s);\n");
+    assert_eq!(c, 0, "{err}");
+    assert_eq!(out, "/* taintflow:transformed */eval(__rt.prepareEval(s));");
     for bad in ["[]", "{", "1"] {
         let (c, _, err) = run(&["--options", bad, "-"], "a.b");
         assert_eq!(c, 1, "{bad}");

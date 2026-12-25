@@ -11,7 +11,8 @@ use std::io::{self, Read, Write};
 
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
-use taintflow::{transform, Error, Lowering, Options, SourceType};
+use taintflow::options::{self, Decoder};
+use taintflow::{transform, Error, Options};
 
 pub const USAGE: &str = "usage: taintflow-rs serve [--max-output-bytes BYTES] [--max-output-ratio R] [--max-memory BYTES[K|M|G]] [--max-frame-bytes BYTES[K|M|G]]";
 
@@ -200,44 +201,36 @@ fn parse_job(fields: &HashMap<Cow<str>, &RawValue>) -> Result<(String, Options),
         Some(raw) => decode_source(raw).ok_or_else(|| format!("source must be a string, got {}", describe(raw)))?,
         None => return Err("source must be a string, got nothing".into()),
     };
-    let field = |k: &str| -> Result<Value, String> {
-        match fields.get(k) {
-            Some(r) => serde_json::from_str(r.get()).map_err(|e| e.to_string()),
-            None => Ok(Value::Null),
+    // The job fields and options: keys, types and defaults of the Node
+    // addon (`taintflow::options`).
+    let decoded = (|| -> Result<Options, Error> {
+        let top = Decoder::new(Fields(fields), "");
+        let mut opts = options::job(&top)?;
+        if let Some(o) = top.object("options")? {
+            options::apply(&mut opts, &o)?;
         }
-    };
-    let source_type = match field("sourceType")? {
-        Value::String(s) if s == "script" => SourceType::Script,
-        Value::String(s) if s == "module" => SourceType::Module,
-        v => return Err(format!("sourceType must be 'script' or 'module', got {}", describe_value(&v))),
-    };
-    let filename = match field("filename")? {
-        Value::String(s) => s,
-        v => return Err(format!("filename must be a string, got {}", describe_value(&v))),
-    };
-    let mut opts = Options::new(source_type, filename);
-    let options = match field("options")? {
-        Value::Null => serde_json::Map::new(),
-        Value::Object(o) => o,
-        v => return Err(format!("options must be an object, got {}", describe_value(&v))),
-    };
-    // Unknown keys are ignored (forward compatibility); `null` is the default.
-    for (k, v) in &options {
-        match (k.as_str(), v) {
-            (_, Value::Null) => {}
-            ("sourceMap", Value::Bool(b)) => opts.source_map = *b,
-            ("wrapTryCatch", Value::Bool(b)) => opts.wrap_try_catch = *b,
-            ("sourceMap" | "wrapTryCatch", v) => {
-                return Err(format!("options.{k} must be a boolean, got {}", describe_value(v)));
-            }
-            // Internal (contract tests), as `_lowering` of the Node addon.
-            ("_lowering", Value::String(s)) if s == "es5" => opts.lowering = Lowering::Es5,
-            ("_lowering", Value::String(s)) if s == "none" => opts.lowering = Lowering::None,
-            ("_lowering", v) => return Err(format!("options._lowering must be 'es5' or 'none', got {}", describe_value(v))),
-            _ => {}
+        Ok(opts)
+    })();
+    match decoded {
+        Ok(opts) => Ok((source, opts)),
+        Err(Error::Transform(m)) => Err(m),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The request's fields as an options source (each parsed when read).
+struct Fields<'a>(&'a HashMap<Cow<'a, str>, &'a RawValue>);
+
+impl options::Source for Fields<'_> {
+    fn get(&self, key: &str) -> Result<Option<options::Raw<'_>>, String> {
+        match self.0.get(key) {
+            None => Ok(None),
+            Some(raw) => match serde_json::from_str::<Value>(raw.get()).map_err(|e| e.to_string())? {
+                Value::Null => Ok(None),
+                v => Ok(Some(options::raw_json_owned(v))),
+            },
         }
     }
-    Ok((source, opts))
 }
 
 /// The source string. Lone surrogates (`"\ud800"`, which JSON encoders emit
@@ -287,20 +280,8 @@ fn wtf8_lossy(bytes: Vec<u8>) -> String {
 
 fn describe(raw: &RawValue) -> String {
     match serde_json::from_str::<Value>(raw.get()) {
-        Ok(v) => describe_value(&v),
+        Ok(v) => options::describe_json(&v),
         Err(_) => "invalid JSON".into(),
-    }
-}
-
-fn describe_value(v: &Value) -> String {
-    match v {
-        Value::Null => "nothing".into(),
-        Value::Bool(_) => "a boolean".into(),
-        Value::Number(_) => "a number".into(),
-        Value::String(s) if s.chars().count() > 40 => format!("{:?}", format!("{}…", s.chars().take(40).collect::<String>())),
-        Value::String(s) => format!("{s:?}"),
-        Value::Array(_) => "an array".into(),
-        Value::Object(_) => "an object".into(),
     }
 }
 

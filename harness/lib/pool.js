@@ -82,16 +82,28 @@ function runPool(file, tasks, {jobs = os.availableParallelism(), timeoutMs = 30 
     });
 }
 
-/** Common CLI flags: --filter <regex>, --limit <n>, --jobs <n>, --failed <report name>. */
+/**
+ * Common CLI flags: --filter <regex>, --limit <n>, --jobs <n>, --failed <report name>,
+ * --options <json> (options object for both Rust and the reference, as the Node addon takes it),
+ * --timeout <s> (per unit; default 1800).
+ */
 function cliArgs(argv = process.argv.slice(2)) {
-    const o = {filter: null, limit: Infinity, jobs: os.availableParallelism()};
+    const o = {filter: null, limit: Infinity, jobs: os.availableParallelism(), options: {}};
     for (let i = 0; i < argv.length; i++) {
         if (argv[i] === "--filter") o.filter = new RegExp(argv[++i]);
         else if (argv[i] === "--limit") o.limit = Number(argv[++i]);
         else if (argv[i] === "--jobs") o.jobs = Number(argv[++i]);
         else if (argv[i] === "--failed") o.failed = argv[++i]; // re-run non-passing units of out/<name>.json
+        else if (argv[i] === "--options") o.options = parseOptions(argv[++i]);
+        else if (argv[i] === "--timeout") o.timeoutMs = Number(argv[++i]) * 1e3;
     }
     return o;
+}
+
+function parseOptions(json) {
+    const v = JSON.parse(json);
+    if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Error("--options must be a JSON object");
+    return v;
 }
 
 /** Applies cliArgs to a list of unit metas. */

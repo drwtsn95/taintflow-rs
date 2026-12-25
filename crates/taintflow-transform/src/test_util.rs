@@ -1,6 +1,7 @@
 //! Test helpers: parse as script (or module), run the passes, print compact code.
 //!
-//! `taint_str`: resolver → assignments_pass → taint_pass → fixer.
+//! `taint_str`: resolver → assignments_pass → taint_pass → fixer
+//! (`taint_str_with`: with a given `TaintConfig`).
 //! `assign_str`: resolver → assignments_pass → fixer.
 
 use swc_core::common::comments::SingleThreadedComments;
@@ -11,35 +12,48 @@ use swc_core::ecma::codegen::{text_writer::JsWriter, Config, Emitter};
 use swc_core::ecma::parser::{parse_file_as_module, parse_file_as_script, Syntax};
 use swc_core::ecma::transforms::base::{fixer::fixer, resolver};
 
+use crate::TaintConfig;
+
 /// Transforms `src` (script) and returns compact output. Panics on parse errors.
 pub fn taint_str(src: &str) -> String {
     taint_program(src).1
 }
 
+/// [`taint_str`] with a [`TaintConfig`] other than the default.
+pub fn taint_str_with(src: &str, config: &TaintConfig) -> String {
+    run(src, false, Some(config)).1
+}
+
 /// Like [`taint_str`], but also returns the transformed AST (for span checks).
 pub fn taint_program(src: &str) -> (Program, String) {
-    run(src, false, true)
+    run(src, false, Some(&TaintConfig::default()))
 }
 
 /// [`taint_str`] for a module.
 pub fn taint_module_str(src: &str) -> String {
-    run(src, true, true).1
+    run(src, true, Some(&TaintConfig::default())).1
+}
+
+/// [`taint_str_with`] for a module.
+pub fn taint_module_str_with(src: &str, config: &TaintConfig) -> String {
+    run(src, true, Some(config)).1
 }
 
 /// Only `a op= b` lowering (no interception, no marker); one trailing `;`
 /// of the compact output is dropped.
 pub fn assign_str(src: &str) -> String {
-    let out = run(src, false, false).1;
+    let out = run(src, false, None).1;
     out.strip_suffix(';').map(str::to_string).unwrap_or(out)
 }
 
 /// [`assign_str`] for a module.
 pub fn assign_module_str(src: &str) -> String {
-    let out = run(src, true, false).1;
+    let out = run(src, true, None).1;
     out.strip_suffix(';').map(str::to_string).unwrap_or(out)
 }
 
-fn run(src: &str, module: bool, taint: bool) -> (Program, String) {
+/// `taint`: run the taint pass with this configuration.
+fn run(src: &str, module: bool, taint: Option<&TaintConfig>) -> (Program, String) {
     GLOBALS.set(&Globals::new(), || {
         let cm: Lrc<SourceMap> = Default::default();
         let fm = cm.new_source_file(Lrc::new(FileName::Anon), src.to_string());
@@ -59,8 +73,8 @@ fn run(src: &str, module: bool, taint: bool) -> (Program, String) {
         let top_level_mark = Mark::new();
         program.mutate(resolver(unresolved_mark, top_level_mark, false));
         program.mutate(crate::assignments_pass(unresolved_mark));
-        if taint {
-            program.mutate(crate::taint_pass(&comments, unresolved_mark));
+        if let Some(config) = taint {
+            program.mutate(crate::taint_pass(&comments, unresolved_mark, config));
         }
         program.mutate(fixer(Some(&comments)));
 

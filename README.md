@@ -47,7 +47,8 @@ fails with `Error::Limit`. Output exactly at the limit passes. Only the memory o
 output (code and map) is bounded this way: parsing and lowering run first and need
 memory in proportion to the input. `taintflow::FEATURES` lists
 what the build supports (`script`, `module`, `source-map`, `wrap-try-catch`,
-`output-limit`); `taintflow::VERSION` is the crate version.
+`output-limit`, then one entry per option of the table below); `taintflow::VERSION`
+is the crate version.
 
 `Options` and `Error` are `#[non_exhaustive]`: build options with `Options::new` (or
 `Default`) and set fields, and match errors with a wildcard arm.
@@ -61,14 +62,21 @@ const { code, map } = transform(source, {
   filename: url,             // sources[0] of the map
   sourceMap: true,           // default true
   wrapTryCatch: false,       // default false
+  runtimeName: '__rt',       // default 'taintflow' (see Options below)
 });
 // map is a JSON string (or null if sourceMap is false); use JSON.parse(map)
 ```
 
+Only own properties of the options object are read (inherited ones, e.g. from
+`Object.prototype` or a prototype object, are ignored), so a polluted prototype cannot
+change the options; a class instance or `Object.assign` copy works as long as the keys
+are its own.
+
 `transform` is synchronous. Errors are thrown with `e.code` of `'Parse'` (plus 1-based
 `e.line` and 0-based `e.column`), `'Transform'`, `'Internal'` or `'Limit'` (output over a
 size limit; reserved: the addon sets no limit, so it does not occur yet). `'Transform'` covers
-invalid arguments (a source that is not a string, a missing or ill-typed option) and
+invalid arguments (a source that is not a string, a missing or ill-typed option, an
+invalid option value) and
 input nested too deeply (below). A panic inside the transform becomes an `Internal`
 error, prints nothing, and does not kill the process. The `_lowering` option is
 internal (contract tests only). The addon is safe to load in several `worker_threads`.
@@ -95,7 +103,7 @@ CLI:
 
 ```
 taintflow-rs [--module] [--filename URL] [--source-map FILE] [--wrap-try-catch]
-             [--max-output-bytes N] [--max-output-ratio R] [INPUT|-]
+             [--max-output-bytes N] [--max-output-ratio R] [--options JSON] [INPUT|-]
 taintflow-rs serve [--max-output-bytes BYTES] [--max-output-ratio R] [--max-memory BYTES]
                    [--max-frame-bytes BYTES]
 taintflow-rs --version
@@ -107,8 +115,59 @@ UTF-8 script). Errors go to stderr with exit code 1, an output over a limit too 
 `limit exceeded: output exceeds N bytes`). Byte counts (`BYTES`) are non-negative
 integers with an optional suffix `K`, `M` or `G` (also lower case; powers of 1024: `4G` is
 4 294 967 296 bytes); ratios (`R`) are decimal numbers (`200`, `1.5`), finite and ≥ 0.
+`--options JSON` takes an options object (the keys of [Options](#options)), applied after
+the other flags, e.g. `--options '{"runtimeName":"__rt"}'`.
 `--version` prints `taintflow-rs <build version>` (below). A first argument `serve` starts the server mode (below); to
 transform a file named `serve`, pass `./serve`.
+
+### Options
+
+The same keys are taken by the Node addon (`transform(source, options)`), the server
+mode (`options` of a request) and the CLI (`--options JSON`); one decoder
+(`taintflow::options`, cargo feature `json`) maps them onto `taintflow::Options` for all
+three, together with the job fields `sourceType` and `filename`. A missing key, `null`
+(and in the addon `undefined`) means the default; unknown keys are ignored (a client may
+send options of a newer version); a known key of the wrong type is a `Transform` error
+naming it by its path (`options.sourceMap must be a boolean, got a number`). The addon
+reads own properties only (not inherited ones, e.g. from `Object.prototype`).
+Without any of them the output is that of v1. Each option is listed in
+`taintflow::FEATURES` (and the server's handshake) under the feature named here.
+
+Output:
+
+| key | `Options` field | type | default | feature |
+|---|---|---|---|---|
+| `sourceMap` | `source_map` | boolean | `true` | `source-map` |
+| `wrapTryCatch` | `wrap_try_catch` | boolean | `false` | `wrap-try-catch` |
+
+Instrumentation (the taint pass):
+
+| key | `Options` field | type | default | feature |
+|---|---|---|---|---|
+| `runtimeName` | `runtime_name` | string | `taintflow` | `runtime-name` |
+
+- `runtimeName`: the name of the runtime global in the generated code (`intercept`,
+  `Identifier`, `RValue`, `Flow.of(…).release()`, in user code and inlined helpers alike).
+  An identifier (no escapes) that is not a reserved word, also not in strict code or
+  modules (`let`, `static`, `yield`, `await`, `enum`, `null`, …), and none of
+  `arguments`, `eval`, `undefined`, `NaN`, `Infinity`, `globalThis` (inside a function
+  `arguments` is that function's own object; the non-writable globals cannot hold the
+  runtime; with `globalThis` every `globalThis.x` would go uninstrumented), else a
+  `Transform` error. User references to any name, `taintflow` included, are instrumented as usual.
+  When the option is given (even as `taintflow`), members of the runtime object are not
+  intercepted: a member expression whose object is an identifier named `runtimeName`
+  (matched by name, bound or not; `__rt.x`, `__rt[k]`, also as an assignment target), and a call or `new` of such a
+  member (`__rt.f(a)`, `new __rt.C(a)`; the arguments are instrumented). Without the
+  option every member expression is intercepted, `taintflow.x` included (v1). The
+  marker comment stays `/* taintflow:transformed */`.
+
+Lowering: none yet.
+
+Pre-passes: none yet.
+
+Post-passes: none yet.
+
+Source: none yet.
 
 ## Server mode
 
@@ -126,7 +185,7 @@ body is read (so a garbled length cannot make the server swallow later requests)
 **Handshake.** On start, before reading anything, the server sends:
 
 ```json
-{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit"]}
+{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name"]}
 ```
 
 `version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
@@ -144,22 +203,32 @@ default is a new commit, equal versions mean equal output for equal requests, so
 can serve as a cache key; a `-dirty` build is only as unique as its uncommitted changes,
 so do not use it for caches that outlive a development session. `protocol` the framing/message format version (bumped on
 incompatible changes), `features` the capabilities of this build (`taintflow::FEATURES`;
-later versions add entries, so check for the ones you need rather than comparing lists).
+later versions add entries, so check for the ones you need rather than comparing lists):
+
+| feature | meaning |
+|---|---|
+| `script`, `module` | the source types |
+| `source-map`, `wrap-try-catch` | the options `sourceMap`, `wrapTryCatch` |
+| `output-limit` | `--max-output-bytes`, `--max-output-ratio` (error `Limit`) |
+| `runtime-name` | the option `runtimeName` |
+
 Key order in any frame is not significant.
 
 **Request.**
 
 ```json
 {"id":1,"source":"…","sourceType":"script","filename":"https://example.com/a.js",
- "options":{"sourceMap":true,"wrapTryCatch":false}}
+ "options":{"sourceMap":true,"wrapTryCatch":false,"runtimeName":"__rt"}}
 ```
 
 - `id`: an integer (any JSON integer that fits 64 bits); echoed in the response.
 - `source` (string), `sourceType` (`"script"` or `"module"`), `filename` (string,
   `sources[0]` of the map): required.
-- `options` (optional object): `sourceMap` (boolean, default `true`), `wrapTryCatch`
-  (boolean, default `false`). `null` means the default. Unknown keys are ignored, so a
-  client may send options of a newer version; a known key of the wrong type is an error.
+- `options` (optional object): the keys of [Options](#options) (`sourceMap`,
+  `wrapTryCatch`, `runtimeName`, …), as for the Node addon. `null` means the default.
+  Unknown keys are ignored, so a client may send options of a newer version; a known key
+  of the wrong type, or an invalid value (a `runtimeName` that is not an identifier), is a
+  `Transform` error.
 - Lone surrogate escapes in `source` (`"\ud800"`, which JSON encoders write for such JS
   strings) become U+FFFD, as through the Node addon.
 
@@ -173,7 +242,7 @@ Key order in any frame is not significant.
 | `code` | when | session |
 |---|---|---|
 | `Parse` | syntax error; `line` 1-based, `column` 0-based (only this code has them) | continues |
-| `Transform` | a missing or ill-typed field, input nested too deeply (`input nesting too deep`) | continues |
+| `Transform` | a missing or ill-typed field, an invalid option value, input nested too deeply (`input nesting too deep`) | continues |
 | `Internal` | a bug: a panic in the transform, caught | continues |
 | `Limit` | output over `--max-output-bytes` / `--max-output-ratio` | continues |
 
@@ -274,8 +343,11 @@ Corpus runs (the corpus, a directory of JS files and HTML pages incl. bundles fr
 `$PUPPETEER_DIR` (directory with `node_modules/puppeteer`, else `require('puppeteer')`);
 `$CHROME` (path to a Chrome binary for `behaviour.js`; default: the newest build under
 `~/.cache/puppeteer/chrome`); `$BENCH_ADDON` (for `bench.js`: directory holding another addon build, i.e.
-`index.js` + the `.node` file, e.g. a saved baseline, see docs/perf.md; default `crates/taintflow-node`). Babel results are cached in `harness/.cache`). Each script takes `[--filter re] [--limit n] [--jobs n] [--failed <report>]`
-and writes `harness/out/<name>.json`:
+`index.js` + the `.node` file, e.g. a saved baseline, see docs/perf.md; default `crates/taintflow-node`). Babel results are cached in `harness/.cache`, keyed by the reference (sha256 of the plugin tarball and the reference scripts), the unit and the options). Each script takes `[--filter re] [--limit n] [--jobs n] [--failed <report>]`
+and writes `harness/out/<name>.json`. `contract.js` and `robustness.js` also take
+`--options <json>`: an options object passed to both the Rust addon and the reference,
+which implements each option the same way (`harness/reference/README.md`), e.g.
+`node contract.js --options '{"runtimeName":"__rt"}'`:
 
 | script | checks |
 |---|---|

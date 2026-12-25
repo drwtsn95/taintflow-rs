@@ -8,7 +8,7 @@ version.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-taintflow = { path = "../taintflow" }
+taintflow = { path = "../taintflow", features = ["json"] }
 mimalloc = { version = "0.1", features = ["v2"] }
 napi = { version = "3.8", default-features = false, features = ["napi6"] }
 napi-derive = "3.5"

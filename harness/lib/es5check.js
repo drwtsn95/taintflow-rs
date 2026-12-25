@@ -1,10 +1,12 @@
 "use strict";
 // Robustness run: what may remain in the output after the ES5 lowering.
-const {visit} = require("./normalize.js");
 
-const RUNTIME = "taintflow";
+const {visit, RUNTIME} = require("./normalize.js");
 
-const isRuntimeMember = (n) => n.type === "MemberExpression" && n.object.type === "Identifier" && n.object.name === RUNTIME;
+// Name of the runtime global of the output being checked (option `runtimeName`).
+let runtime = RUNTIME;
+
+const isRuntimeMember = (n) => n.type === "MemberExpression" && n.object.type === "Identifier" && n.object.name === runtime;
 
 /** Arrow made by interception: `() => new RT.X(…)`, `() => RT.intercept(…)`, `() => [ … ]`. */
 function isInterceptArrow(n) {
@@ -69,7 +71,8 @@ function informational(n, parent, key) {
 }
 
 /** → {forbidden: {kind: count}, samples: [{kind, start}], info: {kind: count}} */
-function es5Check(ast) {
+function es5Check(ast, runtimeName = RUNTIME) {
+    runtime = runtimeName;
     const out = {forbidden: {}, samples: [], info: {}};
     visit(ast, (n, parent, key) => {
         const f = forbidden(n, parent);

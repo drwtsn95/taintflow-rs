@@ -9,6 +9,24 @@ export interface TransformOptions {
   wrapTryCatch?: boolean;
   /** @internal contract tests only; default "es5" */
   _lowering?: 'es5' | 'none';
+
+  // Instrumentation options.
+  /**
+   * Name of the runtime global in the generated code; default `taintflow`.
+   * An identifier that is not a reserved word nor one of `arguments`, `eval`,
+   * `undefined`, `NaN`, `Infinity`, `globalThis` (else a `Transform` error).
+   * When given, members of the runtime object (`rt.x`, `rt.f(…)`) are not
+   * intercepted.
+   */
+  runtimeName?: string;
+
+  // Lowering options.
+
+  // Pre-pass options.
+
+  // Post-pass options.
+
+  // Source options.
 }
 export interface TransformResult {
   code: string;
@@ -18,8 +36,9 @@ export interface TransformResult {
  * Errors thrown by `transform`:
  * - `Parse`: syntax error (with `line`/`column`);
  * - `Transform`: invalid arguments (source not a string, missing/ill-typed
- *   options), or input nested too deeply (message `input nesting too deep`;
- *   Babel fails on such input too, with a RangeError);
+ *   options, an invalid option value), or input nested too deeply
+ *   (message `input nesting too deep`; Babel fails on such input too, with a
+ *   RangeError);
  * - `Internal`: a bug (a caught panic);
  * - `Limit`: the output exceeds an output size limit. Reserved: the addon
  *   sets no limit, so it does not occur yet.

@@ -1,13 +1,14 @@
 "use strict";
 // Robustness run: wherever the Babel reference instruments a unit, Rust must too: no throw,
 // the output parses (acorn latest, same sourceType) and holds no post-ES5 syntax
-// but the interception arrows.
+// but the interception arrows. `--options <json>`: options for both sides.
 const acorn = require("acorn");
 const {serve, runPool, cliArgs, selectUnits, isMainThread} = require("./lib/pool.js");
 const {listUnits, loadUnit} = require("./lib/units.js");
 const {cachedRef} = require("./lib/refcache.js");
 const {rs} = require("./lib/rs.js");
 const {es5Check} = require("./lib/es5check.js");
+const {RUNTIME} = require("./lib/normalize.js");
 const {moduleApi, lowerNamespaceExports} = require("./lib/modapi.js");
 const {writeReport, sum} = require("./lib/report.js");
 
@@ -21,7 +22,7 @@ function snippet(code, pos, r = 120) {
     return code.slice(Math.max(0, pos - r), pos + r);
 }
 
-function checkRs(r, sourceType, source) {
+function checkRs(r, sourceType, source, runtime) {
     if (!r.ok) return {error: `${r.errorCode}: ${r.error}`};
     if (!r.code.replace(/^#!.*\n/, "").startsWith(MARKER)) return {error: "no marker at the start"};
     let ast;
@@ -46,27 +47,28 @@ function checkRs(r, sourceType, source) {
                 extra: got.filter((x) => !want.includes(x)).slice(0, 10)};
         }
     }
-    const c = es5Check(ast);
+    const c = es5Check(ast, runtime);
     if (Object.keys(c.forbidden).length) {
         return {error: "post-ES5 syntax", forbidden: c.forbidden, samples: c.samples.map((s) => ({...s, code: snippet(r.code, s.start)})), info: c.info};
     }
     return {info: c.info};
 }
 
-function task(meta) {
+function task(meta, {options}) {
+    const runtime = options.runtimeName ?? RUNTIME;
     const {id, source, sourceType} = loadUnit(meta);
-    const ref = cachedRef("full", source, {sourceType, filename: id});
+    const ref = cachedRef("full", source, {sourceType, filename: id, options});
     let refError = ref.ok ? null : ref.error;
     let refInfo;
     if (ref.ok) {
         try {
-            refInfo = es5Check(parseOut(ref.code, sourceType)).info;
+            refInfo = es5Check(parseOut(ref.code, sourceType), runtime).info;
         } catch (e) {
             refError = `Babel output does not parse: ${e.message}`;
         }
     }
-    const r = rs(source, {sourceType, filename: id, sourceMap: true});
-    const c = checkRs(r, sourceType, source);
+    const r = rs(source, {...options, sourceType, filename: id, sourceMap: true});
+    const c = checkRs(r, sourceType, source, runtime);
     const base = {id, sourceType, size: source.length, refMs: ref.ms, rsMs: r.ms};
     // Post-ES5 syntax Rust leaves that Babel does not (information only).
     const extraInfo = c.info ? Object.fromEntries(Object.entries(c.info).filter(([k, v]) => v > ((refInfo || {})[k] || 0))) : undefined;
@@ -82,12 +84,13 @@ async function main() {
     const args = cliArgs();
     const metas = selectUnits(listUnits().units, args);
     const t0 = Date.now();
-    const results = await runPool(__filename, metas, {jobs: args.jobs});
+    const results = await runPool(__filename, metas, {jobs: args.jobs, timeoutMs: args.timeoutMs, data: {options: args.options}});
     results.forEach((r, i) => { if (r.harnessError) r.id = metas[i].id; });
     const by = (s) => results.filter((r) => r.status === s);
     const ok = by("pass");
     const extra = ok.filter((r) => r.extraInfo);
     const summary = {
+        options: args.options,
         units: results.length,
         refOk: ok.length + by("fail").length,
         pass: ok.length,

@@ -19,17 +19,15 @@ function fail(code, message) {
   return e;
 }
 
-// Arguments are checked here, so that a wrong call throws the documented
-// `.code` 'Transform' rather than napi's InvalidArg/StringExpected.
+// The two arguments are checked here, so that a wrong call throws the
+// documented `.code` 'Transform' rather than napi's InvalidArg/StringExpected.
+// The fields of `options` (sourceType, filename and the options) are read and
+// checked by the addon, with the decoder shared with the server mode: own
+// properties only, unknown keys ignored, `undefined`/`null` the default, a
+// known key of the wrong type a 'Transform' error.
 function check(source, o) {
   if (typeof source !== 'string') return 'source must be a string, got ' + describe(source);
   if (o === null || typeof o !== 'object') return 'options must be an object, got ' + describe(o);
-  if (o.sourceType !== 'script' && o.sourceType !== 'module') return "options.sourceType must be 'script' or 'module', got " + describe(o.sourceType);
-  if (typeof o.filename !== 'string') return 'options.filename must be a string, got ' + describe(o.filename);
-  for (const k of ['sourceMap', 'wrapTryCatch']) {
-    if (o[k] !== undefined && typeof o[k] !== 'boolean') return 'options.' + k + ' must be a boolean, got ' + describe(o[k]);
-  }
-  if (o._lowering !== undefined && o._lowering !== 'es5' && o._lowering !== 'none') return "options._lowering must be 'es5' or 'none', got " + describe(o._lowering);
   return null;
 }
 
@@ -44,13 +42,7 @@ function transform(source, options) {
   const o = options;
   const bad = check(source, o);
   if (bad) throw fail('Transform', bad);
-  const r = native.transformRaw(source, {
-    sourceType: o.sourceType,
-    filename: o.filename,
-    sourceMap: o.sourceMap,
-    wrapTryCatch: o.wrapTryCatch,
-    lowering: o._lowering,
-  });
+  const r = native.transformRaw(source, o);
   if (r.errorCode) {
     const e = fail(r.errorCode, r.message);
     if (r.errorCode === 'Parse') {

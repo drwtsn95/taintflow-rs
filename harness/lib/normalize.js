@@ -134,13 +134,14 @@ function dropSequenceLiterals(ast) {
 }
 
 /**
- * normalize(output, input, sourceType) → string.
- * `input` is the source the output was produced from (its identifier names are kept).
+ * normalize(output, input, sourceType, runtime) → string.
+ * `input` is the source the output was produced from (its identifier names are kept);
+ * `runtime` the name of the runtime global (option `runtimeName`), kept too.
  */
-function normalize(output, input, sourceType = "script") {
+function normalize(output, input, sourceType = "script", runtime = RUNTIME) {
     const inputNames = identifierNames(parse(input, sourceType));
     const ast = parse(output, sourceType);
-    const isNew = (name) => name !== RUNTIME && !inputNames.has(name);
+    const isNew = (name) => name !== runtime && !inputNames.has(name);
     dropTempDeclarators(ast, isNew);
     dropTempParams(ast, isNew);
     dropSequenceLiterals(ast);

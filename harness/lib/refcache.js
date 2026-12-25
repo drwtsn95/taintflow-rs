@@ -1,20 +1,40 @@
 "use strict";
 // Babel reference results cached in harness/.cache/<sha256>.json.
+// The key covers the reference itself (sha256 of the plugin tarball and of the reference
+// scripts), the kind of run, the unit and the options the reference sees.
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const {refTransform, refTaintOnly} = require("../reference/babel-ref.js");
+const {referenceOptions} = require("../reference/options.js");
 
 const CACHE_DIR = path.join(__dirname, "..", ".cache");
-const REF_VERSION = "babel-ref-v1"; // bump when reference/ changes
+const REF_DIR = path.join(__dirname, "..", "reference");
+const REF_VERSION = "babel-ref-v2"; // bump when the cache entry format changes
+
+/** sha256 over the reference: the plugin tarball(s), then the reference scripts. */
+const REF_SHA = (() => {
+    const h = crypto.createHash("sha256");
+    const files = fs.readdirSync(REF_DIR).filter((f) => f.endsWith(".tgz") || (f.endsWith(".js") && !f.endsWith(".test.js"))).sort();
+    for (const f of files) h.update(f).update("\0").update(fs.readFileSync(path.join(REF_DIR, f))).update("\0");
+    return h.digest("hex");
+})();
+
+/** JSON with sorted keys (equal objects, equal text). */
+function canonical(v) {
+    if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+    if (v && typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(",")}}`;
+    return JSON.stringify(v);
+}
 
 /**
- * kind: "full" (refTransform) | "taintOnly" (refTaintOnly).
+ * kind: "full" (refTransform) | "taintOnly" (refTaintOnly); `options` as for the Node addon.
  * → {ok: true, code, map?, ms} | {ok: false, error, ms}
  */
-function cachedRef(kind, source, {sourceType, filename}) {
+function cachedRef(kind, source, {sourceType, filename, options}) {
+    const refOptions = referenceOptions(options);
     const key = crypto.createHash("sha256")
-        .update(JSON.stringify([REF_VERSION, kind, sourceType, kind === "full" ? filename : ""]))
+        .update(JSON.stringify([REF_VERSION, REF_SHA, kind, sourceType, kind === "full" ? filename : "", canonical(refOptions)]))
         .update("\0").update(source).digest("hex");
     const file = path.join(CACHE_DIR, `${key}.json`);
     try {
@@ -25,7 +45,9 @@ function cachedRef(kind, source, {sourceType, filename}) {
     const t = process.hrtime.bigint();
     let r;
     try {
-        const out = kind === "full" ? refTransform(source, {sourceType, filename}) : refTaintOnly(source, {sourceType});
+        const out = kind === "full"
+            ? refTransform(source, {sourceType, filename, options: refOptions})
+            : refTaintOnly(source, {sourceType, options: refOptions});
         r = {ok: true, code: out.code, map: out.map ?? null};
     } catch (e) {
         r = {ok: false, error: String(e && e.message || e).slice(0, 2000)};
@@ -38,4 +60,4 @@ function cachedRef(kind, source, {sourceType, filename}) {
     return r;
 }
 
-module.exports = {cachedRef};
+module.exports = {cachedRef, REF_SHA};

@@ -171,6 +171,7 @@ Pre-passes (on the program as parsed, before anything changes it):
 |---|---|---|---|---|
 | `sourceMarkers` | `source_markers` | `{scriptId: string}` | absent | `source-markers` |
 | `coercionMethods` | `coercion_methods` | boolean | `false` | `coercion-methods` |
+| `dynamicImport` | `dynamic_import` | `{helper: string, scriptUrl: string}` | absent | `dynamic-import` |
 
 - `sourceMarkers`: source markers for `Function.prototype.toString`, so that a runtime can
   give back the original text of an instrumented function. Every function of the source
@@ -219,6 +220,26 @@ Pre-passes (on the program as parsed, before anything changes it):
   `toJSON:function toJSON(){return __rt.coercionResult(/*tf:ID:18:25*/x);}`). Not applied to
   a program that already carries the transformation marker. Without the option the output
   is unchanged.
+- `dynamicImport`: `import(spec[, opts])` is syntax, so the instrumented code could not
+  observe it; with the option it becomes a call of the global function `helper`, which
+  resolves the specifier and imports it. In a classic script
+  `helper(spec, opts, "<scriptUrl>")` (`scriptUrl` as a string literal, the base for
+  relative specifiers), in a module `helper(import.meta.resolve(spec), opts)` (no third
+  argument; `scriptUrl` is not used). `opts` is the second argument as written, or the
+  identifier `undefined` when the call has only a specifier, so that the helper can call
+  `import(spec)` when `opts === undefined` and `import(spec, opts)` otherwise:
+  `import(u)` → `__dynImport(u,undefined,"https://example.test/s.js")`. The new call (and
+  `import.meta.resolve(…)`) is then instrumented as any other call, its arguments
+  included. Phased imports (`import.source(…)`, `import.defer(…)`) are left as they are.
+  Runs after the source markers and the coercion methods (a marker before `import(…)`
+  stays before the new call), and also on a program that already carries the
+  transformation marker (as lowering does). Both keys are required strings; `helper` must
+  be an identifier that is not a reserved word, one of `arguments`, `eval`,
+  `undefined`, `NaN`, `Infinity`, `globalThis`, nor the runtime name (`taintflow` by
+  default), else a `Transform` error. A spread argument (`import(...a)`, which the parser
+  accepts) is a `Parse` error, like `import()` with no or three arguments. `scriptUrl` is
+  not checked. The helper maps to `import` in the source map. Without the option
+  `import(…)` stays as it is (see below).
 
 Post-passes: none yet.
 
@@ -268,6 +289,7 @@ later versions add entries, so check for the ones you need rather than comparing
 | `runtime-name` | the option `runtimeName` |
 | `source-markers` | the option `sourceMarkers` |
 | `coercion-methods` | the option `coercionMethods` |
+| `dynamic-import` | the option `dynamicImport` |
 
 Key order in any frame is not significant.
 
@@ -442,7 +464,13 @@ Details and numbers: [docs/perf.md](docs/perf.md).
 
 ## Accepted differences from the Babel reference
 
-- `import()` is not intercepted (Babel emits invalid code for it).
+- Without `dynamicImport`, `import()` is not intercepted, nor are its arguments (Babel
+  emits invalid code for it).
+- With `dynamicImport`, the generated `helper` and `undefined` identifiers refer to local
+  bindings of those names where the code declares them (as in the Babel pipeline).
+- With `dynamicImport`, the module form evaluates `import.meta.resolve(spec)` first, so an
+  invalid specifier throws synchronously where a native `import()` returns a rejected
+  promise (as in the Babel pipeline).
 - Top-level await: nodes whose operands contain `await` are not intercepted
   (the receiver of a method call is preserved).
 - Only the marker comment (and, with `sourceMarkers`, the source markers) survives; other

@@ -75,17 +75,23 @@ pub const RESERVED_RUNTIME_NAMES: &[&str] = &["arguments", "eval", "undefined", 
 /// `await`, …; `null`, `true` and `false` are reserved too), nor one of
 /// [`RESERVED_RUNTIME_NAMES`].
 pub fn check_runtime_name(name: &str) -> Result<(), String> {
+    check_global_name(name, "runtime name", "the runtime")
+}
+
+/// [`check_runtime_name`] for another global the generated code refers to
+/// (`what` names it in messages, `held` is what it holds).
+pub fn check_global_name(name: &str, what: &str, held: &str) -> Result<(), String> {
     let mut chars = name.chars();
     let ident = chars.next().is_some_and(Ident::is_valid_start) && chars.all(Ident::is_valid_continue);
     if !ident {
-        return Err(format!("invalid runtime name {name:?}: not an identifier"));
+        return Err(format!("invalid {what} {name:?}: not an identifier"));
     }
     let atom = Atom::from(name);
     if atom.is_reserved() || atom.is_reserved_in_strict_mode(true) {
-        return Err(format!("invalid runtime name {name:?}: a reserved word"));
+        return Err(format!("invalid {what} {name:?}: a reserved word"));
     }
     if RESERVED_RUNTIME_NAMES.contains(&name) {
-        return Err(format!("invalid runtime name {name:?}: a global that cannot hold the runtime"));
+        return Err(format!("invalid {what} {name:?}: a global that cannot hold {held}"));
     }
     Ok(())
 }

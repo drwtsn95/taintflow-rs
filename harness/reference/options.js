@@ -10,6 +10,7 @@ const path = require("node:path");
 const babel = require("@babel/core");
 const {sourceMarkersPlugin} = require("./source-markers.js");
 const {coercionMethodsPlugin, isCoercionCallee} = require("./coercion-methods.js");
+const {dynamicImportPlugin} = require("./dynamic-import.js");
 
 const PLUGIN_DIR = path.dirname(require.resolve("@taintflow/babel-plugin-transform/package.json"));
 const DEFAULT_RUNTIME = "taintflow";
@@ -24,6 +25,7 @@ const IMPLEMENTED = new Set([
     // Pre-pass options.
     "sourceMarkers",
     "coercionMethods",
+    "dynamicImport",
     // Post-pass options.
     // Source options.
 ]);
@@ -60,6 +62,8 @@ function pipelineFor(options) {
     if (o.coercionMethods !== undefined && typeof o.coercionMethods !== "boolean") throw new Error("reference: coercionMethods must be a boolean");
     const coercion = o.coercionMethods === true;
     if (coercion) pre.push(coercionMethodsPlugin(runtimeName ?? DEFAULT_RUNTIME));
+    // Main traversal, `CallExpression` enter (after the sub-traversals above).
+    if (o.dynamicImport !== undefined) pre.push(dynamicImportPlugin(o.dynamicImport, runtimeName ?? DEFAULT_RUNTIME));
     // Post-pass options.
     // Source options.
     return {pre, taintflow: taintflowPlugin(runtimeName, coercion)};

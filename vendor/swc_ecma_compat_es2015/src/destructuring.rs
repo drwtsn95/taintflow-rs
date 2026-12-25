@@ -1366,8 +1366,7 @@ impl Visit for DestructuringVisitor {
     }
 
     fn visit_stmt(&mut self, node: &Stmt) {
-        // taintflow-rs patch: stop walking once the budget is spent.
-        if self.found || crate::work_budget::exceeded() {
+        if self.found {
             return;
         }
         self.visited += 1;
@@ -1407,9 +1406,9 @@ impl Visit for DestructuringVisitor {
 
 impl Check for DestructuringVisitor {
     fn should_handle(&self) -> bool {
-        // taintflow-rs patch: once the budget is spent, nothing is handled
-        // any more (the caller discards the output).
-        crate::work_budget::spend(self.visited) && self.found
+        // taintflow-rs patch: see `visited`.
+        crate::work_budget::spend_pattern(self.visited);
+        self.found
     }
 }
 

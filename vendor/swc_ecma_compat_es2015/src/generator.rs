@@ -339,6 +339,11 @@ struct Generator {
     block_stack: Option<Vec<Ptr<CodeBlock>>>,
 
     label_offsets: Option<Vec<i32>>,
+    /// taintflow-rs patch: the labels of each operation offset, in label
+    /// order (built from `label_offsets` when `try_enter_label` needs it,
+    /// dropped whenever a label is defined or marked). Upstream scans all
+    /// labels for every operation: quadratic in a function body.
+    labels_at: Option<Vec<Vec<usize>>>,
     label_exprs: Option<Vec<Vec<Loc>>>,
     next_label_id: usize,
 
@@ -377,6 +382,7 @@ impl Default for Generator {
             block_actions: Default::default(),
             block_stack: Default::default(),
             label_offsets: Default::default(),
+            labels_at: Default::default(),
             label_exprs: Default::default(),
             next_label_id: 1,
             operations: Default::default(),
@@ -2249,6 +2255,7 @@ impl Generator {
 
         let label = Label(self.next_label_id as _);
         self.next_label_id += 1;
+        self.labels_at = None;
         #[cfg(debug_assertions)]
         #[cfg(debug_assertions)]
         debug!("define_label: {:?}", label);
@@ -2266,6 +2273,7 @@ impl Generator {
     /// Marks the current operation with the specified label.
     fn mark_label(&mut self, label: Label) {
         debug_assert!(self.label_offsets.is_some(), "No labels were defined.");
+        self.labels_at = None;
 
         if label.0 as usize >= self.label_offsets.as_ref().unwrap().len() {
             self.label_offsets
@@ -3182,8 +3190,35 @@ impl Generator {
             return;
         }
 
-        for (label, label_offset) in self.label_offsets.clone().unwrap().into_iter().enumerate() {
-            if label_offset as usize == op_index {
+        // taintflow-rs patch: the labels at `op_index` from `labels_at`
+        // (same labels in the same order as upstream's scan of all of them).
+        if self.labels_at.is_none() {
+            let mut at: Vec<Vec<usize>> = Vec::new();
+            for (label, &offset) in self.label_offsets.as_ref().unwrap().iter().enumerate() {
+                // A negative offset never equals an operation index.
+                if offset >= 0 {
+                    let offset = offset as usize;
+                    if offset >= at.len() {
+                        at.resize(offset + 1, Vec::new());
+                    }
+                    at[offset].push(label);
+                }
+            }
+            self.labels_at = Some(at);
+        }
+        let labels = match self.labels_at.as_ref().unwrap().get(op_index) {
+            Some(labels) if !labels.is_empty() => labels.clone(),
+            _ => return,
+        };
+        #[cfg(debug_assertions)]
+        {
+            let upstream: Vec<usize> = self.label_offsets.as_ref().unwrap().iter().enumerate()
+                .filter(|(_, o)| **o as usize == op_index).map(|(l, _)| l).collect();
+            debug_assert_eq!(labels, upstream);
+        }
+        for label in labels {
+            // (Upstream's loop body, unchanged.)
+            {
                 self.flush_label();
 
                 if self.label_numbers.is_none() {
@@ -3698,17 +3733,39 @@ fn contains_yield<N>(node: &N) -> bool
 where
     N: VisitWith<YieldFinder>,
 {
-    let mut v = YieldFinder { found: false };
+    let mut v = YieldFinder { found: false, visited: 0 };
     node.visit_with(&mut v);
+    crate::work_budget::spend(v.visited);
     v.found
 }
 
 struct YieldFinder {
     found: bool,
+    /// taintflow-rs patch: statements and expressions visited, spent from
+    /// `work_budget`: the generator calls `contains_yield` on every
+    /// statement it compiles, and the walk goes all the way down, so this is
+    /// quadratic in the nesting depth.
+    visited: u64,
 }
 
 impl Visit for YieldFinder {
     noop_visit_type!(fail);
+
+    // (Stops at the first `yield`: upstream walked on, the answer is the
+    // same.)
+    fn visit_stmt(&mut self, s: &Stmt) {
+        if !self.found {
+            self.visited += 1;
+            s.visit_children_with(self);
+        }
+    }
+
+    fn visit_expr(&mut self, e: &Expr) {
+        if !self.found {
+            self.visited += 1;
+            e.visit_children_with(self);
+        }
+    }
 
     fn visit_yield_expr(&mut self, _: &YieldExpr) {
         self.found = true;
@@ -3744,13 +3801,20 @@ impl VisitMut for InvalidToLit<'_> {
 
         if let Expr::Invalid(Invalid { span }) = e {
             if span.lo != BytePos(0) && span.lo == span.hi {
-                if let Some(Loc { value, .. }) = self
+                // taintflow-rs patch: every `Loc` in `map[i]` has `pos` `i`
+                // (`create_label`), so the first one with `pos == span.lo`
+                // in upstream's scan of all of them is the first of
+                // `map[span.lo]`. The scan made this quadratic.
+                let found = self
                     .map
-                    .iter()
-                    .flat_map(|v| v.iter())
-                    .flatten()
-                    .find(|loc| loc.pos == span.lo)
-                {
+                    .and_then(|m| m.get(span.lo.0 as usize))
+                    .and_then(|v| v.first());
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(
+                    found,
+                    self.map.iter().flat_map(|v| v.iter()).flatten().find(|loc| loc.pos == span.lo)
+                );
+                if let Some(Loc { value, .. }) = found {
                     *e = (*value as usize).into();
                 }
             }

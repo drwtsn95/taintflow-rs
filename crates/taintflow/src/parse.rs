@@ -19,7 +19,6 @@ pub(crate) fn parse(
     source_type: SourceType,
     comments: &SingleThreadedComments,
     max_nesting: u32,
-    lowering: bool,
 ) -> Result<Program, Error> {
     // preset-env 7.29 enables `using` declarations (explicit resource management).
     let syntax = Syntax::Es(EsSyntax { explicit_resource_management: true, ..Default::default() });
@@ -30,10 +29,6 @@ pub(crate) fn parse(
     let mut parser = Parser::new_from(lexer);
     parser.set_max_nesting(max_nesting);
     parser.set_max_statement_nesting(crate::stack::MAX_STATEMENT_NESTING);
-    if lowering {
-        // Only their lowering is slow.
-        parser.set_max_generator_statement_nesting(crate::stack::MAX_GENERATOR_STATEMENT_NESTING);
-    }
     let program = match source_type {
         SourceType::Script => parser.parse_script().map(Program::Script),
         SourceType::Module => parser.parse_module().map(Program::Module),

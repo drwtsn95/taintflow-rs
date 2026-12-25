@@ -253,10 +253,9 @@ Generator lowering (also used for async functions) is quadratic as well, with a
 larger constant: it looks for `yield` in every statement it compiles, down to the
 deepest one (an async generator with 1 200 nested `for await (const [a] of b)`: over
 10 s, three times that per doubling). It is a 3 700-line port of regenerator; rather
-than patch it, statements nested inside generator and async functions have a third
-limit, `MAX_GENERATOR_STATEMENT_NESTING` = 800, with ES5 lowering only (counted within
-the body of a generator, async function or async arrow; every function body counts
-from 0, a plain one not at all). Babel's regenerator overflows Node's stack there
+than patch it, statements nested inside generator and async functions had a third
+limit, 800 levels, with ES5 lowering only (replaced by the work budget since: next
+section). Babel's regenerator overflows Node's stack there
 first: at 900–1 200 nested statements in a generator (`{…}` 900–1 000, `if`
 1 000–1 200) and below 700 nested `for…of`; outside generators, nested `for…of`
 overflows Babel below 600 levels (with destructuring below 300).
@@ -299,3 +298,106 @@ Output (code and map, and the error of every refused unit) is byte-identical to
 and on 45 000 generated programs of nested loops with pattern heads, functions with
 pattern parameters, `var`s and `using` (`harness/fuzz-nesting.js`, against the addon
 and against the CLI).
+
+## Work budget: refusing early, generators
+
+The budget above refused late: once it was spent the passes went on to the end (with
+their quadratic parts switched off) and only then was the input refused, 6–12 s into
+the work for the deepest destructuring `for…of` heads. And it was sized for block
+scoping's `var` copies, while a node walked by destructuring's fast path costs up to
+three times as much per unit: the deepest accepted destructuring heads took 3.5–5 s.
+Separately, a flat generator or async function with many loops was superlinear
+(8 000 sibling `for…of`: 17 s; 20 000: over 2 minutes), and the 800-level limit in
+generators also refused cheap input (nested blocks with `await`).
+
+- **Flat generators** (`vendor/README.md`): generator lowering scanned every label of
+  the function for each operation it wrote (`try_enter_label`) and every label
+  reference for each one it replaced (`InvalidToLit`): quadratic in the number of
+  loops, `try`s and jump targets of one function body. Both are now direct lookups,
+  same result. What is left grows with the output, which is large: about 140 bytes per
+  byte of input for `for (const a of x) yield a;` (8 000 loops, 216 KB: 31 MB of
+  output, 2–3 s).
+- **Refusing at once**: the pass that runs out of budget unwinds
+  (`work_budget::spend`, `resume_unwind` with a payload of its own, no panic hook) and
+  `lower` catches it (`work_budget::catch`) and discards the half-lowered program. A
+  refusal now takes as long as spending the budget, about 1 s.
+- **Destructuring's own ceiling**: its walks also spend from a smaller budget,
+  `stack::pattern_work` (80 M units plus 50 per byte; the corpus needs at most 10 per
+  byte, 3 % of what it gets). Nested destructuring `for…of` heads are refused from
+  about 900–1 200 levels instead of 1 100–1 500. The part per byte of both budgets
+  counts only bytes that are neither whitespace nor in a comment: 2 MB of comment
+  padding used to buy 100 M units, enough to get a refused nesting accepted.
+- **Generators within the budget**: `contains_yield` spends a unit per node it walks
+  (and stops at the first `yield`; upstream walked on, same answer). The separate
+  generator statement limit is gone: statements nest as deep in generator and async
+  functions as anywhere else (2 500), and only the expensive shapes are refused, by
+  the budget (nested `for…of` in a generator from 2 021 levels, in an async
+  generator with destructuring heads from 1 058; it was 800 for everything).
+
+CPU seconds of the CLI, release, best of 3 (one run over 8 s; best of 5 for the
+`[ai = g(), …]` row), before → now, the two builds alternating, on a shared machine at
+load average 40–60. Under heavier load (100–200) every time here was up to 3–4× higher,
+destructuring's walks (memory-bound) most. "refused" is `input nesting too deep` with
+the time it took (no time: at parse, under 0.05 s). `xi`, `ai`: names of their own per
+level. The flat `for…of` row is the same code before and now (6.8–8.6 s vs 9.0–9.3 s
+over three runs each; in-process, `taintflow-prof`: 6.9–7.9 s vs 6.4–7.3 s).
+
+| shape | levels (flat: statements): before → now |
+|---|---|
+| `for (const xi of ai)` | 600: 0.17 → 0.15; 1 200: 0.44 → 0.44; 2 400: 0.89 → 0.83; 2 499: 0.96 → 0.95; 2 500: refused → refused |
+| `for (const x of a)` | 1 200: 0.30 → 0.29; 2 400: 0.99 → 0.92 |
+| `for (let [ai,bi] of xi)` | 600: 0.26 → 0.32; 1 200: 1.23 → refused 0.45; 1 400: 1.03 → refused 0.47; 1 600: refused 1.25 → refused 0.48; 2 400: refused 1.45 → refused 0.53 |
+| `for (const {ai,bi} of xi)` | 1 200: 0.71 → 0.73; 1 400: 0.93 → refused 0.47; 1 600: refused 1.24 → refused 0.47; 2 400: refused 1.38 → refused 0.51 |
+| `for (const [ai = g(), {bi} = {}] of xi)` | 1 200: 0.96 → refused 0.65; 1 400: refused 1.41 → refused 0.56; 1 600: refused 2.28 → refused 0.53; 2 000: refused 2.67 → refused 0.54; 2 400: refused 1.93 → refused 0.59 |
+| `for (const [ai, [bi, {ci = 1, ...di}]] of xi)` | 1 400: refused 2.00 → refused 0.46; 1 700: refused 2.88 → refused 0.49; 2 000: refused 2.02 → refused 0.51 |
+| `for (let ki in oi)` | 2 400: 0.10 → 0.07 |
+| `for await (const xi of ai)` in an async function | 700: 0.62 → 0.28; 800: refused → 0.36; 900: refused → 0.43; 1 600: refused → 1.07; 2 400: refused → refused 0.60 |
+| `for (const xi of ai)` in a generator | 700: 0.34 → 0.24; 800: refused → 0.28; 900: refused → 0.34; 1 600: refused → 0.93; 2 400: refused → refused 0.84 |
+| `{ let v = i; await v; …` in an async function | 700: 0.02 → 0.01; 800: refused → 0.01; 2 400: refused → 0.04 |
+| `function* gi(){ let vi = 1; yield vi; …` | 700: 0.03 → 0.03; 900: 0.03 → 0.04 |
+| `() => { let ai = 1; return …` | 1 200: 0.05 → 0.05; 2 400: refused → refused |
+| `function fi(){ for (let ji …) g(() => ji); …` | 1 200: 0.06 → 0.06; 2 400: 0.13 → 0.13 |
+| `{ let a = 1; …` | 2 400: 0.02 → 0.02 |
+| `{ var [ai, {bi}] = c; …` | 2 400: 0.62 → 0.60 |
+| `{ var [ai = 1, {bi, ...ri}] = c; …` | 1 400: 0.46 → 0.51; 1 800: 1.05 → 1.02 |
+| `{ let [ai = 1, {bi, ...ri}] = c; g(() => ai); …` | 1 400: 0.28 → 0.27; 2 000: 0.53 → 0.51 |
+| `try { … } finally { g(); }` | 2 400: 0.03 → 0.03 |
+| `class Ci { mi() { …` | 1 200: 0.13 → 0.13 |
+| flat: `for (const x of a) { f(x); }` | 50 000: 6.83 → 9.25 |
+| flat: `let vi = i;` in one function + a loop closure | 100 000: 0.29 → 0.29 |
+| flat: `var {ai, bi: [ci]} = o;` | 20 000: 1.06 → 0.96 |
+| flat, in a generator: `for (const a of x) yield a;` | 1 000: 0.37 → 0.21; 2 000: 1.06 → 0.44; 4 000: 3.37 → 0.91; 8 000: 12.49 → 1.95; 20 000: 72.10 → 4.13 |
+| flat, in an async function: `for (const a of x) await a;` | 8 000: 11.03 → 1.60 |
+| flat, in a generator: `for (const [a, b] of x) yield a;` | 8 000: 11.42 → 1.92 |
+| flat, in a generator: `yield i;` | 4 000: 0.07 → 0.05 |
+| flat, in a generator: `let ai = yield i;` | 4 000: 0.09 → 0.06 |
+
+Deepest accepted, before → now: `for (let [ai,bi] of xi)` 1 517 → 1 165,
+`for (const {ai,bi} of xi)` 1 561 → 1 219, `for (const [ai = g(), {bi} = {}] of xi)`
+1 390 → 1 025, `for (const [ai, [bi, {ci = 1, ...di}]] of xi)` 1 086 → 906, nested
+`for…of` with `[a] = b` at the bottom 1 235 → 871, nested blocks with
+`let [ai = 1, {bi, ...ri}] = c; g(() => ai);` 2 499 → 2 125; in generators (all 799
+before): `for…of` 2 020, `for (const [xi, {yi}] of ai)` 1 157, `for await` with that
+head in an async generator 1 057, `for await` in an async function 1 628, nested
+blocks, `if`, `while`, `try`, `switch` 2 498. Unchanged: `for (var xi of ai)` 2 103,
+`for (using xi of ai)` 1 327, 40 `var`s per block 853, `var` destructuring in nested
+blocks 1 826–2 499. Babel's own ceiling for nested destructuring `for…of` is below
+300 levels.
+
+The slowest accepted nestings found are now the deepest that fit the budget (about
+1 s here: 2 499 nested `for (const xi of ai)`, 1 600 nested `for await` in an async
+function, 1 800 blocks of `var [ai = 1, {bi, ...ri}] = c`), and refusals take at most
+about as long (0.5–0.9 s). Input whose output is tens of MB takes time linear in it
+(50 000 sibling `for…of`, 1.45 MB → 111 MB: 7–9 s, before as now; 20 000 in a
+generator, 540 KB → 77 MB: 4 s).
+
+Output (code and map, and the error of every refused unit) is byte-identical to the
+previous version on every unit of the benchmark corpus (none comes near either
+budget). The nesting fuzzer (`harness/fuzz-nesting.js`) turned out to write mostly
+invalid programs, which compared nothing: about 95 % had syntax errors, and most of
+the rest declared a name twice in one scope (an early error V8 reports and the parser
+does not). It writes valid programs now (every one compiles in V8; the script reports
+the count), and with `--generators` also generator and async functions, `yield`,
+`await`, labels, `try`/`finally` and `switch`. Against the previous version, all
+identical: 12 000 programs of depth 7, 12 000 with `--generators` and 3 000 of depth
+12 with `--generators`, every one valid.

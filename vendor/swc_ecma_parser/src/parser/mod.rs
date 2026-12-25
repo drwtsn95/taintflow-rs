@@ -168,14 +168,8 @@ pub struct Parser<I: self::input::Tokens> {
     /// [`Parser::set_max_statement_nesting`]).
     stmt_nesting: u32,
     max_stmt_nesting: u32,
-    /// taintflow patch: nesting of statements inside generator and async
-    /// function bodies (see [`Parser::set_max_generator_statement_nesting`]),
-    /// and whether the innermost function body being parsed is one.
-    gen_stmt_nesting: u32,
-    max_gen_stmt_nesting: u32,
-    in_gen_body: bool,
-    /// Sticky: set once `nesting` exceeded `max_nesting`, `stmt_nesting`
-    /// `max_stmt_nesting`, or `gen_stmt_nesting` `max_gen_stmt_nesting`.
+    /// Sticky: set once `nesting` exceeded `max_nesting`, or `stmt_nesting`
+    /// `max_stmt_nesting`.
     too_deep: bool,
 }
 
@@ -197,28 +191,6 @@ impl<I: Tokens> Parser<I> {
     /// function body inside another one is one level). Default: unlimited.
     pub fn set_max_statement_nesting(&mut self, max: u32) {
         self.max_stmt_nesting = max;
-    }
-
-    /// taintflow patch: a third limit, on the nesting of statements inside
-    /// the body of a generator or async function (or async arrow): the
-    /// statement levels of [`Parser::set_max_statement_nesting`] parsed in
-    /// that body, not counting those of nested function bodies (each
-    /// function body counts from 0). Default: unlimited.
-    pub fn set_max_generator_statement_nesting(&mut self, max: u32) {
-        self.max_gen_stmt_nesting = max;
-    }
-
-    /// taintflow patch: runs `f` (a function body of `kind`) with
-    /// `in_gen_body` set for it and `gen_stmt_nesting` from 0: each function
-    /// is lowered on its own, so only the nesting inside its body counts.
-    #[inline(always)]
-    fn fn_body_kind<R>(&mut self, kind: FunctionKind, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
-        let saved = (self.in_gen_body, self.gen_stmt_nesting);
-        self.in_gen_body = kind.is_generator() || kind.is_async();
-        self.gen_stmt_nesting = 0;
-        let r = f(self);
-        (self.in_gen_body, self.gen_stmt_nesting) = saved;
-        r
     }
 
     /// taintflow patch: whether the input exceeded the nesting limit (even if
@@ -255,21 +227,14 @@ impl<I: Tokens> Parser<I> {
     #[inline(always)]
     pub(crate) fn nest_stmt<R>(&mut self, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
         let saved = self.stmt_nesting;
-        let saved_gen = self.gen_stmt_nesting;
         self.stmt_nesting += 1;
-        if self.in_gen_body {
-            self.gen_stmt_nesting += 1;
-        }
-        let r = if self.stmt_nesting > self.max_stmt_nesting
-            || self.gen_stmt_nesting > self.max_gen_stmt_nesting
-        {
+        let r = if self.stmt_nesting > self.max_stmt_nesting {
             self.too_deep = true;
             Err(Error::new(self.input.cur_span(), SyntaxError::NestingTooDeep))
         } else {
             self.nest(f)
         };
         self.stmt_nesting = saved;
-        self.gen_stmt_nesting = saved_gen;
         r
     }
 
@@ -517,9 +482,6 @@ impl<I: Tokens> Parser<I> {
             max_nesting: u32::MAX,
             stmt_nesting: 0,
             max_stmt_nesting: u32::MAX,
-            gen_stmt_nesting: 0,
-            max_gen_stmt_nesting: u32::MAX,
-            in_gen_body: false,
             too_deep: false,
         };
 

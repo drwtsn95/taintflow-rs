@@ -424,8 +424,9 @@ impl<I: Tokens> Parser<I> {
             )?;
 
             // taintflow patch: duplicate parameter names are an early
-            // error in strict code (ECMAScript 15.2.1).
-            if p.ctx().contains(Context::Strict) || body.as_ref().is_some_and(|b| b.stmts.iter().take_while(|s| s.can_precede_directive()).any(|s| s.is_use_strict())) {
+            // error in strict code and in a non-simple parameter list
+            // (ECMAScript 15.2.1).
+            if p.ctx().contains(Context::Strict) || !params.is_simple_parameter_list() || body.as_ref().is_some_and(|b| b.stmts.iter().take_while(|s| s.can_precede_directive()).any(|s| s.is_use_strict())) {
                 p.check_duplicate_params(params.iter().map(|param| &param.pat));
             }
 

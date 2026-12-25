@@ -109,6 +109,11 @@ Each is covered by cases of `crates/taintflow/tests/fixtures/parser_conformance.
   `"use strict"` token but is not a directive, the rest of its expression and the token
   after it are lexed as strict code, so a legacy octal literal or escape there is wrongly
   refused: `"use strict" + 010;`, `"use strict".x; 010;`, `"use strict" ? 010 : 0;`.
+- Duplicate parameter names (`SyntaxError::DuplicateParam`, "Duplicate parameter name
+  `a` not allowed in this context") also in sloppy code where the grammar wants unique
+  names: arrow functions, methods (object and class, constructors too) and functions
+  with a non-simple parameter list (`function f(a, [a]) {}`, `function f(a, a = 1) {}`).
+  A sloppy function with a simple list (`function f(a, a) {}`) stays valid.
 
 ### Re-applying on an swc upgrade
 

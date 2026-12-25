@@ -508,7 +508,7 @@ impl SyntaxError {
             }
             SyntaxError::DuplicateConstructor => "A class can only have one constructor".into(),
             SyntaxError::DuplicateParam(ref name) => {
-                format!("Duplicate parameter name `{name}` not allowed in strict mode").into()
+                format!("Duplicate parameter name `{name}` not allowed in this context").into()
             }
             SyntaxError::PrivateNameModifier(modifier) => {
                 format!("'{modifier}' modifier cannot be used with a private identifier").into()

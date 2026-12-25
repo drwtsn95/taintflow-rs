@@ -61,3 +61,14 @@ fn tagged_template_with_8_or_9_is_cooked_undefined() {
         assert!(code.contains(&format!("new taintflow.RValue({raw})")), "{src}: {code}");
     }
 }
+
+/// Duplicate parameters are reported by name, wherever they are refused.
+#[test]
+fn duplicate_parameter_message() {
+    for src in ["(a, a) => 1;", "({ m(a, a) {} });", "function f(a, [a]) {}", "'use strict'; function f(a, a) {}"] {
+        match transform(src, &Options::new(SourceType::Script, "c.js")) {
+            Err(Error::Parse { message, .. }) => assert_eq!(message, "Duplicate parameter name `a` not allowed in this context", "{src}"),
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+}

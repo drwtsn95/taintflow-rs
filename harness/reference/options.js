@@ -27,6 +27,8 @@ const IMPLEMENTED = new Set([
     "directEval",
     "strictContext",
     "assignLocation",
+    "classicScript",
+    "forIn",
     // Lowering options.
     // Pre-pass options.
     "sourceMarkers",
@@ -66,6 +68,10 @@ function pipelineFor(options) {
     if (typeof strictContext !== "boolean") throw new Error(`reference: invalid strictContext ${JSON.stringify(strictContext)}`);
     const assignLocation = o.assignLocation ?? false;
     if (typeof assignLocation !== "boolean") throw new Error(`reference: invalid assignLocation ${JSON.stringify(assignLocation)}`);
+    const classicScript = o.classicScript ?? false;
+    if (typeof classicScript !== "boolean") throw new Error(`reference: invalid classicScript ${JSON.stringify(classicScript)}`);
+    const forIn = o.forIn ?? false;
+    if (typeof forIn !== "boolean") throw new Error(`reference: invalid forIn ${JSON.stringify(forIn)}`);
     // Lowering options.
     // Pre-pass options (plugins that run before everything else, on the original program).
     const pre = [];
@@ -80,7 +86,7 @@ function pipelineFor(options) {
     if (o.dynamicImport !== undefined) pre.push(dynamicImportPlugin(o.dynamicImport, runtimeName ?? DEFAULT_RUNTIME));
     // Post-pass options.
     // Source options.
-    const plugin = taintflowPlugin(runtimeName, coercion, strict, directEval, assignLocation);
+    const plugin = taintflowPlugin(runtimeName, coercion, strict, directEval, assignLocation, forIn, classicScript);
     // The strict parts of the source, for both options that depend on them.
     const taintflowItem = (source, sourceType) => strict || directEval
         ? [plugin, {strictCode: strictCode(source, sourceType, strictContext)}] : plugin;
@@ -115,10 +121,11 @@ const RESERVED_RUNTIME_NAMES = new Set(["arguments", "eval", "undefined", "NaN",
 const PLACEHOLDERS = new Set(["DESCRIPTION", "IDENTIFIER", "EXPRESSION", "TARGET"]);
 const variants = new Map();
 
-function taintflowPlugin(runtimeName, coercion = false, strict = false, directEval = false, assignLocation = false) {
+function taintflowPlugin(runtimeName, coercion = false, strict = false, directEval = false, assignLocation = false,
+    forIn = false, classicScript = false) {
     // With `runtimeName`, the runtime-member exemption covers the coercion calls.
     const coercionOnly = runtimeName === undefined && coercion;
-    const key = JSON.stringify([runtimeName ?? null, coercionOnly, strict, directEval, assignLocation]);
+    const key = JSON.stringify([runtimeName ?? null, coercionOnly, strict, directEval, assignLocation, forIn, classicScript]);
     let p = variants.get(key);
     if (!p) {
         if (runtimeName !== undefined) p = exempting(loadRenamed(runtimeName), runtimeName);
@@ -127,7 +134,8 @@ function taintflowPlugin(runtimeName, coercion = false, strict = false, directEv
         else p = require("@taintflow/babel-plugin-transform").default;
         if (strict) p = strictDescribing(p);
         if (directEval) p = directEvaling(p, runtimeName ?? DEFAULT_RUNTIME);
-        if (assignLocation) p = assignLocationing(p, runtimeName ?? DEFAULT_RUNTIME);
+        if (assignLocation) p = assignLocationing(p, runtimeName ?? DEFAULT_RUNTIME, classicScript);
+        if (forIn) p = forInning(p, runtimeName ?? DEFAULT_RUNTIME, assignLocation, classicScript);
         variants.set(key, p);
     }
     return p;
@@ -361,25 +369,190 @@ function directEvaling(plugin, runtimeName) {
 // into the call, so it is not visited again (nor intercepted as a call). A bound
 // `location`, member targets (intercepted by the plugin), patterns, updates and `for…in`
 // heads are left alone.
+//
+// With `classicScript` (a real classic script of a page; not eval code, function bodies or
+// modules parsed as scripts, where it is a binding) a top-level `var location` declares
+// nothing new in a browser (the global object's own `location` is unforgeable), so a
+// program-scope `var` binding counts as the global too, unless each of its declarations is inside a `catch (location)` (whose
+// `var` assigns the parameter). A `VariableDeclaration` visitor turns, on exit,
+// `var …, location = v, …` into the other declarators as `var` statements and
+// `<runtime>.assignLocation(v);` in their order (a declarator without initializer is
+// dropped), spliced into the statement list, or in a block where a single statement
+// stands; in a `for (var location = v; …)` init only when every declarator is `location`.
+// A top-level function, class, `let` or `const` named `location` is a binding (a browser
+// refuses to run such a script).
 
-function isLocationAssign(path) {
+function inCatchOfLocation(path) {
+    return !!path.findParent((p) => p.isCatchClause() && t.isIdentifier(p.node.param, {name: "location"}));
+}
+
+function isGlobalLocation(scope, classicScript) {
+    const b = scope.getBinding("location");
+    if (!b) return true;
+    if (!classicScript) return false;
+    const program = scope.getProgramParent();
+    if (b.kind !== "var" || b.scope !== program || program.path.node.sourceType !== "script") return false;
+    return [b.path, ...b.constantViolations].some((p) => p.isVariableDeclarator() && !inCatchOfLocation(p));
+}
+
+function isLocationAssign(path, classicScript) {
     const {node} = path;
-    return node.operator === "=" && t.isIdentifier(node.left, {name: "location"}) && !path.scope.getBinding("location");
+    return node.operator === "=" && t.isIdentifier(node.left, {name: "location"}) && isGlobalLocation(path.scope, classicScript);
+}
+
+/** The parts of `var …, location = v, …` (`location` the global), or null. */
+function splitLocationDecl(path, runtimeName, classicScript) {
+    const {node} = path;
+    if (node.kind !== "var") return null;
+    const global = (d) => t.isIdentifier(d.id, {name: "location"}) && isGlobalLocation(path.scope, classicScript);
+    if (!node.declarations.some(global)) return null;
+    const out = [];
+    let run = [];
+    for (const d of node.declarations) {
+        if (!global(d)) { run.push(d); continue; }
+        if (run.length) out.push(t.variableDeclaration("var", run));
+        run = [];
+        if (d.init) out.push(t.expressionStatement(locationCall(runtimeName, d.init)));
+    }
+    if (run.length) out.push(t.variableDeclaration("var", run));
+    return out;
+}
+
+const locationCall = (runtimeName, value) =>
+    t.callExpression(t.memberExpression(t.identifier(runtimeName), t.identifier("assignLocation")), [value]);
+
+/** Replaces `node` by `replacement` in place (not visited). */
+function become(node, replacement) {
+    for (const k of Object.keys(node)) delete node[k];
+    Object.assign(node, replacement);
 }
 
 /** `plugin` with assignments to the global `location` made through the runtime. */
-function assignLocationing(plugin, runtimeName) {
+function assignLocationing(plugin, runtimeName, classicScript) {
     return (api, opts, dirname) => {
         const p = plugin(api, opts, dirname);
         if (p.visitor.AssignmentExpression) throw new Error("reference: unexpected AssignmentExpression visitor in the plugin");
-        const visitor = {...p.visitor, AssignmentExpression: {exit(path) {
-            if (!isLocationAssign(path)) return;
+        if (p.visitor.VariableDeclaration) throw new Error("reference: unexpected VariableDeclaration visitor in the plugin");
+        const visitor = {...p.visitor, VariableDeclaration: {exit(path) {
+            const {parentPath, node} = path;
+            if ((parentPath.isForInStatement() || parentPath.isForOfStatement()) && path.key === "left") return;
+            if (parentPath.isForStatement() && path.key === "init") {
+                if (!node.declarations.every((d) => t.isIdentifier(d.id, {name: "location"}))) return;
+                const parts = splitLocationDecl(path, runtimeName, classicScript);
+                if (!parts) return;
+                const exprs = parts.map((s) => s.expression);
+                if (exprs.length === 0) parentPath.node.init = null;
+                else become(node, exprs.length === 1 ? exprs[0] : t.sequenceExpression(exprs));
+                return;
+            }
+            const parts = splitLocationDecl(path, runtimeName, classicScript);
+            if (!parts) return;
+            if (Array.isArray(path.container)) {
+                path.container.splice(path.key, 1, ...parts);
+            } else {
+                become(node, t.blockStatement(parts));
+            }
+        }}, AssignmentExpression: {exit(path) {
+            if (!isLocationAssign(path, classicScript)) return;
             const {node} = path;
             const value = node.right;
             delete node.operator;
             delete node.left;
             delete node.right;
-            Object.assign(node, t.callExpression(t.memberExpression(t.identifier(runtimeName), t.identifier("assignLocation")), [value]));
+            Object.assign(node, locationCall(runtimeName, value));
+        }}};
+        return {...p, visitor};
+    };
+}
+
+// ---- forIn ----
+//
+// A `ForInStatement` visitor is added. On exit (RIGHT and BODY already instrumented), the
+// loop, with its labels, becomes
+//     { const $o = RIGHT; LABELS for (const $k in <runtime>.forInObject($o)) { LEFT = <runtime>.forInKey($o, $k); BODY } }
+// `$o`, `$k` from `path.scope.generateUidIdentifier` (`_tfForInObject`, `_tfForInKey`,
+// then numbered). A declaration head keeps its kind (`var k = <runtime>.forInKey(…)`); the
+// initializer of an Annex B `for (var k = init in o)` is kept ahead of `$o` as
+// `var k = init;`, so it is evaluated first, as before. Any other head is the target of an
+// assignment statement; with `assignLocation`, the global `location` (no binding) goes
+// through `<runtime>.assignLocation`, as an assignment to it would. For a `let`/`const`
+// head, `let <names>;` of the head's names that RIGHT mentions follows `$o`, so RIGHT
+// still sees them in their temporal dead zone. BODY is the block it is,
+// or is put in one (an empty statement becomes `{}`). The outermost label's node (or the
+// loop's) is changed in place into the block, so nothing generated is visited.
+
+/** Names of identifiers in `node` (not member property names or object keys). */
+function mentioned(node, out = new Set()) {
+    if (!node || typeof node.type !== "string") return out;
+    if (t.isIdentifier(node)) out.add(node.name);
+    for (const [k, v] of Object.entries(node)) {
+        if (k === "loc" || k === "start" || k === "end" || k === "extra") continue;
+        if ((t.isMemberExpression(node) && k === "property" && !node.computed) ||
+            ((t.isObjectProperty(node) || t.isObjectMethod(node)) && k === "key" && !node.computed)) continue;
+        if (Array.isArray(v)) v.forEach((x) => mentioned(x, out));
+        else if (v && typeof v.type === "string") mentioned(v, out);
+    }
+    return out;
+}
+
+function isForInObjectCall(node, runtimeName) {
+    return t.isCallExpression(node) && t.isMemberExpression(node.callee) &&
+        t.isIdentifier(node.callee.object, {name: runtimeName}) && t.isIdentifier(node.callee.property, {name: "forInObject"});
+}
+
+/** `plugin` with for-in loops enumerating the object a wrapper stands for. */
+function forInning(plugin, runtimeName, assignLocation, classicScript) {
+    const rt = (name, args) => t.callExpression(t.memberExpression(t.identifier(runtimeName), t.identifier(name)), args);
+    return (api, opts, dirname) => {
+        const p = plugin(api, opts, dirname);
+        if (p.visitor.ForInStatement) throw new Error("reference: unexpected ForInStatement visitor in the plugin");
+        const visitor = {...p.visitor, ForInStatement: {exit(path) {
+            const {node} = path;
+            if (isForInObjectCall(node.right, runtimeName)) return;
+            let top = path;
+            while (top.parentPath.isLabeledStatement()) top = top.parentPath;
+            const obj = path.scope.generateUidIdentifier("tfForInObject");
+            const key = path.scope.generateUidIdentifier("tfForInKey");
+            const value = rt("forInKey", [t.cloneNode(obj), t.cloneNode(key)]);
+            const prologue = [];
+            let left;
+            const left0 = node.left;
+            if (assignLocation && t.isVariableDeclaration(left0) && left0.kind === "var" &&
+                t.isIdentifier(left0.declarations[0].id, {name: "location"}) && isGlobalLocation(path.scope, classicScript)) {
+                // `for (var location in o)`: the head declares nothing new.
+                const [d] = left0.declarations;
+                if (d.init) prologue.push(t.expressionStatement(rt("assignLocation", [d.init])));
+                node.left = d.id;
+            }
+            if (t.isVariableDeclaration(node.left)) {
+                const [d] = node.left.declarations;
+                if (d.init) prologue.push(t.variableDeclaration(node.left.kind, [t.variableDeclarator(t.cloneNode(d.id), d.init)]));
+                left = t.variableDeclaration(node.left.kind, [t.variableDeclarator(d.id, value)]);
+            } else if (assignLocation && t.isIdentifier(node.left, {name: "location"}) && isGlobalLocation(path.scope, classicScript)) {
+                left = t.expressionStatement(rt("assignLocation", [value]));
+            } else {
+                left = t.expressionStatement(t.assignmentExpression("=", node.left, value));
+            }
+            const body = t.isBlockStatement(node.body) ? node.body
+                : t.isEmptyStatement(node.body) ? t.blockStatement([]) : t.blockStatement([node.body]);
+            const right = node.right;
+            // A `let`/`const` head: RIGHT sees its bindings in their temporal dead zone
+            // (`for (let k in k)` throws); a `let` of the names RIGHT mentions follows `$o`.
+            const tdz = [];
+            if (t.isVariableDeclaration(node.left) && node.left.kind !== "var") {
+                const used = mentioned(right);
+                for (const d of node.left.declarations) {
+                    for (const name of Object.keys(t.getBindingIdentifiers(d.id))) if (used.has(name)) tdz.push(name);
+                }
+            }
+            const tdzDecl = tdz.length ? [t.variableDeclaration("let", tdz.map((n) => t.variableDeclarator(t.identifier(n))))] : [];
+            node.left = t.variableDeclaration("const", [t.variableDeclarator(key)]);
+            node.right = rt("forInObject", [t.cloneNode(obj)]);
+            node.body = t.blockStatement([left, body]);
+            const outer = top.node;
+            const loop = {...outer};
+            for (const k of Object.keys(outer)) delete outer[k];
+            Object.assign(outer, t.blockStatement([...prologue, t.variableDeclaration("const", [t.variableDeclarator(obj, right)]), ...tdzDecl, loop]));
         }}};
         return {...p, visitor};
     };

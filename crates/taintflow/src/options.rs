@@ -45,6 +45,8 @@ pub const OPTION_KEYS: &[(&str, Option<&str>)] = &[
     ("directEval", Some("direct-eval")),
     ("strictContext", Some("direct-eval-strict")),
     ("assignLocation", Some("assign-location")),
+    ("classicScript", Some("assign-location-classic")),
+    ("forIn", Some("for-in")),
     // Lowering options.
     // Pre-pass options.
     ("sourceMarkers", Some("source-markers")),
@@ -100,6 +102,12 @@ pub fn apply(opts: &mut Options, d: &Decoder) -> Result<(), Error> {
     }
     if let Some(b) = d.bool("assignLocation")? {
         opts.assign_location = b;
+    }
+    if let Some(b) = d.bool("classicScript")? {
+        opts.classic_script = b;
+    }
+    if let Some(b) = d.bool("forIn")? {
+        opts.for_in = b;
     }
 
     // Lowering options.

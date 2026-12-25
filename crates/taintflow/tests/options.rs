@@ -29,12 +29,16 @@ fn empty_is_the_default() {
     assert!(!o.direct_eval && !d.direct_eval);
     assert!(!o.strict_context && !d.strict_context);
     assert!(!o.assign_location && !d.assign_location);
+    assert!(!o.for_in && !d.for_in);
+    assert!(!o.classic_script && !d.classic_script);
 }
 
 #[test]
 fn known_keys() {
-    let o = decode(json!({"sourceMap": false, "wrapTryCatch": true, "_lowering": "none", "runtimeName": "__rt", "strictDescriptions": true, "directEval": true, "strictContext": true, "assignLocation": true})).unwrap();
+    let o = decode(json!({"sourceMap": false, "wrapTryCatch": true, "_lowering": "none", "runtimeName": "__rt", "strictDescriptions": true, "directEval": true, "strictContext": true, "assignLocation": true, "forIn": true, "classicScript": true})).unwrap();
+    assert!(o.classic_script);
     assert!(o.strict_context);
+    assert!(o.for_in);
     assert!(o.assign_location);
     assert!(o.strict_descriptions);
     assert!(o.direct_eval);
@@ -47,11 +51,12 @@ fn known_keys() {
 
 #[test]
 fn null_is_the_default_and_unknown_keys_are_ignored() {
-    let o = decode(json!({"sourceMap": null, "runtimeName": null, "strictDescriptions": null, "directEval": null, "strictContext": null, "assignLocation": null, "someFutureOption": {"x": [1]}, "sourceType": 3})).unwrap();
+    let o = decode(json!({"sourceMap": null, "runtimeName": null, "strictDescriptions": null, "directEval": null, "strictContext": null, "assignLocation": null, "forIn": null, "someFutureOption": {"x": [1]}, "sourceType": 3})).unwrap();
     assert!(!o.strict_descriptions);
     assert!(!o.direct_eval);
     assert!(!o.strict_context);
     assert!(!o.assign_location);
+    assert!(!o.for_in);
     assert!(o.source_map);
     assert_eq!(o.runtime_name, None);
 }
@@ -72,6 +77,9 @@ fn wrong_types() {
     assert_eq!(e(json!({"strictContext": 1})), "options.strictContext must be a boolean, got a number");
     assert_eq!(e(json!({"assignLocation": 1})), "options.assignLocation must be a boolean, got a number");
     assert_eq!(e(json!({"assignLocation": "true"})), "options.assignLocation must be a boolean, got \"true\"");
+    assert_eq!(e(json!({"forIn": 1})), "options.forIn must be a boolean, got a number");
+    assert_eq!(e(json!({"classicScript": "yes"})), "options.classicScript must be a boolean, got \"yes\"");
+    assert_eq!(e(json!({"forIn": [true]})), "options.forIn must be a boolean, got an array");
 }
 
 /// The value is checked by `transform`, not by the decoder.

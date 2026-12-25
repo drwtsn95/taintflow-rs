@@ -114,6 +114,23 @@ reading of the specification.
   `taintflow`), `v` already instrumented; compound forms arrive as
   `location = location op x` from the assignments plugin. The node is changed in place,
   so the call is not visited again. Bound `location`, member targets, patterns, updates
-  and `for…in` heads are left alone.
+  and `for…in` heads are left alone. With `classicScript: true` (only for a script), a program-scope `var location`
+  is the global (unless each of its declarations is in a `catch (location)` block); a
+  `VariableDeclaration` visitor turns `var …, location = v, …` into the other
+  declarators as `var` statements and `<runtimeName>.assignLocation(v);`, spliced into the
+  statement list in place (or a block where a single statement stands; in a `for` init
+  only when every declarator is `location`).
+
+- `forIn` (default: false). A `ForInStatement` visitor is added: on exit, after RIGHT
+  and BODY were instrumented, the loop with its labels becomes
+  `{ const $o = RIGHT; LABELS for (const $k in <runtimeName>.forInObject($o)) { LEFT = <runtimeName>.forInKey($o, $k); BODY } }`,
+  `$o` and `$k` from `scope.generateUidIdentifier("tfForInObject")` and
+  `("tfForInKey")`. For a `let`/`const` head, `let <names>;` of the head's names that
+  RIGHT mentions follows `$o` (temporal dead zone). A declaration head keeps its kind; an Annex B initializer is kept
+  ahead of `$o` as `var k = init;`; any other head is assigned (with `assignLocation`,
+  the global `location` goes through `assignLocation`). BODY is its block or is put in
+  one (`;` becomes `{}`). The node of the outermost label (or of the loop) is changed in
+  place, so nothing generated is visited. `lib/es5check.js` accepts these two `const`s
+  in ES5 output.
 
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

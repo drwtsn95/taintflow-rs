@@ -310,7 +310,7 @@ test("assignLocation: the vector, compound and bound forms", () => {
         'function g(location){location=1}' + `__rt.intercept(${member("window", "location")}).value=v;`);
     assert.equal(al("a = location = x;"), "a=__rt.assignLocation(x);");
     assert.equal(al("location = await x;", "module"), "__rt.assignLocation(await x);");
-    for (const src of ["var location; location = 1;", "[location] = a;", "location++;", "for (location in o);", "location ||= x;", "location.href = x;"]) {
+    for (const src of ["function f() { var location; location = 1 }", "[location] = a;", "location++;", "for (location in o);", "location ||= x;", "location.href = x;"]) {
         assert.ok(!al(src).includes("assignLocation"), src);
     }
     // Through ES5 lowering destructuring, for-of and `**=` become plain assignments.
@@ -320,4 +320,68 @@ test("assignLocation: the vector, compound and bound forms", () => {
     assert.equal(refTaintOnly("location = u", {...S, options: {assignLocation: true}}).code, "/* taintflow:transformed */taintflow.assignLocation(u);");
     assert.equal(refTaintOnly("location = u", {...S, options: {runtimeName: "__rt"}}).code, "/* taintflow:transformed */location=u;");
     assert.throws(() => refTaintOnly("location = u", {...S, options: {assignLocation: "yes"}}), /invalid assignLocation/);
+});
+
+test("forIn: the vectors, labels, heads, names; ES5 output keeps only the temporaries as const", () => {
+    const {es5Check} = require("../lib/es5check.js");
+    const FI = {runtimeName: "__rt", forIn: true};
+    const fi = (src, options = FI) => refTaintOnly(src, {...S, options}).code.replace("/* taintflow:transformed */", "");
+    const shape = (right, labels, left, body) =>
+        `{const _tfForInObject=${right};${labels}for(const _tfForInKey in __rt.forInObject(_tfForInObject)){${left};{${body}}}}`;
+    const KEY = "__rt.forInKey(_tfForInObject,_tfForInKey)";
+    assert.equal(fi("for (var k in o) f(k);"),
+        shape("o", "", `var k=${KEY}`, '__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>f),arguments:()=>[new __rt.Identifier(()=>k)]}).value'));
+    assert.equal(fi("lbl: for (const k in o) { continue lbl }"), shape("o", "lbl:", `const k=${KEY}`, "continue lbl"));
+    assert.equal(fi("for (x.y in o);"), shape("o", "", `__rt.intercept(${member("x", "y")}).value=${KEY}`, ""));
+    assert.equal(fi("for (let [a, b] in o) g(a)"),
+        shape("o", "", `let[a,b]=${KEY}`, '__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>g),arguments:()=>[new __rt.Identifier(()=>a)]}).value'));
+    assert.equal(fi("a: b: for (k in o) { if (k) continue a; break b }"),
+        shape("o", "a:b:", `k=${KEY}`, "if(__rt.Flow.of(k).release())continue a;break b"));
+    assert.equal(fi("for (var k = 1 in o);"), `{var k=1;${shape("o", "", `var k=${KEY}`, "").slice(1)}`);
+    assert.equal(fi("var _tfForInObject; for (k in o);"),
+        `var _tfForInObject;${shape("o", "", `k=${KEY}`, "").replace(/_tfForInObject\b/g, "_tfForInObject2")}`);
+    assert.equal(fi("for (location in o);", {...FI, assignLocation: true}), shape("o", "", `__rt.assignLocation(${KEY})`, ""));
+    assert.equal(fi("for (location in o);"), shape("o", "", `location=${KEY}`, ""));
+    // TDZ of lexical heads in RIGHT.
+    assert.equal(fi("for (let k in k);"), `{const _tfForInObject=k;let k;for(const _tfForInKey in __rt.forInObject(_tfForInObject)){let k=${KEY};{}}}`);
+    assert.match(fi("for (const [a, {b, c: [d = e]}, ...f] in g(a, d, x, {b: 1}));"), /\.value;let a,d;for\(/);
+    assert.ok(!fi("for (var k in k);").includes("let "));
+    // Inner loops first (on exit).
+    assert.match(fi("for (a in o) for (b in p);"), /^\{const _tfForInObject2=o;.*\{const _tfForInObject=p;/);
+    // ES5: `const` only for the temporaries; generators too (through the keys helper).
+    const full = refTransform("for (let k in o) f(() => k); function* g(o) { for (var k in o) yield k }", {...S, filename: "u.js", options: FI}).code;
+    const c = es5Check(require("acorn").parse(full, {ecmaVersion: "latest"}), "__rt");
+    assert.deepEqual(c.forbidden, {}, full);
+    assert.ok(c.info["for-in const"] >= 4, JSON.stringify(c.info));
+    // Default runtime name, off by default, type check.
+    assert.equal(refTaintOnly("for (k in o);", {...S, options: {forIn: true}}).code.replace("/* taintflow:transformed */", ""),
+        shape("o", "", `k=${KEY}`, "").replace(/__rt\./g, "taintflow."));
+    assert.equal(fi("for (k in o);", {runtimeName: "__rt"}), "for(k in o);");
+    assert.throws(() => fi("for (k in o);", {forIn: 1}), /invalid forIn/);
+});
+
+test("assignLocation: a top-level var location of a classic script is the global", () => {
+    // By default (eval code, function bodies, modules parsed as scripts) it is a binding.
+    for (const src of ["var location = u;", "var location; location = x;", "'use strict'; var location; location = x;"]) {
+        assert.ok(!refTaintOnly(src, {...S, options: {runtimeName: "__rt", assignLocation: true}}).code.includes("assignLocation"), src);
+    }
+    assert.throws(() => refTaintOnly("a", {...S, options: {classicScript: 1}}), /invalid classicScript/);
+    const AL = {runtimeName: "__rt", assignLocation: true, classicScript: true};
+    const al = (src, sourceType = "script", options = AL) => refTaintOnly(src, {sourceType, options}).code.replace("/* taintflow:transformed */", "");
+    assert.equal(al("var location = u;"), "__rt.assignLocation(u);");
+    assert.equal(al("var a = 1, location = u, b = location;"), "var a=1;__rt.assignLocation(u);var b=location;");
+    assert.equal(al("var location; location = x;"), "__rt.assignLocation(x);");
+    assert.equal(al("if (c) var location = u;"), "if(__rt.Flow.of(c).release()){__rt.assignLocation(u)}");
+    assert.equal(al("l: { var location = u }"), "l:{__rt.assignLocation(u)}");
+    assert.equal(al("for (var location = u; c;);"), "for(__rt.assignLocation(u);__rt.Flow.of(c).release(););");
+    assert.equal(al("for (var a = 1, location = u; c;);"), "for(var a=1,location=u;__rt.Flow.of(c).release(););");
+    assert.equal(al("for (var location in o);"), "for(var location in o);");
+    assert.equal(al("for (var location = u in o);", "script", {...AL, forIn: true}),
+        "{__rt.assignLocation(u);const _tfForInObject=o;for(const _tfForInKey in __rt.forInObject(_tfForInObject)){__rt.assignLocation(__rt.forInKey(_tfForInObject,_tfForInKey));{}}}");
+    // Bindings: in a function, in a module, a top-level function, a catch parameter.
+    assert.equal(al("function f() { var location = 1; location = 2 }"), "function f(){var location=1;location=2}");
+    assert.equal(al("var location = u; location = 1;", "module"), "var location=u;location=1;");
+    assert.equal(al("function location() {} location = 1;"), "function location(){}location=1;");
+    assert.equal(al("try {} catch (location) { var location = 2 } location = 3;"), "try{}catch(location){var location=2}location=3;");
+    assert.equal(al("var location = u;", "script", {runtimeName: "__rt"}), "var location=u;");
 });

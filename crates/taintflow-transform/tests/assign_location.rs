@@ -94,7 +94,6 @@ fn compound_forms() {
 #[test]
 fn bound_location_is_unchanged() {
     for src in [
-        "var location; location = 1;",
         "function f(location) { location = 1 }",
         "function f() { var location; location = 1 }",
         "function location() {} location = 1;",
@@ -110,6 +109,65 @@ fn bound_location_is_unchanged() {
         1
     );
     assert!(!taint_module_str_with("import location from 'x'; location = 1;", &assign_location(Some("__rt"))).contains("assignLocation"));
+    assert!(!taint_module_str_with("var location = u; location = 1;", &assign_location(Some("__rt"))).contains("assignLocation"));
+    let mut c = assign_location(Some("__rt"));
+    c.classic_script = true;
+    assert!(!taint_module_str_with("var location = u; location = 1;", &c).contains("assignLocation"));
+}
+
+/// Without `classic_script` (eval code, function bodies, modules parsed as
+/// scripts) a top-level `var location` is a binding.
+#[test]
+fn top_level_var_location_is_a_binding_by_default() {
+    assert!(!assign_location(Some("__rt")).classic_script);
+    for src in ["var location = u;", "var location; location = x;", "'use strict'; var location; location = x;"] {
+        assert!(!run(src).contains("assignLocation"), "{src}: {}", run(src));
+    }
+    assert_eq!(run("var location = u; location = v; w = (location = 1);"), "var location=u;location=v;w=location=1;");
+}
+
+/// With `classic_script`, a top-level `var location` declares nothing new in
+/// a browser: it is the global. Its declarators with an initializer become
+/// calls, in their order; the other declarators stay `var`s.
+#[test]
+fn script_top_level_var_location() {
+    let mut c = assign_location(Some("__rt"));
+    c.classic_script = true;
+    let run = |src: &str| {
+        let out = taint_str_with(src, &c);
+        out.strip_prefix(M).unwrap_or_else(|| panic!("no marker: {out}")).to_string()
+    };
+    for (src, want) in [
+        ("var location = u;", "__rt.assignLocation(u);"),
+        ("var location; location = x;", "__rt.assignLocation(x);"),
+        ("var a = 1, location = u, b = location;", "var a=1;__rt.assignLocation(u);var b=location;"),
+        ("var location = u, location = v;", "__rt.assignLocation(u);__rt.assignLocation(v);"),
+        ("{ var location = 1 }", "{__rt.assignLocation(1);}"),
+        ("if (c) var location = u; else x;", "if(__rt.Flow.of(c).release()){__rt.assignLocation(u);}else x;"),
+        ("l: var location = u;", "l:{__rt.assignLocation(u);}"),
+        ("switch (s) { case 1: var location = u; }", "switch(__rt.Flow.of(s).release()){case __rt.Flow.of(1).release():__rt.assignLocation(u);}"),
+        ("for (var location = u; c;);", "for(__rt.assignLocation(u);__rt.Flow.of(c).release(););"),
+        ("for (var location = u, location = v; c;);", "for(__rt.assignLocation(u),__rt.assignLocation(v);__rt.Flow.of(c).release(););"),
+        ("for (var location; c;);", "for(;__rt.Flow.of(c).release(););"),
+        // Mixed: the other declarations would need hoisting; left as it is.
+        ("for (var a = 1, location = u; c;);", "for(var a=1,location=u;__rt.Flow.of(c).release(););"),
+        // A for-in head is not an assignment expression (without forIn).
+        ("for (var location in o);", "for(var location in o);"),
+        ("var location; function f() { location = 1 }", "function f(){__rt.assignLocation(1);}"),
+        ("var location = u; function f() { var location = 1; location = 2 }", "__rt.assignLocation(u);function f(){var location=1;location=2;}"),
+        // A browser refuses these scripts (the global `location` is not configurable): bindings.
+        ("function location() {} var location = u;", "function location(){}var location=u;"),
+        ("let location = u; location = 1;", "let location=u;location=1;"),
+        // A `var` in `catch (location)` assigns the parameter.
+        ("try {} catch (location) { var location = 2 } location = 3;", "try{}catch(location){var location=2;}location=3;"),
+    ] {
+        assert_eq!(run(src), want, "{src}");
+    }
+    c.for_in = true;
+    assert_eq!(
+        taint_str_with("for (var location = u in o);", &c),
+        format!("{M}{{__rt.assignLocation(u);const _tfForInObject=o;for(const _tfForInKey in __rt.forInObject(_tfForInObject)){{__rt.assignLocation(__rt.forInKey(_tfForInObject,_tfForInKey));{{}}}}}}")
+    );
 }
 
 /// Member targets are intercepted as usual; other targets are left alone

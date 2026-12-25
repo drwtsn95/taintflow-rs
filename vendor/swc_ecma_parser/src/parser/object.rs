@@ -82,6 +82,11 @@ impl<I: Tokens> Parser<I> {
         if let Some(error) = escaped_keyword_error {
             self.emit_error(error);
         }
+        // taintflow patch: `var {eval} = o`, `catch ({arguments = 1})` bind
+        // `eval` or `arguments`, an error in strict code.
+        if !self.syntax().flow() && self.ctx().contains(Context::Strict) && key.is_reserved_in_strict_bind() {
+            self.emit_err(key.span, SyntaxError::EvalAndArgumentsInStrict);
+        }
         let value = if self.input_mut().eat(Token::Eq) {
             with_grammar_context!(self, [+In, ?Yield, ?Await], Self::parse_assignment_expr)
                 .map(Some)?

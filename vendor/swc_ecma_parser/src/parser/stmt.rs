@@ -287,7 +287,11 @@ impl<I: Tokens> Parser<I> {
             let decl = if should_include_in {
                 with_grammar_context!(self, [+In, ?Yield, ?Await], |p| p.parse_var_declarator(for_loop, kind))
             } else {
-                self.parse_var_declarator(for_loop, kind)
+                // taintflow patch: `for (var x = 1 in o)`: the initializer of
+                // a `var` in a `for` head never includes `in`, also where the
+                // `for` statement itself is in an `[+In]` context (a function
+                // body).
+                with_grammar_context!(self, [~In, ?Yield, ?Await], |p| p.parse_var_declarator(for_loop, kind))
             }?;
 
             decls.push(decl);
@@ -413,7 +417,13 @@ impl<I: Tokens> Parser<I> {
                         self.emit_err(d.name.span(), SyntaxError::TooManyVarInForInHead);
                     }
                 } else {
-                    if (self.ctx().contains(Context::Strict) || self.input().is(Token::Of))
+                    // taintflow patch: the Annex B initializer is allowed for a
+                    // `var` binding identifier only (B.3.5), not a pattern or
+                    // `let`/`const`.
+                    if (self.ctx().contains(Context::Strict)
+                        || self.input().is(Token::Of)
+                        || decl.kind != VarDeclKind::Var
+                        || !matches!(decl.decls[0].name, Pat::Ident(..)))
                         && decl.decls[0].init.is_some()
                     {
                         self.emit_err(
@@ -2317,16 +2327,6 @@ impl<I: Tokens> Parser<I> {
 
         let mut stmts = Vec::with_capacity(8);
 
-        let has_strict_directive = allow_directives && self.input.cur() == Token::Str && {
-            let token_span = self.input.cur_span();
-            if token_span.hi.0 - token_span.lo.0 == 12 {
-                let cur_str = self.input.iter.read_string(token_span);
-                cur_str == "\"use strict\"" || cur_str == "'use strict'"
-            } else {
-                false
-            }
-        };
-
         let parse_stmts = |p: &mut Self, stmts: &mut Vec<Type>| -> PResult<()> {
             if let Some(end) = end {
                 loop {
@@ -2356,14 +2356,87 @@ impl<I: Tokens> Parser<I> {
             Ok(())
         };
 
-        if has_strict_directive {
-            self.do_inside_of_context(Context::Strict, |p| parse_stmts(p, &mut stmts))?;
+        if allow_directives && !self.ctx().contains(Context::Strict) {
+            // taintflow patch: upstream made the body strict only for a first
+            // statement starting with a `"use strict"` token. Any directive of
+            // the prologue makes it strict, from that directive on; a legacy
+            // octal or `\8`/`\9` escape in an earlier directive is then an error
+            // too (ECMAScript 12.9.4.1); a string that continues (`"use strict"
+            // + x`) is no directive.
+            let mut legacy_escape = None;
+            let mut use_strict = false;
+            while self.input.cur() == Token::Str {
+                let token_span = self.input.cur_span();
+                if token_span.hi.0 - token_span.lo.0 == 12 {
+                    let cur_str = self.input.iter.read_string(token_span);
+                    if cur_str == "\"use strict\"" || cur_str == "'use strict'" {
+                        use_strict = true;
+                        break;
+                    }
+                }
+                let stmt = self.parse_stmt_like(Type::GRAMMAR, &handle_import_export)?;
+                let directive = match stmt.as_stmt() {
+                    Some(Stmt::Expr(e)) => match &*e.expr {
+                        Expr::Lit(Lit::Str(s)) => Some(s),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(directive) = directive else {
+                    stmts.push(stmt);
+                    break;
+                };
+                if legacy_escape.is_none()
+                    && directive.raw.as_ref().is_some_and(|raw| has_legacy_escape(raw))
+                {
+                    legacy_escape = Some(directive.span);
+                }
+                stmts.push(stmt);
+            }
+            if use_strict {
+                let stmt = self.do_inside_of_context(Context::Strict, |p| {
+                    p.parse_stmt_like(Type::GRAMMAR, &handle_import_export)
+                })?;
+                // Not a directive if the string continues (`"use strict" + x`).
+                let directive = stmt.as_stmt().is_some_and(|s| s.is_use_strict());
+                stmts.push(stmt);
+                if directive {
+                    if let Some(span) = legacy_escape {
+                        self.emit_err(span, SyntaxError::LegacyOctal);
+                    }
+                    self.do_inside_of_context(Context::Strict, |p| parse_stmts(p, &mut stmts))?;
+                } else {
+                    parse_stmts(self, &mut stmts)?;
+                }
+            } else {
+                parse_stmts(self, &mut stmts)?;
+            }
         } else {
             parse_stmts(self, &mut stmts)?;
         };
 
         Ok(stmts)
     }
+}
+
+/// taintflow patch: whether the raw text of a string literal has a legacy
+/// octal escape (`\01`, `\08`) or a `\8`/`\9` escape.
+fn has_legacy_escape(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'\\' {
+            match b[i + 1] {
+                b'1'..=b'9' => return true,
+                b'0' if b.get(i + 2).is_some_and(u8::is_ascii_digit) => return true,
+                _ => {}
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 fn handle_import_export<I: Tokens>(p: &mut Parser<I>, _: Vec<Decorator>) -> PResult<Stmt> {

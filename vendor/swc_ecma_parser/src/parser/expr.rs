@@ -5,7 +5,7 @@ use swc_common::{ast_node, BytePos, Span, Spanned};
 use super::*;
 use crate::{
     error::SyntaxError,
-    parser::{pat::PatType, util::IsSimpleParameterList, Parser},
+    parser::{pat::PatType, Parser},
 };
 
 #[ast_node]
@@ -2853,7 +2853,7 @@ impl<I: Tokens> Parser<I> {
 
                 let body: Box<ArrowFunctionBody> = self.parse_fn_block_or_expr_body(
                     FunctionKind::Arrow { is_async: false },
-                    params.is_simple_parameter_list(),
+                    &params,
                 )?;
                 let span = self.span(start);
 
@@ -2956,7 +2956,7 @@ impl<I: Tokens> Parser<I> {
                         FunctionKind::Arrow {
                             is_async: async_span.is_some(),
                         },
-                        params.is_simple_parameter_list(),
+                        &params,
                     )?;
 
                     if !p.input().is(Token::Colon) {
@@ -3062,7 +3062,7 @@ impl<I: Tokens> Parser<I> {
                 FunctionKind::Arrow {
                     is_async: async_span.is_some(),
                 },
-                params.is_simple_parameter_list(),
+                &params,
             )?;
             let arrow_expr = ArrowExpr {
                 span: self.span(expr_start),
@@ -3276,7 +3276,7 @@ impl<I: Tokens> Parser<I> {
                     p.record_await_in_arrow_params(&params);
                     let body = p.parse_fn_block_or_expr_body(
                         FunctionKind::Arrow { is_async: true },
-                        params.is_simple_parameter_list(),
+                        &params,
                     )?;
 
                     return Ok(ArrowExpr {
@@ -3298,7 +3298,7 @@ impl<I: Tokens> Parser<I> {
                 p.record_await_in_arrow_params(&params);
                 let body = p.parse_fn_block_or_expr_body(
                     FunctionKind::Arrow { is_async: false },
-                    params.is_simple_parameter_list(),
+                    &params,
                 )?;
 
                 return Ok(ArrowExpr {

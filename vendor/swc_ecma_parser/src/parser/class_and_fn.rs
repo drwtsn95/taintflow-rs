@@ -424,9 +424,14 @@ impl<I: Tokens> Parser<I> {
             )?;
 
             // taintflow patch: duplicate parameter names are an early
-            // error in strict code (ECMAScript 15.2.1).
-            if p.ctx().contains(Context::Strict) || body.as_ref().is_some_and(|b| b.stmts.iter().take_while(|s| s.can_precede_directive()).any(|s| s.is_use_strict())) {
+            // error in strict code and in a non-simple parameter list
+            // (ECMAScript 15.2.1).
+            let strict_by_body = !p.ctx().contains(Context::Strict) && body.as_ref().is_some_and(|b| body_has_use_strict(&b.stmts));
+            if p.ctx().contains(Context::Strict) || !params.is_simple_parameter_list() || strict_by_body {
                 p.check_duplicate_params(params.iter().map(|param| &param.pat));
+            }
+            if strict_by_body {
+                p.check_names_before_use_strict(None, params.iter().map(|param| &param.pat));
             }
 
             if p.syntax().flow() && body.is_none() && !p.type_ctx().contains(TypeContext::InDeclare)
@@ -584,6 +589,10 @@ impl<I: Tokens> Parser<I> {
                     if is_fn_expr && f.body.is_none() {
                         unexpected!(p, "{");
                     }
+                    // taintflow patch: `function eval() { "use strict" }`.
+                    if !p.ctx().contains(Context::Strict) && f.body.as_ref().is_some_and(|b| body_has_use_strict(&b.stmts)) {
+                        p.check_names_before_use_strict(ident.as_ref(), []);
+                    }
                     Ok((ident, f))
                 })
             },
@@ -739,6 +748,22 @@ impl<I: Tokens> Parser<I> {
     pub(super) fn parse_fn_block_or_expr_body(
         &mut self,
         kind: FunctionKind,
+        params: &[Pat],
+    ) -> PResult<Box<ArrowFunctionBody>> {
+        let is_simple_parameter_list = params.iter().all(|pat| matches!(pat, Pat::Ident(_)));
+        let body = self.parse_fn_block_or_expr_body_inner(kind, is_simple_parameter_list)?;
+        // taintflow patch: `(eval) => { "use strict" }`.
+        if let ArrowFunctionBody::FunctionBody(b) = &*body {
+            if !self.ctx().contains(Context::Strict) && body_has_use_strict(&b.stmts) {
+                self.check_names_before_use_strict(None, params);
+            }
+        }
+        Ok(body)
+    }
+
+    fn parse_fn_block_or_expr_body_inner(
+        &mut self,
+        kind: FunctionKind,
         is_simple_parameter_list: bool,
     ) -> PResult<Box<ArrowFunctionBody>> {
         self.parse_fn_body(
@@ -746,7 +771,9 @@ impl<I: Tokens> Parser<I> {
             is_simple_parameter_list,
             |p, is_simple_parameter_list| {
                 if p.input().is(Token::LBrace) {
-                    p.parse_block(false)
+                    // taintflow patch: an arrow body has a directive prologue
+                    // too (`() => { "use strict"; … }` is strict code).
+                    p.parse_block(true)
                         .map(|block_stmt| {
                             if !is_simple_parameter_list {
                                 if let Some(span) = has_use_strict(&block_stmt) {
@@ -2300,31 +2327,58 @@ fn function_body_from_block_stmt(block_stmt: BlockStmt) -> FunctionBody {
     FunctionBody { span, stmts }
 }
 
-impl<I: Tokens> Parser<I> {
-    /// taintflow patch: reports a parameter name bound twice.
-    pub(crate) fn check_duplicate_params<'a>(&mut self, params: impl IntoIterator<Item = &'a Pat>) {
-        fn names<'a>(pat: &'a Pat, out: &mut Vec<&'a Ident>) {
-            match pat {
-                Pat::Ident(i) => out.push(&i.id),
-                Pat::Array(a) => a.elems.iter().flatten().for_each(|p| names(p, out)),
-                Pat::Rest(r) => names(&r.arg, out),
-                Pat::Assign(a) => names(&a.left, out),
-                Pat::Object(o) => {
-                    for prop in &o.props {
-                        match prop {
-                            ObjectPatProp::KeyValue(kv) => names(&kv.value, out),
-                            ObjectPatProp::Assign(a) => out.push(&a.key.id),
-                            ObjectPatProp::Rest(r) => names(&r.arg, out),
-                            #[cfg(swc_ast_unknown)]
-                            _ => {}
-                        }
-                    }
+/// taintflow patch: the names a binding pattern binds.
+fn bound_names<'a>(pat: &'a Pat, out: &mut Vec<&'a Ident>) {
+    match pat {
+        Pat::Ident(i) => out.push(&i.id),
+        Pat::Array(a) => a.elems.iter().flatten().for_each(|p| bound_names(p, out)),
+        Pat::Rest(r) => bound_names(&r.arg, out),
+        Pat::Assign(a) => bound_names(&a.left, out),
+        Pat::Object(o) => {
+            for prop in &o.props {
+                match prop {
+                    ObjectPatProp::KeyValue(kv) => bound_names(&kv.value, out),
+                    ObjectPatProp::Assign(a) => out.push(&a.key.id),
+                    ObjectPatProp::Rest(r) => bound_names(&r.arg, out),
+                    #[cfg(swc_ast_unknown)]
+                    _ => {}
                 }
-                _ => {}
             }
         }
+        _ => {}
+    }
+}
+
+/// taintflow patch: whether a function body has a `"use strict"` directive.
+pub(super) fn body_has_use_strict(stmts: &[Stmt]) -> bool {
+    stmts.iter().take_while(|s| s.can_precede_directive()).any(|s| s.is_use_strict())
+}
+
+impl<I: Tokens> Parser<I> {
+    /// taintflow patch: in code that is strict only through the directive of
+    /// the function body that follows them, the function name and the
+    /// parameters were read as sloppy code; what strict code refuses there
+    /// (`eval`, `arguments`, `package`, …) is reported now.
+    pub(crate) fn check_names_before_use_strict<'a>(
+        &mut self,
+        name: Option<&Ident>,
+        params: impl IntoIterator<Item = &'a Pat>,
+    ) {
+        let mut all: Vec<&Ident> = name.into_iter().collect();
+        params.into_iter().for_each(|p| bound_names(p, &mut all));
+        for id in all {
+            if id.is_reserved_in_strict_bind() {
+                self.emit_err(id.span, SyntaxError::EvalAndArgumentsInStrict);
+            } else if id.is_reserved_in_strict_mode(false) {
+                self.emit_err(id.span, SyntaxError::InvalidIdentInStrict(id.sym.clone()));
+            }
+        }
+    }
+
+    /// taintflow patch: reports a parameter name bound twice.
+    pub(crate) fn check_duplicate_params<'a>(&mut self, params: impl IntoIterator<Item = &'a Pat>) {
         let mut all = Vec::new();
-        params.into_iter().for_each(|p| names(p, &mut all));
+        params.into_iter().for_each(|p| bound_names(p, &mut all));
         let mut seen = HashSet::with_capacity(all.len());
         for id in all {
             if !seen.insert(&id.sym) {

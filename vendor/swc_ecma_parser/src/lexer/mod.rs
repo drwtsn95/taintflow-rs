@@ -1739,6 +1739,15 @@ impl<'a> Lexer<'a> {
                 let first_c = if c == '0' {
                     match self.cur() {
                         Some(next) if (next as char).is_digit(8) => c,
+                        // taintflow patch: `\0` before `8` or `9` is a
+                        // LegacyOctalEscapeSequence (`\08` is `\0` and `8`).
+                        Some(b'8' | b'9') => {
+                            if in_template {
+                                self.error(start, SyntaxError::LegacyOctal)?
+                            }
+                            self.emit_strict_mode_error(start, SyntaxError::LegacyOctal);
+                            return Ok(Some(CodePoint::from_char('\u{0000}')));
+                        }
                         // \0 is not an octal literal nor decimal literal.
                         _ => return Ok(Some(CodePoint::from_char('\u{0000}'))),
                     }
@@ -1786,8 +1795,12 @@ impl<'a> Lexer<'a> {
                 return Ok(CodePoint::from_u32(value as u32));
             }
             // taintflow patch: `\8` and `\9` (NonOctalDecimalEscapeSequence)
-            // are not allowed in strict code.
-            '8' | '9' if !in_template => {
+            // are not allowed in strict code, nor in a template (where a
+            // tagged template has an undefined cooked value instead).
+            '8' | '9' => {
+                if in_template {
+                    self.error(start, SyntaxError::LegacyOctal)?
+                }
                 self.emit_strict_mode_error(start, SyntaxError::LegacyOctal);
                 c
             }

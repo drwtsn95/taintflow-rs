@@ -10,7 +10,7 @@ use crate::{
     input::Tokens,
     lexer::Token,
     parser::{
-        util::IsSimpleParameterList, BoundaryContext, FunctionKind, TsSpeculationKind, TypeContext,
+        BoundaryContext, FunctionKind, TsSpeculationKind, TypeContext,
     },
     Context, PResult, Parser,
 };
@@ -5412,7 +5412,7 @@ impl<I: Tokens> Parser<I> {
             p.record_await_in_arrow_params(&params);
             let body = p.parse_fn_block_or_expr_body(
                 FunctionKind::Arrow { is_async: true },
-                params.is_simple_parameter_list(),
+                &params,
             )?;
             Ok(Some(ArrowExpr {
                 span: p.span(start),

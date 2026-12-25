@@ -138,6 +138,45 @@ identifier (`delete (x)`). Sloppy code parses as before. A strict function with
 duplicate parameters is refused also when only its body's directive makes it strict
 (`function f(a, a) { "use strict" }`).
 
+**Conformance fixes**, where upstream accepts or refuses differently from engines.
+Each is covered by cases of `crates/taintflow/tests/fixtures/parser_conformance.json`
+(the verdicts of V8 and Babel 7.29, which agree on all of them; the harness test
+`reference/conformance.test.js` checks the fixture against both):
+
+- `for (var k = 1 in o)` (Annex B.3.5, sloppy code) in a function body. The
+  initializer of a `var` in a `for` head inherited the `[+In]` context of the
+  statement, which every function body has, so `1 in o` was read as the initializer
+  and the head failed; it is now parsed `[~In]` everywhere, as the grammar says (which
+  also refuses `for (var k = 1 in o;;)` there). The initializer is refused for a
+  pattern (`for (var [a] = 1 in o)`), as for `let`/`const` and in strict code.
+- `\8` and `\9` in a template: refused in an untagged template, sloppy code too; in a
+  tagged one the cooked string is undefined (as for `\01` or `\xg`), where upstream
+  accepted both and cooked them as `8` and `9`.
+- `\08` and `\09` (`\0` before `8` or `9`, a legacy octal escape): refused in strict
+  code and in an untagged template, as `\01` is; upstream read them as `\0` and a digit.
+- The directive prologue: upstream made a body strict only when its first statement
+  starts with a `"use strict"` token, and never an arrow body. Now any `"use strict"`
+  directive of the prologue of a script, function or arrow body makes it strict from
+  there on, a legacy octal or `\8`/`\9` escape in an earlier directive is then an error
+  (`"\01"; "use strict";`), and a string that goes on (`"use strict" + x;`) is no
+  directive. Known false positive (upstream had it for a first statement; now also in
+  arrow bodies and for a later prologue string): when a string statement starts with a
+  `"use strict"` token but is not a directive, the rest of its expression and the token
+  after it are lexed as strict code, so a legacy octal literal or escape there is wrongly
+  refused: `"use strict" + 010;`, `"use strict".x; 010;`, `"use strict" ? 010 : 0;`.
+- Duplicate parameter names (`SyntaxError::DuplicateParam`, "Duplicate parameter name
+  `a` not allowed in this context") also in sloppy code where the grammar wants unique
+  names: arrow functions, methods (object and class, constructors too) and functions
+  with a non-simple parameter list (`function f(a, [a]) {}`, `function f(a, a = 1) {}`).
+  A sloppy function with a simple list (`function f(a, a) {}`) stays valid.
+- `eval` and `arguments` as a shorthand binding of an object pattern in strict code
+  (`var {eval} = o`, `catch ({arguments = 1})`, `function f({eval}) {}`).
+- A function or arrow that is strict only through its body's own `"use strict"`:
+  its name and parameters were read as sloppy code, so `function eval() { "use strict" }`,
+  `function f(eval) { "use strict" }`, `(arguments) => { "use strict" }` and the
+  reserved words of strict code there (`function f(package) { "use strict" }`) were
+  accepted; they are reported once the body is parsed.
+
 ### Re-applying on an swc upgrade
 
 As for `swc_ecma_transforms_base` above: copy the new `swc_ecma_parser` from

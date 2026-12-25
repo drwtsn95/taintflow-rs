@@ -849,12 +849,18 @@ impl<I: Tokens> Parser<I> {
     }
 
     pub(crate) fn parse_constructor_params(&mut self) -> PResult<Vec<ParamOrTsParamProp>> {
-        self.do_inside_of_boundary_context(BoundaryContext::InParameters, |p| {
+        let params = self.do_inside_of_boundary_context(BoundaryContext::InParameters, |p| {
             p.with_syntax_context(
                 super::SyntaxContext::Parameters,
                 Self::parse_constructor_params_inner,
             )
-        })
+        })?;
+        // taintflow patch: a constructor (a method) binds each name once.
+        self.check_duplicate_params(params.iter().filter_map(|param| match param {
+            ParamOrTsParamProp::Param(param) => Some(&param.pat),
+            _ => None,
+        }));
+        Ok(params)
     }
 
     fn parse_constructor_params_inner(&mut self) -> PResult<Vec<ParamOrTsParamProp>> {
@@ -1067,8 +1073,11 @@ impl<I: Tokens> Parser<I> {
     }
 
     pub(crate) fn parse_unique_formal_params(&mut self) -> PResult<Vec<Param>> {
-        // FIXME: This is wrong
-        self.parse_formal_params()
+        // taintflow patch: UniqueFormalParameters (methods) bind each name
+        // once, also in sloppy code (ECMAScript 15.4.1).
+        let params = self.parse_formal_params()?;
+        self.check_duplicate_params(params.iter().map(|param| &param.pat));
+        Ok(params)
     }
 
     pub(super) fn parse_paren_items_as_params(
@@ -1144,9 +1153,10 @@ impl<I: Tokens> Parser<I> {
             for param in params.iter() {
                 self.pat_is_valid_argument_in_strict(param)
             }
-            // taintflow patch.
-            self.check_duplicate_params(params.iter());
         }
+        // taintflow patch: arrow parameters are unique, also in sloppy code
+        // (ECMAScript 15.3.1).
+        self.check_duplicate_params(params.iter());
         Ok(params)
     }
 }

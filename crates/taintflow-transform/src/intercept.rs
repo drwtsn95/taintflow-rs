@@ -25,10 +25,17 @@
 //!
 //! With `assign_location`, `location = v` (target the unresolved identifier
 //! `location`) becomes `RT.assignLocation(v)`, also when it suspends.
+//!
+//! With `for_in`, a `for (LEFT in RIGHT) BODY` statement (with its labels)
+//! becomes, on exit, `{ const $o = RIGHT; for (const $k in
+//! RT.forInObject($o)) { LEFT = RT.forInKey($o, $k); BODY } }`.
 
-use swc_core::common::{Span, Spanned, SyntaxContext, DUMMY_SP};
+use rustc_hash::FxHashSet as HashSet;
+
+use swc_core::atoms::Atom;
+use swc_core::common::{Mark, Span, Spanned, SyntaxContext, DUMMY_SP};
 use swc_core::ecma::ast::*;
-use swc_core::ecma::visit::{VisitMut, VisitMutWith};
+use swc_core::ecma::visit::{VisitMut, VisitMutWith, VisitWith};
 
 use crate::strict::{body_is_strict, has_use_strict, StrictCode};
 use crate::{release, TaintConfig};
@@ -50,6 +57,14 @@ pub(crate) struct Intercept<'a> {
     /// The expression just visited contains `await`/`yield` that is not inside
     /// a nested function (set bottom-up, reset on entry to each expression).
     suspends: bool,
+    /// The statement being entered is the body of a label (`for_in`
+    /// rewrites a labelled loop at its outermost label).
+    label_body: bool,
+    /// Identifier names in use (`for_in` temporaries avoid them; names
+    /// handed out are added).
+    names: HashSet<Atom>,
+    /// Context of the `for_in` temporaries.
+    temp_ctxt: SyntaxContext,
 }
 
 impl<'a> Intercept<'a> {
@@ -61,7 +76,34 @@ impl<'a> Intercept<'a> {
             strict_here: strict.is_some_and(StrictCode::program),
             rt_ctxt: SyntaxContext::empty().apply_mark(unresolved_mark),
             suspends: false,
+            label_body: false,
+            names: HashSet::default(),
+            temp_ctxt: SyntaxContext::empty().apply_mark(Mark::new()),
         }
+    }
+
+    /// Records the identifier names of `program` (and the runtime name) for
+    /// fresh temporaries.
+    pub(crate) fn collect_names(&mut self, program: &Program) {
+        let mut names = crate::assignments::Names::default();
+        program.visit_with(&mut names);
+        self.names = names.0;
+        self.names.insert(self.config.runtime_name.clone());
+    }
+
+    /// A name `_<base>`, `_<base>2`, `_<base>3`, … not used in the program
+    /// (Babel `generateUid`), from then on in use.
+    fn fresh(&mut self, base: &str) -> Ident {
+        let mut i = 1u32;
+        let name = loop {
+            let name: Atom = if i == 1 { format!("_{base}").into() } else { format!("_{base}{i}").into() };
+            if !self.names.contains(&name) {
+                break name;
+            }
+            i += 1;
+        };
+        self.names.insert(name.clone());
+        Ident::new(name, DUMMY_SP, self.temp_ctxt)
     }
 
     /// Whether a node with this span, at the current position, is strict
@@ -177,6 +219,126 @@ impl<'a> Intercept<'a> {
             type_args: None,
         }
         .into();
+    }
+
+    /// `RT.<name>(args)`
+    fn rt_call(&self, name: &str, args: Vec<Expr>) -> Expr {
+        CallExpr {
+            span: DUMMY_SP,
+            ctxt: SyntaxContext::empty(),
+            callee: Callee::Expr(Box::new(self.rt_member(name))),
+            args: args.into_iter().map(Into::into).collect(),
+            type_args: None,
+        }
+        .into()
+    }
+
+    /// `for (LEFT in RIGHT) BODY`, `s` the loop or the outermost of its
+    /// labels, children already visited →
+    /// `{ const $o = RIGHT; for (const $k in RT.forInObject($o)) { LEFT =
+    /// RT.forInKey($o, $k); BODY } }`, the labels kept on the loop.
+    ///
+    /// LEFT: a declaration keeps its kind (`var k = RT.forInKey(…)`); the
+    /// initializer of an Annex B `for (var k = init in o)` is evaluated
+    /// first, as before, by `var k = init;` ahead of `$o`. Any other head
+    /// (identifier, member, pattern) is the target of an assignment
+    /// statement; the global `location` goes through `RT.assignLocation`
+    /// with `assign_location`. BODY is put in a block unless it is one (so a
+    /// `let`-declared head and a body declaration of the same name stay in
+    /// separate scopes). A `using` head (not valid JS in for-in) is left as
+    /// it is.
+    fn rewrite_for_in(&mut self, s: &mut Stmt) {
+        let mut inner = &mut *s;
+        while let Stmt::Labeled(l) = inner {
+            inner = &mut l.body;
+        }
+        let Stmt::ForIn(f) = inner else { return };
+        if matches!(f.left, ForHead::UsingDecl(_)) {
+            return;
+        }
+        let obj = self.fresh("tfForInObject");
+        let key = self.fresh("tfForInKey");
+        let right = std::mem::replace(&mut f.right, Box::new(self.rt_call("forInObject", vec![obj.clone().into()])));
+        let value = self.rt_call("forInKey", vec![obj.clone().into(), key.clone().into()]);
+        let const_decl = |name: Ident, init: Option<Box<Expr>>| VarDecl {
+            span: DUMMY_SP,
+            ctxt: SyntaxContext::empty(),
+            kind: VarDeclKind::Const,
+            declare: false,
+            decls: vec![VarDeclarator { span: DUMMY_SP, name: name.into(), init, definite: false }],
+        };
+        let head = std::mem::replace(&mut f.left, ForHead::VarDecl(Box::new(const_decl(key, None))));
+        // `for (let k in RIGHT)`: RIGHT sees the head's bindings in their
+        // temporal dead zone (`for (let k in k)` throws). A `let` of the names
+        // RIGHT mentions, after `$o`, keeps that.
+        let tdz = match &head {
+            ForHead::VarDecl(d) if d.kind != VarDeclKind::Var => {
+                let mut names = vec![];
+                for x in &d.decls {
+                    pat_names(&x.name, &mut names);
+                }
+                let mut used = crate::assignments::Names::default();
+                right.visit_with(&mut used);
+                names.retain(|i| used.0.contains(&i.sym));
+                (!names.is_empty()).then(|| VarDecl {
+                    span: DUMMY_SP,
+                    ctxt: SyntaxContext::empty(),
+                    kind: VarDeclKind::Let,
+                    declare: false,
+                    decls: names
+                        .into_iter()
+                        .map(|i| VarDeclarator { span: DUMMY_SP, name: i.into(), init: None, definite: false })
+                        .collect(),
+                })
+            }
+            _ => None,
+        };
+        let mut prologue = vec![];
+        let assign_stmt = match head {
+            ForHead::VarDecl(mut d) => {
+                for decl in &mut d.decls {
+                    if let Some(init) = decl.init.take() {
+                        prologue.push(Stmt::Decl(Decl::Var(Box::new(VarDecl {
+                            span: DUMMY_SP,
+                            ctxt: d.ctxt,
+                            kind: d.kind,
+                            declare: false,
+                            decls: vec![VarDeclarator { span: decl.span, name: decl.name.clone(), init: Some(init), definite: false }],
+                        }))));
+                    }
+                }
+                if let Some(decl) = d.decls.first_mut() {
+                    decl.init = Some(Box::new(value));
+                }
+                Stmt::Decl(Decl::Var(d))
+            }
+            ForHead::Pat(p) => {
+                let left = match AssignTarget::try_from(p) {
+                    Ok(t) => t,
+                    Err(p) => panic!("for-in head is not an assignment target: {p:?}"),
+                };
+                let mut e = Expr::Assign(AssignExpr { span: DUMMY_SP, op: AssignOp::Assign, left, right: Box::new(value) });
+                if self.is_location_assign(&e) {
+                    self.assign_location(&mut e);
+                }
+                Stmt::Expr(ExprStmt { span: DUMMY_SP, expr: Box::new(e) })
+            }
+            ForHead::UsingDecl(_) => unreachable!(),
+        };
+        let body = match *std::mem::take(&mut f.body) {
+            Stmt::Block(b) => b,
+            Stmt::Empty(_) => BlockStmt::default(),
+            other => BlockStmt { stmts: vec![other], ..Default::default() },
+        };
+        f.body = Box::new(Stmt::Block(BlockStmt { stmts: vec![assign_stmt, Stmt::Block(body)], ..Default::default() }));
+        let span = s.span();
+        let mut stmts = prologue;
+        stmts.push(Stmt::Decl(Decl::Var(Box::new(const_decl(obj, Some(right))))));
+        if let Some(d) = tdz {
+            stmts.push(Stmt::Decl(Decl::Var(Box::new(d))));
+        }
+        stmts.push(std::mem::take(s));
+        *s = Stmt::Block(BlockStmt { span, ctxt: SyntaxContext::empty(), stmts });
     }
 
     /// `RT.<name>`
@@ -430,7 +592,13 @@ impl VisitMut for Intercept<'_> {
 
     fn visit_mut_stmt(&mut self, s: &mut Stmt) {
         let strict_here = self.enter(s.span());
+        let label_body = std::mem::take(&mut self.label_body);
+        self.label_body = matches!(s, Stmt::Labeled(_));
         s.visit_mut_children_with(self);
+        self.label_body = false;
+        if self.config.for_in && !label_body {
+            self.rewrite_for_in(s);
+        }
         self.strict_here = strict_here;
     }
 
@@ -587,4 +755,24 @@ fn arrow(body: Expr) -> Expr {
         return_type: None,
     }
     .into()
+}
+
+/// The names a binding pattern declares (not those in default values).
+fn pat_names(p: &Pat, out: &mut Vec<Ident>) {
+    match p {
+        Pat::Ident(i) => out.push(i.id.clone()),
+        Pat::Array(a) => a.elems.iter().flatten().for_each(|e| pat_names(e, out)),
+        Pat::Object(o) => {
+            for prop in &o.props {
+                match prop {
+                    ObjectPatProp::KeyValue(kv) => pat_names(&kv.value, out),
+                    ObjectPatProp::Assign(a) => out.push(a.key.id.clone()),
+                    ObjectPatProp::Rest(r) => pat_names(&r.arg, out),
+                }
+            }
+        }
+        Pat::Rest(r) => pat_names(&r.arg, out),
+        Pat::Assign(a) => pat_names(&a.left, out),
+        Pat::Expr(_) | Pat::Invalid(_) => {}
+    }
 }

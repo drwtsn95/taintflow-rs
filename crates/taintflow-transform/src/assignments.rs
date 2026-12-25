@@ -55,7 +55,7 @@ impl Pass for AssignmentsPass {
 
 /// All identifier names of the program.
 #[derive(Default)]
-struct Names(HashSet<Atom>);
+pub(crate) struct Names(pub(crate) HashSet<Atom>);
 
 impl Visit for Names {
     fn visit_ident(&mut self, i: &Ident) {

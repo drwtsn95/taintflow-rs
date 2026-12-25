@@ -66,8 +66,20 @@ pub struct TaintConfig {
     /// [`assignments_pass`] (`location = location + x`). A bound `location`,
     /// member targets (`window.location = v`, intercepted as usual) and
     /// other targets (patterns, `location++`, `for (location in o)`) are
-    /// unchanged.
+    /// unchanged; with [`TaintConfig::for_in`] a `for (location in o)` head
+    /// becomes an assignment of the key, which goes through
+    /// `RT.assignLocation` too.
     pub assign_location: bool,
+    /// A `for (LEFT in RIGHT) BODY` loop enumerates the object a wrapper
+    /// stands for, and its keys carry the object's taint:
+    /// `{ const $o = RIGHT; for (const $k in RT.forInObject($o)) { LEFT =
+    /// RT.forInKey($o, $k); BODY } }`, on exit (RIGHT and BODY are
+    /// instrumented already). A declaration head keeps its kind inside the
+    /// loop (`var k = RT.forInKey($o, $k)`); any other head is assigned. The
+    /// labels of the loop stay on it, the block wraps the outermost label.
+    /// The temporaries are block-scoped `const`s with names unused in the
+    /// program (`_tfForInObject`, `_tfForInKey`, then numbered).
+    pub for_in: bool,
 }
 
 impl Default for TaintConfig {
@@ -80,6 +92,7 @@ impl Default for TaintConfig {
             direct_eval: false,
             strict_context: false,
             assign_location: false,
+            for_in: false,
         }
     }
 }
@@ -192,7 +205,11 @@ impl Pass for TaintPass<'_> {
                     .expect("taint_pass: strict_descriptions and direct_eval need the SourceFacts of the source"),
             ),
         };
-        program.visit_mut_with(&mut intercept::Intercept::new(self.unresolved_mark, self.config, strict));
+        let mut intercept = intercept::Intercept::new(self.unresolved_mark, self.config, strict);
+        if self.config.for_in {
+            intercept.collect_names(program);
+        }
+        program.visit_mut_with(&mut intercept);
         marker::add(self.comments, program);
     }
 }

@@ -110,13 +110,33 @@ fn bound_location_is_unchanged() {
     );
     assert!(!taint_module_str_with("import location from 'x'; location = 1;", &assign_location(Some("__rt"))).contains("assignLocation"));
     assert!(!taint_module_str_with("var location = u; location = 1;", &assign_location(Some("__rt"))).contains("assignLocation"));
+    let mut c = assign_location(Some("__rt"));
+    c.classic_script = true;
+    assert!(!taint_module_str_with("var location = u; location = 1;", &c).contains("assignLocation"));
 }
 
-/// In a classic script a top-level `var location` declares nothing new in a
-/// browser: it is the global. Its declarators with an initializer become
+/// Without `classic_script` (eval code, function bodies, modules parsed as
+/// scripts) a top-level `var location` is a binding.
+#[test]
+fn top_level_var_location_is_a_binding_by_default() {
+    assert!(!assign_location(Some("__rt")).classic_script);
+    for src in ["var location = u;", "var location; location = x;", "'use strict'; var location; location = x;"] {
+        assert!(!run(src).contains("assignLocation"), "{src}: {}", run(src));
+    }
+    assert_eq!(run("var location = u; location = v; w = (location = 1);"), "var location=u;location=v;w=location=1;");
+}
+
+/// With `classic_script`, a top-level `var location` declares nothing new in
+/// a browser: it is the global. Its declarators with an initializer become
 /// calls, in their order; the other declarators stay `var`s.
 #[test]
 fn script_top_level_var_location() {
+    let mut c = assign_location(Some("__rt"));
+    c.classic_script = true;
+    let run = |src: &str| {
+        let out = taint_str_with(src, &c);
+        out.strip_prefix(M).unwrap_or_else(|| panic!("no marker: {out}")).to_string()
+    };
     for (src, want) in [
         ("var location = u;", "__rt.assignLocation(u);"),
         ("var location; location = x;", "__rt.assignLocation(x);"),
@@ -143,7 +163,6 @@ fn script_top_level_var_location() {
     ] {
         assert_eq!(run(src), want, "{src}");
     }
-    let mut c = assign_location(Some("__rt"));
     c.for_in = true;
     assert_eq!(
         taint_str_with("for (var location = u in o);", &c),

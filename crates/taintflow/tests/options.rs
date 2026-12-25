@@ -30,11 +30,13 @@ fn empty_is_the_default() {
     assert!(!o.strict_context && !d.strict_context);
     assert!(!o.assign_location && !d.assign_location);
     assert!(!o.for_in && !d.for_in);
+    assert!(!o.classic_script && !d.classic_script);
 }
 
 #[test]
 fn known_keys() {
-    let o = decode(json!({"sourceMap": false, "wrapTryCatch": true, "_lowering": "none", "runtimeName": "__rt", "strictDescriptions": true, "directEval": true, "strictContext": true, "assignLocation": true, "forIn": true})).unwrap();
+    let o = decode(json!({"sourceMap": false, "wrapTryCatch": true, "_lowering": "none", "runtimeName": "__rt", "strictDescriptions": true, "directEval": true, "strictContext": true, "assignLocation": true, "forIn": true, "classicScript": true})).unwrap();
+    assert!(o.classic_script);
     assert!(o.strict_context);
     assert!(o.for_in);
     assert!(o.assign_location);
@@ -76,6 +78,7 @@ fn wrong_types() {
     assert_eq!(e(json!({"assignLocation": 1})), "options.assignLocation must be a boolean, got a number");
     assert_eq!(e(json!({"assignLocation": "true"})), "options.assignLocation must be a boolean, got \"true\"");
     assert_eq!(e(json!({"forIn": 1})), "options.forIn must be a boolean, got a number");
+    assert_eq!(e(json!({"classicScript": "yes"})), "options.classicScript must be a boolean, got \"yes\"");
     assert_eq!(e(json!({"forIn": [true]})), "options.forIn must be a boolean, got an array");
 }
 

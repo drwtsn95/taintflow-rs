@@ -84,26 +84,38 @@ fn unchanged_forms() {
         assert!(!out.contains("assignLocation"), "{src}: {out}");
     }
     // ES5 block scoping makes a top-level block's `let location` a top-level
-    // `var location`: the global in a browser, so the lowered code navigates and
-    // the assignment is rewritten. When an outer `location` is used it is
-    // renamed instead (`_$location`).
-    assert_eq!(run("{ let location; location = 1 }"), format!("{M}{{__rt.assignLocation(1);}}"));
+    // `var location`: in a classic script the global in a browser, so the
+    // lowered code navigates and, with classicScript, the assignment is
+    // rewritten. When an outer `location` is used it is renamed instead
+    // (`_$location`).
+    assert!(run("{ let location; location = 1 }").find("assignLocation").is_none());
+    let mut classic = opts(SourceType::Script, true);
+    classic.classic_script = true;
+    assert_eq!(run_with("{ let location; location = 1 }", &classic), format!("{M}{{__rt.assignLocation(1);}}"));
     let out = run("{ let location; location = 1 } location = 2;");
     assert_eq!(out.matches("assignLocation").count(), 1, "{out}");
     assert!(run_with("import location from 'x'; location = 1;", &opts(SourceType::Module, true)).find("assignLocation").is_none());
     assert_eq!(run_with("location = 1; export {};", &opts(SourceType::Module, true)), format!("{M}__rt.assignLocation(1);export{{}};"));
 }
 
-/// A classic script's top-level `var location` is the global (a browser
-/// declares nothing new); in a function and in a module it is a binding.
+/// With `classic_script`, a classic script's top-level `var location` is the
+/// global (a browser declares nothing new); in a function and in a module it
+/// is a binding, and so it is everywhere without the option.
 #[test]
 fn script_top_level_var_location() {
+    assert!(!Options::default().classic_script);
+    assert!(run("var location = u; location = v;").find("assignLocation").is_none());
+    let mut classic = opts(SourceType::Script, true);
+    classic.classic_script = true;
+    let run = |src: &str| run_with(src, &classic);
     assert_eq!(run("var location = u; location = v;"), format!("{M}__rt.assignLocation(u);__rt.assignLocation(v);"));
     assert_eq!(run("var a = 1, location = u, b = 2;"), format!("{M}var a=1;__rt.assignLocation(u);var b=2;"));
     assert_eq!(run("var location; function f() { location = 1 }"), format!("{M}function f(){{__rt.assignLocation(1);}}"));
     // Lowered forms of the declaration's own code.
     assert_eq!(run("var location; location += '#x';").matches("__rt.assignLocation(").count(), 1);
-    assert!(run_with("var location = u; location = v;", &opts(SourceType::Module, true)).find("assignLocation").is_none());
+    let mut module = opts(SourceType::Module, true);
+    module.classic_script = true;
+    assert!(run_with("var location = u; location = v;", &module).find("assignLocation").is_none());
     assert!(run("function f() { var location = u; location = v }").find("assignLocation").is_none());
     assert!(run("function location() {} location = v;").find("assignLocation").is_none());
 }

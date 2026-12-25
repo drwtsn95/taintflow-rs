@@ -24,6 +24,7 @@ const IMPLEMENTED = new Set([
     "directEval",
     "strictContext",
     "assignLocation",
+    "classicScript",
     "forIn",
     // Lowering options.
     // Pre-pass options.
@@ -61,13 +62,15 @@ function pipelineFor(options) {
     if (typeof strictContext !== "boolean") throw new Error(`reference: invalid strictContext ${JSON.stringify(strictContext)}`);
     const assignLocation = o.assignLocation ?? false;
     if (typeof assignLocation !== "boolean") throw new Error(`reference: invalid assignLocation ${JSON.stringify(assignLocation)}`);
+    const classicScript = o.classicScript ?? false;
+    if (typeof classicScript !== "boolean") throw new Error(`reference: invalid classicScript ${JSON.stringify(classicScript)}`);
     const forIn = o.forIn ?? false;
     if (typeof forIn !== "boolean") throw new Error(`reference: invalid forIn ${JSON.stringify(forIn)}`);
     // Lowering options.
     // Pre-pass options.
     // Post-pass options.
     // Source options.
-    const plugin = taintflowPlugin(runtimeName, strict, directEval, assignLocation, forIn);
+    const plugin = taintflowPlugin(runtimeName, strict, directEval, assignLocation, forIn, classicScript);
     // The strict parts of the source, for both options that depend on them.
     const taintflowItem = (source, sourceType) => strict || directEval
         ? [plugin, {strictCode: strictCode(source, sourceType, strictContext)}] : plugin;
@@ -99,16 +102,16 @@ const RESERVED_RUNTIME_NAMES = new Set(["arguments", "eval", "undefined", "NaN",
 const PLACEHOLDERS = new Set(["DESCRIPTION", "IDENTIFIER", "EXPRESSION", "TARGET"]);
 const variants = new Map();
 
-function taintflowPlugin(runtimeName, strict, directEval, assignLocation, forIn) {
-    const key = JSON.stringify([runtimeName ?? null, strict, directEval, assignLocation, forIn]);
+function taintflowPlugin(runtimeName, strict, directEval, assignLocation, forIn, classicScript) {
+    const key = JSON.stringify([runtimeName ?? null, strict, directEval, assignLocation, forIn, classicScript]);
     let p = variants.get(key);
     if (!p) {
         p = runtimeName === undefined ? require("@taintflow/babel-plugin-transform").default
             : exempting(loadRenamed(runtimeName), runtimeName);
         if (strict) p = strictDescribing(p);
         if (directEval) p = directEvaling(p, runtimeName ?? DEFAULT_RUNTIME);
-        if (assignLocation) p = assignLocationing(p, runtimeName ?? DEFAULT_RUNTIME);
-        if (forIn) p = forInning(p, runtimeName ?? DEFAULT_RUNTIME, assignLocation);
+        if (assignLocation) p = assignLocationing(p, runtimeName ?? DEFAULT_RUNTIME, classicScript);
+        if (forIn) p = forInning(p, runtimeName ?? DEFAULT_RUNTIME, assignLocation, classicScript);
         variants.set(key, p);
     }
     return p;
@@ -334,9 +337,10 @@ function directEvaling(plugin, runtimeName) {
 // `location`, member targets (intercepted by the plugin), patterns, updates and `for…in`
 // heads are left alone.
 //
-// In a classic script a top-level `var location` declares nothing new in a browser (the
-// global object's own `location` is unforgeable), so a program-scope `var` binding counts
-// as the global too, unless each of its declarations is inside a `catch (location)` (whose
+// With `classicScript` (a real classic script of a page; not eval code, function bodies or
+// modules parsed as scripts, where it is a binding) a top-level `var location` declares
+// nothing new in a browser (the global object's own `location` is unforgeable), so a
+// program-scope `var` binding counts as the global too, unless each of its declarations is inside a `catch (location)` (whose
 // `var` assigns the parameter). A `VariableDeclaration` visitor turns, on exit,
 // `var …, location = v, …` into the other declarators as `var` statements and
 // `<runtime>.assignLocation(v);` in their order (a declarator without initializer is
@@ -349,24 +353,25 @@ function inCatchOfLocation(path) {
     return !!path.findParent((p) => p.isCatchClause() && t.isIdentifier(p.node.param, {name: "location"}));
 }
 
-function isGlobalLocation(scope) {
+function isGlobalLocation(scope, classicScript) {
     const b = scope.getBinding("location");
     if (!b) return true;
+    if (!classicScript) return false;
     const program = scope.getProgramParent();
     if (b.kind !== "var" || b.scope !== program || program.path.node.sourceType !== "script") return false;
     return [b.path, ...b.constantViolations].some((p) => p.isVariableDeclarator() && !inCatchOfLocation(p));
 }
 
-function isLocationAssign(path) {
+function isLocationAssign(path, classicScript) {
     const {node} = path;
-    return node.operator === "=" && t.isIdentifier(node.left, {name: "location"}) && isGlobalLocation(path.scope);
+    return node.operator === "=" && t.isIdentifier(node.left, {name: "location"}) && isGlobalLocation(path.scope, classicScript);
 }
 
 /** The parts of `var …, location = v, …` (`location` the global), or null. */
-function splitLocationDecl(path, runtimeName) {
+function splitLocationDecl(path, runtimeName, classicScript) {
     const {node} = path;
     if (node.kind !== "var") return null;
-    const global = (d) => t.isIdentifier(d.id, {name: "location"}) && isGlobalLocation(path.scope);
+    const global = (d) => t.isIdentifier(d.id, {name: "location"}) && isGlobalLocation(path.scope, classicScript);
     if (!node.declarations.some(global)) return null;
     const out = [];
     let run = [];
@@ -390,7 +395,7 @@ function become(node, replacement) {
 }
 
 /** `plugin` with assignments to the global `location` made through the runtime. */
-function assignLocationing(plugin, runtimeName) {
+function assignLocationing(plugin, runtimeName, classicScript) {
     return (api, opts, dirname) => {
         const p = plugin(api, opts, dirname);
         if (p.visitor.AssignmentExpression) throw new Error("reference: unexpected AssignmentExpression visitor in the plugin");
@@ -400,14 +405,14 @@ function assignLocationing(plugin, runtimeName) {
             if ((parentPath.isForInStatement() || parentPath.isForOfStatement()) && path.key === "left") return;
             if (parentPath.isForStatement() && path.key === "init") {
                 if (!node.declarations.every((d) => t.isIdentifier(d.id, {name: "location"}))) return;
-                const parts = splitLocationDecl(path, runtimeName);
+                const parts = splitLocationDecl(path, runtimeName, classicScript);
                 if (!parts) return;
                 const exprs = parts.map((s) => s.expression);
                 if (exprs.length === 0) parentPath.node.init = null;
                 else become(node, exprs.length === 1 ? exprs[0] : t.sequenceExpression(exprs));
                 return;
             }
-            const parts = splitLocationDecl(path, runtimeName);
+            const parts = splitLocationDecl(path, runtimeName, classicScript);
             if (!parts) return;
             if (Array.isArray(path.container)) {
                 path.container.splice(path.key, 1, ...parts);
@@ -415,7 +420,7 @@ function assignLocationing(plugin, runtimeName) {
                 become(node, t.blockStatement(parts));
             }
         }}, AssignmentExpression: {exit(path) {
-            if (!isLocationAssign(path)) return;
+            if (!isLocationAssign(path, classicScript)) return;
             const {node} = path;
             const value = node.right;
             delete node.operator;
@@ -463,7 +468,7 @@ function isForInObjectCall(node, runtimeName) {
 }
 
 /** `plugin` with for-in loops enumerating the object a wrapper stands for. */
-function forInning(plugin, runtimeName, assignLocation) {
+function forInning(plugin, runtimeName, assignLocation, classicScript) {
     const rt = (name, args) => t.callExpression(t.memberExpression(t.identifier(runtimeName), t.identifier(name)), args);
     return (api, opts, dirname) => {
         const p = plugin(api, opts, dirname);
@@ -480,7 +485,7 @@ function forInning(plugin, runtimeName, assignLocation) {
             let left;
             const left0 = node.left;
             if (assignLocation && t.isVariableDeclaration(left0) && left0.kind === "var" &&
-                t.isIdentifier(left0.declarations[0].id, {name: "location"}) && isGlobalLocation(path.scope)) {
+                t.isIdentifier(left0.declarations[0].id, {name: "location"}) && isGlobalLocation(path.scope, classicScript)) {
                 // `for (var location in o)`: the head declares nothing new.
                 const [d] = left0.declarations;
                 if (d.init) prologue.push(t.expressionStatement(rt("assignLocation", [d.init])));
@@ -490,7 +495,7 @@ function forInning(plugin, runtimeName, assignLocation) {
                 const [d] = node.left.declarations;
                 if (d.init) prologue.push(t.variableDeclaration(node.left.kind, [t.variableDeclarator(t.cloneNode(d.id), d.init)]));
                 left = t.variableDeclaration(node.left.kind, [t.variableDeclarator(d.id, value)]);
-            } else if (assignLocation && t.isIdentifier(node.left, {name: "location"}) && isGlobalLocation(path.scope)) {
+            } else if (assignLocation && t.isIdentifier(node.left, {name: "location"}) && isGlobalLocation(path.scope, classicScript)) {
                 left = t.expressionStatement(rt("assignLocation", [value]));
             } else {
                 left = t.expressionStatement(t.assignmentExpression("=", node.left, value));

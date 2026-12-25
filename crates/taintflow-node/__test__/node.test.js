@@ -473,7 +473,8 @@ test('assignLocation: vm differential with a recording runtime', () => {
     ["var location; function k() { location = 'k' } k(); r = location;", ['k']],
     ["function m() { var location = 'x'; location = 'y'; return location } r = [m(), location];", []],
   ];
-  const profile = { runtimeName: '__rt', strictDescriptions: true, directEval: true, assignLocation: true };
+  // The vm runs the code as a classic script of the context.
+  const profile = { runtimeName: '__rt', strictDescriptions: true, directEval: true, assignLocation: true, classicScript: true };
   for (const [src, calls] of cases) {
     const want = run(src, false);
     for (const lowering of [undefined, 'none']) {
@@ -492,6 +493,17 @@ test('assignLocation: vm differential with a recording runtime', () => {
   const mod = transform("var location = 'm'; location = 'n'; export {};", { ...profile, sourceType: 'module', filename: 'u.js', sourceMap: false }).code;
   assert.ok(!mod.includes('assignLocation'), mod);
   assert.ok(transform("var location = 'm';", { ...opts, ...profile }).code.endsWith("__rt.assignLocation('m');".replace(/'/g, '"')));
+  // Without classicScript (eval code, function bodies, modules parsed as scripts) a
+  // top-level `var location` is a binding: a strict eval program has its own variables.
+  for (const src of ["var location = 'm'; location = 'n';", "'use strict'; var location; location = 'n';"]) {
+    const out = transform(src, { ...opts, ...profile, classicScript: false, sourceMap: false }).code;
+    assert.ok(!out.includes('assignLocation'), out);
+    const vm = require('node:vm');
+    const ctx = vm.createContext({ location: 'start', __rt: require('./stub-runtime.js').createRuntime() });
+    vm.runInContext(`(0, eval)(${JSON.stringify(out)})`, ctx);
+    assert.equal(ctx.location, src.includes('use strict') ? 'start' : 'n', src);
+  }
+  assert.throws(() => transform('var location = u', { ...opts, classicScript: 1 }), /options.classicScript must be a boolean/);
   // Off by default, type check.
   assert.ok(!transform('location = u', opts).code.includes('assignLocation'));
   assert.equal(transform('location = u', { ...opts, assignLocation: true }).code, '/* taintflow:transformed */taintflow.assignLocation(u);');

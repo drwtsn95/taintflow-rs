@@ -40,12 +40,20 @@ export interface TransformOptions {
   strictContext?: boolean;
   /**
    * An assignment to the global `location` (`location = v`, also compound,
-   * `location` not bound in scope; in a classic script a top-level
+   * `location` not bound in scope; with `classicScript` a top-level
    * `var location` is the global, `var location = v` included) becomes
    * `<runtimeName>.assignLocation(v)`, which assigns and returns `v`.
    * Default false.
    */
   assignLocation?: boolean;
+  /**
+   * The source is a real classic script of a page (inline without
+   * `type=module`, or loaded over the network): with `assignLocation`, its
+   * top-level `var location` is the global `location`. Never set it for
+   * eval code, `new Function` bodies, handlers or modules. Default false
+   * (a top-level `var location` is a binding).
+   */
+  classicScript?: boolean;
   /**
    * `for (k in o)` enumerates the object a taint wrapper stands for, its
    * keys tainted like the object, through `<runtimeName>.forInObject(o)` and

@@ -87,11 +87,17 @@ pub struct Options {
     /// An assignment to the global `location` (`location = v`, also the
     /// lowered compound forms, the identifier with no binding in scope)
     /// becomes `rt.assignLocation(v)`, `v` instrumented; the runtime assigns
-    /// and returns `v`. In a classic script a top-level `var location` is
-    /// the global (`var location = v` becomes `rt.assignLocation(v);`). A
-    /// bound `location` and member targets (`window.location = v`,
-    /// intercepted as usual) are unchanged.
+    /// and returns `v`. With [`Options::classic_script`] a top-level
+    /// `var location` is the global (`var location = v` becomes
+    /// `rt.assignLocation(v);`). A bound `location` and member targets
+    /// (`window.location = v`, intercepted as usual) are unchanged.
     pub assign_location: bool,
+    /// The source is a real classic script of a page (inline without
+    /// `type=module`, or loaded over the network), so with
+    /// `assign_location` its top-level `var location` is the global. Never
+    /// for eval code, `new Function` bodies, handlers or modules: there it
+    /// is a binding (the default).
+    pub classic_script: bool,
     /// A `for (k in o)` loop enumerates the object a taint wrapper stands
     /// for, its keys tainted like the object: `{ const $o = o; for (const $k
     /// in rt.forInObject($o)) { k = rt.forInKey($o, $k); … } }` (`$o`, `$k`
@@ -124,6 +130,7 @@ impl Options {
             direct_eval: false,
             strict_context: false,
             assign_location: false,
+            classic_script: false,
             for_in: false,
             // Lowering options.
             // Pre-pass options.
@@ -184,7 +191,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `strict-descriptions`: [`Options::strict_descriptions`],
 /// `direct-eval`: [`Options::direct_eval`], `direct-eval-strict`:
 /// `prepareEvalStrict` in strict code and [`Options::strict_context`],
-/// `assign-location`: [`Options::assign_location`], `for-in`:
+/// `assign-location`: [`Options::assign_location`],
+/// `assign-location-classic`: [`Options::classic_script`], `for-in`:
 /// [`Options::for_in`]).
 pub const FEATURES: &[&str] = &[
     "script",
@@ -198,6 +206,7 @@ pub const FEATURES: &[&str] = &[
     "direct-eval",
     "direct-eval-strict",
     "assign-location",
+    "assign-location-classic",
     "for-in",
     // Lowering options.
     // Pre-pass options.
@@ -264,6 +273,7 @@ fn taint_config(opts: &Options) -> Result<taintflow_transform::TaintConfig, Erro
     config.direct_eval = opts.direct_eval;
     config.strict_context = opts.strict_context;
     config.assign_location = opts.assign_location;
+    config.classic_script = opts.classic_script && opts.source_type == SourceType::Script;
     config.for_in = opts.for_in;
     Ok(config)
 }

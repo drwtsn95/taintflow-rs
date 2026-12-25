@@ -253,7 +253,12 @@ test("forIn: the vectors, labels, heads, names; ES5 output keeps only the tempor
 });
 
 test("assignLocation: a top-level var location of a classic script is the global", () => {
-    const AL = {runtimeName: "__rt", assignLocation: true};
+    // By default (eval code, function bodies, modules parsed as scripts) it is a binding.
+    for (const src of ["var location = u;", "var location; location = x;", "'use strict'; var location; location = x;"]) {
+        assert.ok(!refTaintOnly(src, {...S, options: {runtimeName: "__rt", assignLocation: true}}).code.includes("assignLocation"), src);
+    }
+    assert.throws(() => refTaintOnly("a", {...S, options: {classicScript: 1}}), /invalid classicScript/);
+    const AL = {runtimeName: "__rt", assignLocation: true, classicScript: true};
     const al = (src, sourceType = "script", options = AL) => refTaintOnly(src, {sourceType, options}).code.replace("/* taintflow:transformed */", "");
     assert.equal(al("var location = u;"), "__rt.assignLocation(u);");
     assert.equal(al("var a = 1, location = u, b = location;"), "var a=1;__rt.assignLocation(u);var b=location;");

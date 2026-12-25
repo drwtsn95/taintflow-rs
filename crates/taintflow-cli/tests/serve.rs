@@ -235,6 +235,7 @@ fn err_code(r: &Value) -> &str {
     assert_eq!(err_code(&res[4]), "Transform");
     assert_eq!(res[4]["error"]["message"], "options.assignLocation must be a boolean, got \"yes\"");
     assert!(res[0]["features"].as_array().unwrap().contains(&json!("assign-location")));
+    assert!(res[0]["features"].as_array().unwrap().contains(&json!("assign-location-classic")));
 }
 
 #[test] fn for_in_option() {

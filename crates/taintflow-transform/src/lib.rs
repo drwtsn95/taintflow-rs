@@ -62,9 +62,9 @@ pub struct TaintConfig {
     /// binding in scope (the global, which navigates and cannot be hooked at
     /// run time) becomes `RT.assignLocation(v)`, `v` instrumented; the
     /// runtime does the assignment and returns `v`, the value of the
-    /// expression. In a classic script a top-level `var location` is the
-    /// global too (a browser declares nothing new): `var location = v`
-    /// becomes `RT.assignLocation(v);`, other declarators kept as `var`s.
+    /// expression. With [`TaintConfig::classic_script`], a top-level
+    /// `var location` is the global too: `var location = v` becomes
+    /// `RT.assignLocation(v);`, other declarators kept as `var`s.
     /// Compound assignments arrive lowered by
     /// [`assignments_pass`] (`location = location + x`). A bound `location`,
     /// member targets (`window.location = v`, intercepted as usual) and
@@ -73,6 +73,15 @@ pub struct TaintConfig {
     /// becomes an assignment of the key, which goes through
     /// `RT.assignLocation` too.
     pub assign_location: bool,
+    /// The program (a [`Program::Script`]) is a real classic script of a
+    /// page: its top-level `var location` declares nothing new in a browser
+    /// (the global object's own `location` is unforgeable), so with
+    /// `assign_location` it is the global `location`. Not for eval code
+    /// (strict eval has its own variables, sloppy eval in a function puts
+    /// them in the function), `new Function` bodies, handlers, or modules
+    /// parsed as scripts: there a top-level `var location` is a binding,
+    /// as without this flag.
+    pub classic_script: bool,
     /// A `for (LEFT in RIGHT) BODY` loop enumerates the object a wrapper
     /// stands for, and its keys carry the object's taint:
     /// `{ const $o = RIGHT; for (const $k in RT.forInObject($o)) { LEFT =
@@ -95,6 +104,7 @@ impl Default for TaintConfig {
             direct_eval: false,
             strict_context: false,
             assign_location: false,
+            classic_script: false,
             for_in: false,
         }
     }
@@ -212,7 +222,7 @@ impl Pass for TaintPass<'_> {
         if self.config.for_in {
             intercept.collect_names(program);
         }
-        if self.config.assign_location {
+        if self.config.assign_location && self.config.classic_script {
             intercept.find_script_location(program);
         }
         program.visit_mut_with(&mut intercept);

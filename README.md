@@ -146,6 +146,7 @@ Instrumentation (the taint pass):
 | `directEval` | `direct_eval` | boolean | `false` | `direct-eval` |
 | `strictContext` | `strict_context` | boolean | `false` | `direct-eval-strict` |
 | `assignLocation` | `assign_location` | boolean | `false` | `assign-location` |
+| `classicScript` | `classic_script` | boolean | `false` | `assign-location-classic` |
 | `forIn` | `for_in` | boolean | `false` | `for-in` |
 
 - `runtimeName`: the name of the runtime global in the generated code (`intercept`,
@@ -221,10 +222,19 @@ Instrumentation (the taint pass):
   - Inside `with (o)`, `location = u` is still rewritten and navigates the global even
     if `o` has a `location` property. This is deliberate and consistent with
     `directEval`: a missed sink is worse than a wrong one.
-  - In a classic script a top-level `var location` declares nothing new in a browser:
-    the global object's own `location` is unforgeable, so the name stays the global,
-    and `var location = u` navigates. Such a `var` therefore does not count as a
-    binding: `var location = u` becomes `<runtimeName>.assignLocation(u);` (other
+  - In a real classic script of a page a top-level `var location` declares nothing
+    new in a browser: the global object's own `location` is unforgeable, so the name
+    stays the global, and `var location = u` navigates. Elsewhere it is a binding:
+    strict eval code has its own variables, sloppy eval code inside a function puts
+    them in the function, and a module without `import`/`export` may have been parsed
+    as a script. So by default a top-level `var location` counts as a binding, and
+    only with `classicScript: true` (feature `assign-location-classic`) it does not.
+    The caller sets `classicScript` only for real classic scripts (inline without
+    `type=module`, or loaded over the network), never for eval code, `new Function`
+    bodies or handlers; whether the source really is one is the caller's
+    responsibility (with the option, `'use strict'; var location; location = x`
+    is rewritten even though, as strict eval code, it would not navigate). With
+    `classicScript` such a `var` does not count as a binding: `var location = u` becomes `<runtimeName>.assignLocation(u);` (other
     declarators of the statement stay `var` statements, in their order; a declarator
     without initializer is dropped), and later assignments are rewritten too. In a
     `for (var …; …; …)` init this applies only when every declarator is `location`;
@@ -236,14 +246,16 @@ Instrumentation (the taint pass):
     browsers refuse to run such a script (`Identifier 'location' has already been
     declared`), so it is left alone.
   - With ES5 lowering, a top-level block's `let location` can become a top-level
-    `var location` (unless it is renamed to avoid an outer `location`). The lowered
-    code then assigns the global in a browser, and so it is rewritten.
+    `var location` (unless it is renamed to avoid an outer `location`). In a classic
+    script the lowered code then assigns the global in a browser, and with
+    `classicScript` it is rewritten.
   - With `directEval`, eval code is instrumented as a program of its own:
     `eval("location = x")` inside a function with a local `location` is rewritten as
     if `location` were the global, since the eval program does not see the function's
     bindings.
   - With `forIn`, a `for (location in o)` head becomes an assignment of each key, which
-    goes through `assignLocation` too.
+    goes through `assignLocation` too (and so does a `for (var location in o)` head
+    with `classicScript`).
 - `forIn`: a tainted object is a wrapper, and `for (k in wrapper)` would enumerate the
   wrapper's own fields. With the option every `for (LEFT in RIGHT) BODY` becomes, after
   RIGHT and BODY are instrumented,
@@ -299,7 +311,7 @@ body is read (so a garbled length cannot make the server swallow later requests)
 **Handshake.** On start, before reading anything, the server sends:
 
 ```json
-{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location","for-in"]}
+{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location","assign-location-classic","for-in"]}
 ```
 
 `version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
@@ -325,6 +337,7 @@ later versions add entries, so check for the ones you need rather than comparing
 | `direct-eval` | the option `directEval` |
 | `direct-eval-strict` | `directEval` calls `prepareEvalStrict` in strict code; the option `strictContext` |
 | `assign-location` | the option `assignLocation` |
+| `assign-location-classic` | the option `classicScript` |
 | `for-in` | the option `forIn` |
 
 Key order in any frame is not significant.

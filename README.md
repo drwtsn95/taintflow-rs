@@ -20,7 +20,7 @@ the `/* taintflow:transformed */` marker, a source map, and the optional
 | `crates/taintflow-cli` | CLI `taintflow-rs` (also `taintflow-rs serve`, a framed JSON server) |
 | `crates/taintflow-prof` | profiling tool (per-stage timings, flamegraph) |
 | `harness/` | equivalence and speed harness against the Babel reference |
-| `vendor/` | patched `swc_ecma_transforms_base` and `swc_ecma_parser` ([vendor/README.md](vendor/README.md)) |
+| `vendor/` | patched `swc_ecma_transforms_base`, `swc_ecma_parser`, `swc_ecma_compat_es2015` and `swc_ecma_compat_es2022` ([vendor/README.md](vendor/README.md)) |
 
 ## API
 
@@ -75,13 +75,16 @@ internal (contract tests only). The addon is safe to load in several `worker_thr
 
 Deeply nested input: every pass recurses as deep as the input nests, and a stack
 overflow cannot be caught (in Node it kills the process). The parser therefore stops
-at `MAX_NESTING` = 30 000 levels (a level per statement, assignment or unary
+at `MAX_NESTING` = 10 000 levels (a level per statement, assignment or unary
 expression, operand of a binary operator, step of a member/call chain, `else if`,
 destructuring pattern; parentheses and brackets cost about 4) and the transform fails
-with a `Transform` error, message `input nesting too deep`. The limit is calibrated to
-need at most half of the 512 MiB worker stack for the costliest shape; if only a smaller
-stack can be allocated, the limit shrinks with it. Babel fails on such input too, much
-earlier: with a `RangeError` at a few hundred to a few thousand levels.
+with a `Transform` error, message `input nesting too deep`. The costliest shape needs
+about 13 % of the 512 MiB worker stack at the limit; if only a smaller stack can be
+allocated, the limit shrinks with it. Statements alone (each statement, block or
+function body inside another) have a lower limit, `MAX_STATEMENT_NESTING` = 2 500
+levels, with the same error: some SWC passes take time quadratic in that depth
+(docs/perf.md). Babel fails on such input too, earlier: with a `RangeError` at a few
+hundred to a few thousand levels (300–2 500).
 
 Strings cross the napi boundary as UTF-8: a lone surrogate code unit in the source
 string (0xD800–0xDFFF without its pair, as JS strings allow) becomes U+FFFD in the
@@ -300,8 +303,8 @@ Details and numbers: [docs/perf.md](docs/perf.md).
   whose 92 MB instrumented output is too large to serve through the DevTools
   protocol (both variants). Source maps: 99.82 % of 84 047 probes agree; the rest
   are position differences in 60 units.
-- Deeply nested input: refused with `input nesting too deep` beyond 30 000 levels,
-  never a crash; no corpus unit comes near the limit.
+- Deeply nested input: refused with `input nesting too deep` beyond 10 000 levels
+  (2 500 levels of statements), never a crash; no corpus unit comes near the limits.
 - Speed (single thread, median of 3): about 13-14x faster than Babel on real bundles
   (sites sample, 13.6x total); `bundle-5mb` 29.7 s to 2.2 s; `new Function`-sized
   inputs 81x faster (10 000 functions, 45.4 s to 0.56 s).
@@ -316,13 +319,20 @@ Details and numbers: [docs/perf.md](docs/perf.md).
 - Regex `v` flag is kept verbatim; regexes with `s`, `u` or `y` become `new RegExp(...)`.
 - User top-level names are never renamed; generated helpers get fresh names instead.
 - A marker after a directive prologue counts as "already transformed".
+- `(o?.m)(f())` is lowered to `(… : o.m.bind(o))(f())`, as Babel does: if `o.m` is
+  not a function, the `TypeError` (reading `bind`) comes before `f()` is evaluated.
 
 ## Vendored swc patches
 
 `swc_ecma_transforms_base` 52.0.4 is vendored with a patch that replaces a quadratic
-name-clash scan in the renamer with a per-scope index. Output is byte-identical.
-`swc_ecma_parser` 48.1.1 is vendored with the nesting limit described above; accepted
-input parses exactly as before. See [vendor/README.md](vendor/README.md).
+name-clash scan in the renamer with a per-scope index, stops the resolver from
+visiting a class expression's super class twice (exponential in nested `class extends`)
+and from re-walking nested blocks while hoisting (quadratic).
+`swc_ecma_parser` 48.1.1 is vendored with the nesting limit described above and a linear
+`else if` chain; accepted input parses exactly as before. `swc_ecma_compat_es2015` 58.0.1
+is vendored with a block-scoping conflict analysis that is no longer cubic in the nesting
+depth. Output is byte-identical. `swc_ecma_compat_es2022` 56.0.3 is vendored so that
+`(a?.b)()` keeps `this` = `a` when the optional chain is lowered, as in Babel. See [vendor/README.md](vendor/README.md).
 
 ## License
 

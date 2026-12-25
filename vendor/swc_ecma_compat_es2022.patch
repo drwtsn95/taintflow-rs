@@ -1,0 +1,176 @@
+diff -ruN a/src/optional_chaining_impl.rs b/src/optional_chaining_impl.rs
+--- a/src/optional_chaining_impl.rs	2026-12-24 12:42:38.511398992 +0000
++++ b/src/optional_chaining_impl.rs	2026-12-24 12:42:38.516087947 +0000
+@@ -70,13 +70,31 @@
+                 op: op!("delete"),
+                 ..
+             }) => {
+-                match &mut **arg {
++                match unparen(arg) {
+                     // delete foo?.bar -> foo == null ? true : delete foo.bar
++                    // taintflow-rs patch: also `delete (foo?.bar)` (was
++                    // `&mut **arg`): the parentheses keep the reference, so
++                    // upstream deleted nothing.
+                     Expr::OptChain(v) => *e = self.lower(v.take(), true),
+                     _ => e.visit_mut_children_with(self),
+                 }
+             }
+ 
++            // taintflow-rs patch: `(a?.b)()` and ``(a?.b)`t` `` call `a.b` with
++            // `this` = `a`, like `a.b()`: lowered to `(… : _a.b.bind(_a))()`, as
++            // Babel does. Upstream lowered the callee alone, losing `this`.
++            Expr::Call(CallExpr {
++                callee: Callee::Expr(callee),
++                ..
++            })
++            | Expr::TaggedTpl(TaggedTpl { tag: callee, .. })
++                if is_paren_opt_member(callee) =>
++            {
++                let chain = unparen(callee);
++                *chain = self.lower_bound(chain.take());
++                e.visit_mut_children_with(self);
++            }
++
+             e => e.visit_mut_children_with(self),
+         }
+     }
+@@ -90,6 +108,38 @@
+     }
+ }
+ 
++/// taintflow-rs patch: `callee` is an optional chain ending in a member
++/// access, in parentheses.
++fn is_paren_opt_member(callee: &Expr) -> bool {
++    let Expr::Paren(p) = callee else {
++        return false;
++    };
++    let mut e = &*p.expr;
++    while let Expr::Paren(p) = e {
++        e = &*p.expr;
++    }
++    matches!(e, Expr::OptChain(OptChainExpr { base, .. }) if matches!(**base, OptChainBase::Member(_)))
++}
++
++/// taintflow-rs patch: `e` is an optional chain in parentheses.
++fn is_paren_opt_chain(mut e: &Expr) -> bool {
++    if !e.is_paren() {
++        return false;
++    }
++    while let Expr::Paren(p) = e {
++        e = &*p.expr;
++    }
++    e.is_opt_chain()
++}
++
++/// taintflow-rs patch: `e` without its parentheses.
++fn unparen(mut e: &mut Expr) -> &mut Expr {
++    while let Expr::Paren(p) = e {
++        e = &mut *p.expr;
++    }
++    e
++}
++
+ #[derive(Debug, Clone)]
+ enum Memo {
+     Cache(Ident),
+@@ -115,9 +165,22 @@
+ 
+ impl OptionalChaining {
+     fn lower(&mut self, chain: OptChainExpr, is_delete: bool) -> Expr {
++        self.lower_inner(chain, is_delete, false)
++    }
++
++    /// taintflow-rs patch: lowers `chain` (an `Expr::OptChain` ending in a
++    /// member access `X.p`) so that `X.p` becomes `X.p.bind(X)`.
++    fn lower_bound(&mut self, chain: Expr) -> Expr {
++        match chain {
++            Expr::OptChain(chain) => self.lower_inner(chain, false, true),
++            _ => unreachable!(),
++        }
++    }
++
++    fn lower_inner(&mut self, chain: OptChainExpr, is_delete: bool, bind: bool) -> Expr {
+         let (mut expr, vars) = self.collect_inline_temps(|visitor| {
+             let data = visitor.gather(chain, Vec::new());
+-            visitor.construct(data, is_delete)
++            visitor.construct(data, is_delete, bind)
+         });
+         declare_inline_temps(&mut expr, vars);
+         expr
+@@ -157,7 +220,15 @@
+                 }
+ 
+                 OptChainBase::Call(c) => {
+-                    next = c.callee.take();
++                    // taintflow-rs patch: `(a?.b)?.()` is `a?.b?.()` (calls
++                    // `a.b` with `this` = `a`), as in Babel. Was
++                    // `next = c.callee.take();`.
++                    let mut callee = c.callee.take();
++                    next = if optional && is_paren_opt_chain(&callee) {
++                        Box::new(unparen(&mut callee).take())
++                    } else {
++                        callee
++                    };
+                     c.args.visit_mut_with(self);
+                     // I don't know why c is an OptCall instead of a CallExpr.
+                     chain.push(if optional {
+@@ -176,7 +247,11 @@
+                     current = next;
+                 }
+                 mut base => {
+-                    base.visit_mut_children_with(self);
++                    // taintflow-rs patch: `visit_mut_with` (was
++                    // `visit_mut_children_with`), so that a base like
++                    // `(a?.b)()` gets `visit_mut_expr`'s `this` handling; for
++                    // every other base the two are the same.
++                    base.visit_mut_with(self);
+                     return (base, count, chain);
+                 }
+             }
+@@ -185,7 +260,12 @@
+ 
+     /// Constructs a rightward nested conditional expression out of our
+     /// flattened chain.
+-    fn construct(&mut self, data: (Expr, usize, Vec<Gathering>), is_delete: bool) -> Expr {
++    fn construct(
++        &mut self,
++        data: (Expr, usize, Vec<Gathering>),
++        is_delete: bool,
++        bind: bool,
++    ) -> Expr {
+         let (mut current, count, chain) = data;
+ 
+         // Stores partially constructed CondExprs for us to assemble later on.
+@@ -291,6 +371,32 @@
+             };
+         }
+ 
++        // taintflow-rs patch: `_a_b.c` -> `_a_b.c.bind(_a_b)` (`lower_bound`).
++        if bind {
++            if let Expr::Member(m) = &mut current {
++                let this = ctx.unwrap_or_else(|| {
++                    let this = self.memoize(&m.obj, true);
++                    if let Memo::Cache(i) = &this {
++                        m.obj = AssignExpr {
++                            span: DUMMY_SP,
++                            op: op!("="),
++                            left: i.clone().into(),
++                            right: m.obj.take(),
++                        }
++                        .into();
++                    }
++                    this
++                });
++                current = CallExpr {
++                    span: DUMMY_SP,
++                    callee: current.make_member(quote_ident!("bind")).as_callee(),
++                    args: vec![this.into_expr().as_arg()],
++                    ..Default::default()
++                }
++                .into();
++            }
++        }
++
+         // At this point, `current` is the right-most expression `_a_b.c` in
+         // `a?.b?.c`
+         if is_delete {

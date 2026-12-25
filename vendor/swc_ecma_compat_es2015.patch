@@ -1,0 +1,129 @@
+diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
+--- a/src/block_scoping/vars.rs	2026-12-24 12:17:46.247489916 +0000
++++ b/src/block_scoping/vars.rs	2026-12-24 12:17:46.254759634 +0000
+@@ -26,6 +26,17 @@
+     usages: Vec<Id>,
+ 
+     children: Vec<Scope>,
++
++    /// taintflow-rs patch: `collect_candidates` has run on this scope, so
++    /// no scope in its subtree has usages left and running it again finds
++    /// nothing. `rename` ran it once per enclosing scope: quadratic in the
++    /// nesting depth.
++    collected: bool,
++
++    /// taintflow-rs patch: for each of `usages`, whether an enclosing scope
++    /// has it in its `vars` (`ParentScope::get_var`), see
++    /// [Scope::mark_in_parents].
++    usages_in_parents: Vec<bool>,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -73,6 +84,8 @@
+ 
+         let mut rename_map = FxHashMap::default();
+ 
++        self.scope.mark_in_parents(&mut FxHashMap::default(), true);
++
+         // dbg!(&self.scope);
+ 
+         self.scope.rename(parent, &mut rename_map, true);
+@@ -152,11 +165,21 @@
+     /// }
+     /// console.log(a)
+     /// ```
+-    fn can_access(&self, id: &Id, parent: ParentScope, deny_let_const: bool) -> bool {
+-        if parent.get_var(id).is_some() {
+-            return true;
+-        }
++    fn can_access_here(&self, id: &Id) -> bool {
++        // taintflow-rs patch: [Scope::can_access] without the lookup in the
++        // enclosing scopes (`usages_in_parents`). Upstream went on to search
++        // the whole subtree (with that lookup at every scope of it), which
++        // was cubic in the nesting depth. The search below `self` cannot
++        // succeed when `self.vars` does not have `id`: it looks for a `var`
++        // in a chain of block scopes, and `with_scope` copies the `var`s of
++        // a block scope into its parent, so such a `var` is in `self.vars`.
++        let r = self.vars.contains_key(id);
++        debug_assert_eq!(r, self.can_access_upstream(id, false));
++        r
++    }
+ 
++    /// taintflow-rs patch: upstream's search, without the `parent` lookup.
++    fn can_access_upstream(&self, id: &Id, deny_let_const: bool) -> bool {
+         if let Some(kind) = self.vars.get(id).copied() {
+             if deny_let_const && matches!(kind, VarDeclKind::Let | VarDeclKind::Const) {
+                 return false;
+@@ -166,7 +189,7 @@
+         }
+ 
+         self.children.iter().any(|s| match s.kind {
+-            ScopeKind::Block => s.can_access(id, parent, true),
++            ScopeKind::Block => s.can_access_upstream(id, true),
+             ScopeKind::Fn => false,
+         })
+     }
+@@ -174,14 +197,53 @@
+     fn remove_usage(&mut self, id: &Id) {
+         if let Some(pos) = self.usages.iter().position(|i| *i == *id) {
+             self.usages.remove(pos);
++            self.usages_in_parents.remove(pos);
++        }
++    }
++
++    /// taintflow-rs patch: fills `usages_in_parents` in one walk from the
++    /// root. Looking each usage up in every enclosing scope
++    /// (`ParentScope::get_var`) was quadratic in the nesting depth.
++    /// `in_parents` counts, per id, the enclosing scopes whose `vars` have
++    /// it. A `var` of a block scope is also in its parent's `vars`
++    /// (`with_scope`), which is already counted, so a block scope adds only
++    /// the rest of its `vars`; the root and function scopes add all.
++    fn mark_in_parents(&mut self, in_parents: &mut FxHashMap<Id, u32>, root: bool) {
++        self.usages_in_parents = self.usages.iter().map(|id| in_parents.contains_key(id)).collect();
++        let all = root || self.kind == ScopeKind::Fn;
++        let counted = |kind: &VarDeclKind| all || *kind != VarDeclKind::Var;
++        for (id, kind) in &self.vars {
++            if counted(kind) {
++                *in_parents.entry(id.clone()).or_insert(0) += 1;
++            }
++        }
++        for s in &mut self.children {
++            s.mark_in_parents(in_parents, false);
++        }
++        for (id, kind) in &self.vars {
++            if counted(kind) {
++                if let Some(n) = in_parents.get_mut(id) {
++                    *n -= 1;
++                    if *n == 0 {
++                        in_parents.remove(id);
++                    }
++                }
++            }
+         }
+     }
+ 
+     /// If a used identifier is declared in a child scope using `let` or
+     /// `const`, add it to `rename_map`.
+     fn collect_candidates(&mut self, parent: ParentScope, symbols: &mut Vec<Atom>) {
+-        for id in &self.usages {
+-            if self.can_access(id, parent, false) {
++        if self.collected {
++            return;
++        }
++        self.collected = true;
++
++        for (id, in_parents) in self.usages.iter().zip(&self.usages_in_parents) {
++            // taintflow-rs patch: was `self.can_access(id, parent, false)`.
++            debug_assert_eq!(*in_parents, parent.get_var(id).is_some());
++            if *in_parents || self.can_access_here(id) {
+                 self.children.iter_mut().for_each(|s| {
+                     s.remove_usage(id);
+                 });
+@@ -190,6 +252,7 @@
+             }
+         }
+         self.usages.clear();
++        self.usages_in_parents.clear();
+ 
+         let parent = ParentScope {
+             parent: Some(&parent),

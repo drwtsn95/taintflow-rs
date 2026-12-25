@@ -156,6 +156,11 @@ pub fn transform_on_stack(source: &str, opts: &Options, stack_size: usize, max_n
 /// few thousand levels on Node's default stack).
 pub const MAX_NESTING: u32 = stack::MAX_NESTING;
 
+/// Statements nested deeper than this (each statement, block or function
+/// body inside another one is a level) fail the same way: some SWC passes
+/// take time quadratic in that depth.
+pub const MAX_STATEMENT_NESTING: u32 = stack::MAX_STATEMENT_NESTING;
+
 /// The output limits for a source of `source_len` bytes.
 fn output_limit(opts: &Options, source_len: usize) -> Result<emit::Limit, Error> {
     let body = match opts.max_output_ratio {

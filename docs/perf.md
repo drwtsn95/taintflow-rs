@@ -158,20 +158,61 @@ Costliest shapes (release build, bytes of stack per level of the limit):
 | `a+a+…`, `a.b.c…`, `f()()…`, `!!!…`, `new new …` | 100 000 | ~99 994 | 1 | 159 MiB | 1667 |
 | `((((…))))`, `[[[[…]]]]`, `{a:{a:…}}` | 100 000 | ~25 000 | 4 | 45–76 MiB | 472–797 |
 
-At 100 000 the nullish shapes needed 655 MiB and crashed at the limit on 512 MiB,
-so the limit is **30 000**: 6868 × 30 000 = 197 MiB, 2.6× under 512 MiB. Every
-shape reports `refused=Deep` (no crash) at twice its deepest accepted `n`; none is
-unbounded except the flat `` `${a}b${a}b…` `` (no nesting). Debug builds (tests)
-use a 4 GiB stack: the costliest shape there is 34 KiB per level (async functions),
-1.0 GiB at 30 000. Babel, for comparison, fails (RangeError) at 383–2546 levels on
-the same shapes on Node's default stack (`a+` 511, parentheses 831, `if` 2047).
+At 100 000 the nullish shapes needed 655 MiB and crashed at the limit on 512 MiB.
+The stack would allow 30 000 (6868 × 30 000 = 197 MiB, 2.6× under 512 MiB), the
+limit until v1. It is now **10 000**: 6868 × 10 000 = 66 MiB, 7.8× under 512 MiB,
+because some nestings take quadratic time in SWC's passes (below) and the limit
+bounds that time too. Every shape reports `refused=Deep` (no crash) at twice its
+deepest accepted `n`; none is unbounded except the flat `` `${a}b${a}b…` `` (no
+nesting). Debug builds (tests) use a 4 GiB stack: the costliest shape there is
+34 KiB per level (async functions), 340 MiB at 10 000. Babel, for comparison, fails
+(RangeError) at 383–2546 levels on the same shapes on Node's default stack (`a+`
+511, parentheses 831, `if` 2047), so 10 000 is still well beyond Babel.
 
-Not stack, but time: SWC handles some nestings in superlinear time (pre-existing,
-not changed here): `class extends class extends …` is exponential in the resolver
-(the heritage of a class expression is visited twice per level: 26 levels 4 s),
-nested `for…of` about cubic (1024 levels 90 s), nested `if (a) {…}` blocks about
-n^2.6. Real code does not nest these that deep; a hostile page can make one
-transform slow but not crash it.
+Not stack, but time: SWC handled some nestings in superlinear time.
+`class extends class extends …` was exponential in the resolver (the heritage of a
+class expression was visited twice per level: 24 levels 1.5 s); the vendored
+resolver visits it once (200 levels: 25 ms). Nested statements were cubic or
+quadratic in three passes, all fixed in the vendored crates with byte-identical
+output (`vendor/README.md`): block scoping's conflict analysis
+(`swc_ecma_compat_es2015`, cubic: it searched every subtree once per enclosing
+scope), the resolver's hoisting (each statement list walked all nested blocks
+again) and the parser's `else if` chains (each link appended by walking the chain).
+
+CPU seconds of the CLI (release, best of 2, on a shared machine: noisy by tens of
+percent), before → after, with the old limit of 30 000 so that every size runs.
+`for…of` is `for (const a of b) ` repeated, `{…}` the same with a block body,
+`try` is `try{` … `}catch(e){}`, `switch` is `switch(a){case 1:` … `}`, `let` is
+`{let a=1;` … `}`:
+
+| shape | 1 000 | 5 000 | 10 000 |
+|---|---|---|---|
+| `for…of` | 110 → 0.8 | > 300 → 17 | not run → 76 |
+| `for…of {…}` | > 300 → 0.9 | > 300 → 21 | not run → 170 |
+| `else if` | 0.006 → 0.006 | 0.04 → 0.01 | 0.13 → 0.03 |
+| `{{{…}}}` | 0.02 → 0.006 | 0.43 → 0.02 | 1.9 → 0.03 |
+| `try` | 0.07 → 0.02 | 1.6 → 0.21 | 6.6 → 0.73 |
+| `switch` | 0.02 → 0.01 | 0.50 → 0.06 | 2.2 → 0.21 |
+| `let` blocks | 0.05 → 0.03 | 1.2 → 0.53 | 3.7 → 1.6 |
+| `for (var a in b)` | 0.02 → 0.02 | 0.51 → 0.45 | 2.1 → 1.8 |
+| `if (a)` | 0.007 → 0.006 | 0.02 → 0.02 | 0.03 → 0.03 |
+
+Block scoping's lookup of a usage in all enclosing scopes was quadratic too; it is
+now one hash lookup, from counts kept in one walk from the root (not in the table
+above: 2 490 nested `for (const a of b)` 6–7 s → 2.7–4 s).
+
+What is left is quadratic in upstream data structures that are not cheap to change:
+the renamer gives every scope the ids of its whole subtree (about half of the time
+of nested `for…of`), block scoping copies the `var`s of every block into each
+enclosing scope, and the resolver walks all enclosing scopes per reference. Lowered
+`for…of` produces several temporaries and usages per level, so it stays the slowest
+shape: about 340 CPU s at 9 990 levels. So statements have a separate, lower nesting
+limit, `MAX_STATEMENT_NESTING` = 2 500 (each statement, block or function body inside
+another; Babel's own ceiling is about there, `if` 2047), with the same error. Every
+10 000-level case above is now refused; the deepest accepted `for (const a of b)`
+nesting (2 499) takes 3–4 s, with a block body (2 levels each, 1 249) about 1.3 s.
+Real code does not nest these that deep; a hostile page can make one transform slow
+but not crash it.
 
 Overhead (bench, limit build vs the previous one, six alternating pairs): bundle-5mb 2.23–2.45 s vs 2.26–2.34 s, no
 difference beyond noise (measurements are noisy to a few percent); new-function-10k 493–579 ms vs 544–637 ms (mean 543 → 585 ms,

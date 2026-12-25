@@ -28,6 +28,7 @@ pub(crate) fn parse(
     let lexer = Lexer::new(syntax, EsVersion::latest(), StringInput::from(&**fm), Some(comments));
     let mut parser = Parser::new_from(lexer);
     parser.set_max_nesting(max_nesting);
+    parser.set_max_statement_nesting(crate::stack::MAX_STATEMENT_NESTING);
     let program = match source_type {
         SourceType::Script => parser.parse_script().map(Program::Script),
         SourceType::Module => parser.parse_module().map(Program::Module),

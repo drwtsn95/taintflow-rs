@@ -45,11 +45,20 @@ const STACKS: &[usize] = &[4 << 30, 512 << 20];
 /// on a stack of `STACKS[0]`; a smaller stack gets a proportionally smaller
 /// limit, so no input that the parser accepts can overflow the stack in any
 /// pass. Calibrated with `examples/depth_calibrate.rs` (docs/perf.md): in a
-/// release build the costliest shapes (nested `async function`s and async
-/// generators, lowered to state machines) need ~6.7 KiB per level, 195 MiB
-/// at this limit, under 40 % of 512 MiB. Babel gives up at a few hundred to
-/// a few thousand levels.
-pub(crate) const MAX_NESTING: u32 = 30_000;
+/// release build the costliest shapes (`a ?? a ?? …`, nested `async
+/// function`s) need ~6.7 KiB per level, 66 MiB at this limit, 13 % of
+/// 512 MiB. The stack would allow more, but some nestings take quadratic
+/// time in SWC's passes, which the limit also bounds. Babel gives up at a
+/// few hundred to a few thousand levels (300–2 500).
+pub(crate) const MAX_NESTING: u32 = 10_000;
+
+/// A second, lower limit on the nesting of statements alone (blocks, loops,
+/// `try`, `switch`, function bodies: `Parser::set_max_statement_nesting`).
+/// Not for the stack (statements are within [`MAX_NESTING`]) but for time:
+/// the renamer and block scoping hold the bindings of a whole subtree per
+/// scope, quadratic in this depth (nested `for (const a of b)` at 10 000
+/// levels: over a minute). Babel's own ceiling is about here (`if` 2047).
+pub(crate) const MAX_STATEMENT_NESTING: u32 = 2_500;
 
 /// The nesting limit for a stack of `size` bytes.
 fn max_nesting(size: usize) -> u32 {

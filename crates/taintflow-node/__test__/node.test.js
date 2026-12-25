@@ -122,7 +122,8 @@ test('too deeply nested input is an error, not a crash', () => {
       functions: 'x=' + 'function(){return '.repeat(100000) + '1' + '}'.repeat(100000),
       ternaries: 'x=' + 'a?b:'.repeat(300000) + 'c',
       members: 'x=a' + '.b'.repeat(300000),
-      kept_worker: '('.repeat(4000) + '1' + ')'.repeat(4000),
+      kept_worker: '('.repeat(2400) + '1' + ')'.repeat(2400),
+      just_over: 'x=' + 'a+'.repeat(10000) + '1;',
     };
     const out = {};
     for (const [k, src] of Object.entries(cases)) {
@@ -133,10 +134,11 @@ test('too deeply nested input is an error, not a crash', () => {
   assert.equal(r.signal, null, r.stderr);
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout);
-  for (const k of ['chain_1mb', 'parens', 'brackets', 'functions', 'ternaries', 'members']) {
+  for (const k of ['chain_1mb', 'parens', 'brackets', 'functions', 'ternaries', 'members', 'just_over']) {
     assert.equal(out[k], 'Transform: input nesting too deep', k);
   }
-  // 4000 levels of parentheses (8 KiB: the kept worker) are within the limit.
+  // 2400 parentheses (4 levels each; small input: the kept worker) are within
+  // the limit of 10 000 levels.
   assert.equal(out.kept_worker, 'ok');
 });
 
@@ -169,4 +171,102 @@ test('TLA: this of a suspended call through an intercepted callee', () => {
   const out = transform(src, { sourceType: 'module', filename: 'm.mjs', sourceMap: false });
   assert.equal(run(out.code), original);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// Runs `code` (a script or a module) in a child process with the identity
+// runtime and returns what it prints.
+function runIdentity(code, sourceType) {
+  const cp = require('node:child_process');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const runtime = path.join(__dirname, 'fixtures', 'identity-runtime.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-identity-'));
+  try {
+    const file = path.join(dir, sourceType === 'module' ? 'u.mjs' : 'u.js');
+    fs.writeFileSync(file, code);
+    const load = sourceType === 'module'
+      ? `import(${JSON.stringify(require('node:url').pathToFileURL(file).href)}).catch((e) => console.log('THROW', e.message));`
+      : `require(${JSON.stringify(file)});`;
+    const r = cp.spawnSync(process.execPath, ['-e', `require(${JSON.stringify(runtime)}); ${load}`], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// `(o?.m)()` calls `o.m` with `this` = `o`, as `o.m()` does; the lowered
+// callee must keep it (Babel binds it the same way).
+test('optional member in parentheses as callee keeps this', () => {
+  const body = `
+    var o = { m: function (x) { return this === o && x; }, p: { m: function () { return this === o.p; } } };
+    var a = { b: { c: function () { return this === a.b; } } };
+    var n = null, k = "m", log = [];
+    log.push((o?.m)(1), ((o?.m))(2), (o?.[k])(3), (o.p?.m)(), (a?.b.c)(), (a?.b?.c)(), (o?.p.m)());
+    log.push((o?.m)?.(4), (a?.b)?.c());
+    o.t = function () { return this === o; }; log.push((o?.t)\`x\`);
+    try { (n?.m)(log.push("arg")); } catch (e) { log.push(e.constructor.name); }
+    log.push(typeof (n?.m), (o?.m).call(o, 5));`;
+  const cases = [
+    ['script', body + '\nconsole.log(log.join());'],
+    ['module', body + '\nlog.push((o?.m)(await 6), (o?.m)?.(await 7));\nconsole.log(log.join());'],
+  ];
+  for (const [sourceType, src] of cases) {
+    const original = runIdentity(src, sourceType);
+    assert.ok(original.startsWith('1,2,3,true,true,true,true,4,true,true,arg,TypeError,undefined,5'), original);
+    const out = transform(src, { sourceType, filename: 'u.js', sourceMap: false });
+    assert.ok(!out.code.includes('?.'), out.code);
+    assert.equal(runIdentity(out.code, sourceType), original, sourceType);
+  }
+});
+
+// `delete (o?.p.v)` deletes `o.p.v`, like `delete o?.p.v` (the parentheses
+// keep the reference).
+test('delete of an optional chain in parentheses', () => {
+  const src = `
+    var o = { p: { v: 1, w: 2 }, q: 3 }, n = null, k = "q";
+    console.log([delete (o?.p.v), "v" in o.p, delete ((o?.p.w)), "w" in o.p, delete (o?.[k]), k in o,
+      delete (n?.x), delete (n?.x.y)].join());`;
+  for (const sourceType of ['script', 'module']) {
+    const original = runIdentity(src, sourceType);
+    assert.equal(original, 'true,false,true,false,true,false,true,true\n', sourceType);
+    const out = transform(src, { sourceType, filename: 'u.js', sourceMap: false });
+    assert.ok(!out.code.includes('?.'), out.code);
+    assert.equal(runIdentity(out.code, sourceType), original, sourceType);
+  }
+});
+
+// Lowered class methods become named function expressions; a method named
+// like an outer binding it uses (`k() { return k; }`) must still see the
+// outer binding, not its own function (a known pitfall of class lowering).
+test('class method named like an outer binding it references', () => {
+  const src = `
+    var k = 1, get = 2, set = 3, log = [];
+    class A { k() { return k; } static s() { return k; } }
+    log.push(new A().k() === 1, A.s() === 1);
+    var B = class { k() { return k; } };
+    var C = class C2 { k() { return k; } static k() { return k; } };
+    log.push(new B().k() === 1, new C().k() === 1, C.k() === 1);
+    class D { static k() { return k; } get k() { return k; } set k(v) { log.push(v + k === 2); } }
+    log.push(D.k() === 1, new D().k === 1); new D().k = 1;
+    class E { get g() { return get; } set s(v) { log.push(set === 3); } }
+    log.push(new E().g === 2); new E().s = 0;
+    class F { [k]() { return k; } ["k"]() { return k; } static [get]() { return get; } }
+    log.push(new F()[1]() === 1, new F().k() === 1, F[2]() === 2);
+    function outer(p) { class H { p() { return p; } } return new H().p() === 4; }
+    log.push(outer(4));
+    class I extends A { k() { return k + super.k(); } }
+    log.push(new I().k() === 2);
+    let m = 5; class G { m() { return m; } *g() { yield m; } }
+    log.push(new G().m() === 5, new G().g().next().value === 5);
+    var N = 6; var Q = class N { N() { return N; } }; log.push(new Q().N() === Q, N === 6);
+    console.log(log.join());`;
+  for (const sourceType of ['script', 'module']) {
+    const original = runIdentity(src, sourceType);
+    assert.equal(original, Array(19).fill('true').join() + '\n', sourceType);
+    const out = transform(src, { sourceType, filename: 'u.js', sourceMap: false });
+    assert.ok(out.code.includes('_create_class'), out.code);
+    assert.equal(runIdentity(out.code, sourceType), original, sourceType);
+  }
 });

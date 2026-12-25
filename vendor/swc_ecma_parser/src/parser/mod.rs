@@ -164,7 +164,12 @@ pub struct Parser<I: self::input::Tokens> {
     /// taintflow patch: nesting of the AST being built (see [`Parser::nest`]).
     nesting: u32,
     max_nesting: u32,
-    /// Sticky: set once `nesting` exceeded `max_nesting`.
+    /// taintflow patch: nesting of statements (see
+    /// [`Parser::set_max_statement_nesting`]).
+    stmt_nesting: u32,
+    max_stmt_nesting: u32,
+    /// Sticky: set once `nesting` exceeded `max_nesting`, or `stmt_nesting`
+    /// `max_stmt_nesting`.
     too_deep: bool,
 }
 
@@ -179,6 +184,13 @@ impl<I: Tokens> Parser<I> {
     /// AST, is proportional to this limit. Default: unlimited.
     pub fn set_max_nesting(&mut self, max: u32) {
         self.max_nesting = max;
+    }
+
+    /// taintflow patch: like [`Parser::set_max_nesting`], a second, separate
+    /// limit on the nesting of statements alone (each statement, block and
+    /// function body inside another one is one level). Default: unlimited.
+    pub fn set_max_statement_nesting(&mut self, max: u32) {
+        self.max_stmt_nesting = max;
     }
 
     /// taintflow patch: whether the input exceeded the nesting limit (even if
@@ -208,6 +220,21 @@ impl<I: Tokens> Parser<I> {
             Err(e) => Err(e),
         };
         self.nesting = saved;
+        r
+    }
+
+    /// taintflow patch: runs `f` one level deeper, also as a statement.
+    #[inline(always)]
+    pub(crate) fn nest_stmt<R>(&mut self, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
+        let saved = self.stmt_nesting;
+        self.stmt_nesting += 1;
+        let r = if self.stmt_nesting > self.max_stmt_nesting {
+            self.too_deep = true;
+            Err(Error::new(self.input.cur_span(), SyntaxError::NestingTooDeep))
+        } else {
+            self.nest(f)
+        };
+        self.stmt_nesting = saved;
         r
     }
 
@@ -453,6 +480,8 @@ impl<I: Tokens> Parser<I> {
             allow_super_call: false,
             nesting: 0,
             max_nesting: u32::MAX,
+            stmt_nesting: 0,
+            max_stmt_nesting: u32::MAX,
             too_deep: false,
         };
 

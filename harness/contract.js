@@ -1,7 +1,8 @@
 "use strict";
 // Contract run: contract of the taintflow pass on already-ES5 input:
 // normalize(refTaintOnly(src)) === normalize(rs(src, _lowering: "none")).
-// `--options <json>`: options for both sides (e.g. `{"runtimeName":"__rt"}`).
+// `--options <json>`: options for both sides (e.g. `{"runtimeName":"__rt"}`). With
+// `sourceMarkers`, the lists of markers (start:end) must be equal too.
 const fs = require("node:fs");
 const path = require("node:path");
 const acorn = require("acorn");
@@ -11,6 +12,13 @@ const {normalize, RUNTIME} = require("./lib/normalize.js");
 const {cachedRef} = require("./lib/refcache.js");
 const {rs} = require("./lib/rs.js");
 const {writeReport, firstDiff, sum} = require("./lib/report.js");
+const {markersOf, droppedFunctions} = require("./reference/source-markers.js");
+
+/** Sorted `start:end` of the markers of `code`, without those inside the `dropped` ranges. */
+function markerList(code, dropped) {
+    return markersOf(code).filter((m) => !dropped.some(([s, e]) => s <= m.start && m.end <= e))
+        .map((m) => `${m.id}:${m.start}:${m.end}`).sort();
+}
 
 const FIXTURES = path.join(__dirname, "fixtures", "contract");
 
@@ -50,7 +58,18 @@ function task(meta, {options}) {
         return {...base, status: ref.ok ? "fail" : "both-fail", rsError: `Rust output does not parse: ${e.message}`, refError: ref.error};
     }
     if (!ref.ok) return {...base, status: "better", refError: ref.error};
-    if (nRef === nRs) return {...base, status: "pass"};
+    if (nRef === nRs) {
+        // Source markers are comments, dropped by the normalisation: compared as lists.
+        if (options.sourceMarkers) {
+            const dropped = droppedFunctions(source, sourceType);
+            const [a, b] = [markerList(ref.code, dropped), markerList(r.code, dropped)];
+            if (a.join() !== b.join()) {
+                return {...base, status: "fail", markers: {missing: a.filter((x) => !b.includes(x)).slice(0, 10),
+                    extra: b.filter((x) => !a.includes(x)).slice(0, 10), ref: a.length, rs: b.length}};
+            }
+        }
+        return {...base, status: "pass"};
+    }
     return {...base, status: "fail", diff: firstDiff(nRef, nRs)};
 }
 

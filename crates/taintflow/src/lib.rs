@@ -15,6 +15,7 @@ compile_error!("taintflow requires panic = \"unwind\"");
 
 mod emit;
 mod lower;
+mod markers;
 #[cfg(feature = "json")]
 pub mod options;
 mod parse;
@@ -78,10 +79,32 @@ pub struct Options {
     // Lowering options.
 
     // Pre-pass options.
+    /// Source markers for `Function.prototype.toString`: every function of
+    /// the source gets `/*tf:<scriptId>:<start>:<end>*/` as the first thing
+    /// in its body, `start..end` being the UTF-16 range of the function's
+    /// text in `source` (of the class, for a class constructor; a class
+    /// without a constructor gets the default one written out). `None`: no
+    /// markers, the output carries no comment but the transformation marker.
+    pub source_markers: Option<SourceMarkers>,
 
     // Post-pass options.
 
     // Source options.
+}
+
+/// [`Options::source_markers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SourceMarkers {
+    /// Id of the source text in the markers: 1 to 64 characters of
+    /// `[A-Za-z0-9_-]`, else the transform fails with [`Error::Transform`].
+    pub script_id: String,
+}
+
+impl SourceMarkers {
+    pub fn new(script_id: impl Into<String>) -> Self {
+        SourceMarkers { script_id: script_id.into() }
+    }
 }
 
 impl Options {
@@ -99,6 +122,7 @@ impl Options {
             runtime_name: None,
             // Lowering options.
             // Pre-pass options.
+            source_markers: None,
             // Post-pass options.
             // Source options.
         }
@@ -152,7 +176,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// What this build supports, for clients that negotiate capabilities
 /// (the `serve` handshake of the CLI): source types, `source-map`,
 /// `wrap-try-catch`, `output-limit` (`max_output_bytes`/`_ratio`), then one
-/// entry per option (`runtime-name`: [`Options::runtime_name`]).
+/// entry per option (`runtime-name`: [`Options::runtime_name`],
+/// `source-markers`: [`Options::source_markers`]).
 pub const FEATURES: &[&str] = &[
     "script",
     "module",
@@ -163,6 +188,7 @@ pub const FEATURES: &[&str] = &[
     "runtime-name",
     // Lowering options.
     // Pre-pass options.
+    "source-markers",
     // Post-pass options.
     // Source options.
 ];
@@ -175,6 +201,7 @@ pub fn transform(source: &str, opts: &Options) -> Result<Output, Error> {
     // Checked here: invalid options fail without starting a job.
     output_limit(opts, source.len())?;
     taint_config(opts)?;
+    check_pre_passes(opts)?;
     let reuse = source.len() <= stack::REUSE_MAX;
     // The source file owns its text anyway: one copy, made here.
     let source = source.to_string();
@@ -250,6 +277,14 @@ fn taint_config(opts: &Options) -> Result<taintflow_transform::TaintConfig, Erro
     Ok(config)
 }
 
+/// Checks the options of the pre-passes.
+fn check_pre_passes(opts: &Options) -> Result<(), Error> {
+    if let Some(m) = &opts.source_markers {
+        markers::check_script_id(&m.script_id).map_err(Error::Transform)?;
+    }
+    Ok(())
+}
+
 fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut stack::Reply<Output>) {
     let limit = match output_limit(opts, source.len()) {
         Ok(l) => l,
@@ -259,9 +294,19 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         Ok(c) => c,
         Err(e) => return reply.send(Err(e)),
     };
+    if let Err(e) = check_pre_passes(opts) {
+        return reply.send(Err(e));
+    }
+    // The source file drops a BOM; offsets into the source count it.
+    let bom = source.starts_with('\u{feff}');
     GLOBALS.set(&Globals::new(), || {
         let cm: Lrc<SourceMap> = Default::default();
+        // Before the source's file (see `markers`).
+        let mut markers = opts.source_markers.as_ref().map(|_| markers::Markers::new(&cm, &source));
         let fm = cm.new_source_file(Lrc::new(FileName::Custom(opts.filename.clone())), source);
+        if let Some(m) = &mut markers {
+            m.source_file_added(fm.start_pos);
+        }
         // Comments of the input are only needed to detect the marker.
         let input_comments = SingleThreadedComments::default();
         let mut program = match stage("parse", || parse::parse(&cm, &fm, opts.source_type, &input_comments, max_nesting)) {
@@ -270,9 +315,17 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         };
         let transformed = taintflow_transform::is_transformed(&input_comments, &program);
         let significant = significant_len(&fm, &input_comments);
-        drop(input_comments);
 
         // Pre-passes (on the source as parsed).
+        // Source markers: skipped when already transformed (the markers
+        // the program carries are kept instead).
+        if let (Some(m), Some(opt)) = (&mut markers, &opts.source_markers) {
+            stage("markers", || match transformed {
+                false => markers::pre_pass(m, &fm, &mut program, &opt.script_id, bom),
+                true => markers::kept(m, &input_comments, &fm),
+            });
+        }
+        drop(input_comments);
 
         // Comments created by the passes (`/*#__PURE__*/`, the marker added by
         // `taint_pass`) are not printed: the output carries no comment but the
@@ -299,7 +352,13 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
             stage("taint", || program.mutate(taintflow_transform::taint_pass(&comments, unresolved_mark, &taint)));
         }
         stage("fixer", || program.mutate(fixer(None)));
-        reply.send(emit::emit(&cm, &mut program, opts, limit));
+        if let Some(m) = &mut markers {
+            stage("markers_place", || m.place(&mut program));
+            if let Err(e) = m.check() {
+                return reply.send(Err(Error::Transform(e)));
+            }
+        }
+        reply.send(emit::emit(&cm, &mut program, opts, limit, markers.as_ref()));
         // The caller has its result: the AST is freed after that.
         stage("drop", || drop(program));
     })

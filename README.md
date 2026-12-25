@@ -165,7 +165,36 @@ Instrumentation (the taint pass):
 
 Lowering: none yet.
 
-Pre-passes: none yet.
+Pre-passes (on the program as parsed, before anything changes it):
+
+| key | `Options` field | type | default | feature |
+|---|---|---|---|---|
+| `sourceMarkers` | `source_markers` | `{scriptId: string}` | absent | `source-markers` |
+
+- `sourceMarkers`: source markers for `Function.prototype.toString`, so that a runtime can
+  give back the original text of an instrumented function. Every function of the source
+  (declarations, expressions, arrows, methods, getters, setters, class constructors) gets
+  the comment `/*tf:<scriptId>:<start>:<end>*/` as the first thing in its body: before the
+  first directive or statement (also before what lowering puts there: the class-call check,
+  parameter defaults, field initializers, temporaries), the inner comment of an empty body,
+  and for an arrow with an expression body before the returned expression (`let b = () => a`
+  → `var b=function b(){return /*tf:ID:8:15*/a;};`). Async and generator functions carry it
+  in the function that keeps their name, not in the generator inside. `<start>:<end>` is the
+  range of the function's text in the source, in UTF-16 code units of the string the
+  transform receives (a leading BOM counts as one, astral characters as two):
+  `source.slice(start, end)` is what `toString` of the original function returns. For a
+  class constructor it is the range of the class; for a static method the text after
+  `static`. A class without a constructor first gets the default one written out,
+  `constructor() { void 0 }` or, in a derived class,
+  `constructor(...args) { super(...args) }`, so that the lowered class function carries the
+  class's marker. Helpers inserted by
+  lowering get none, nor do functions the output does not contain (an unused function in a
+  comma sequence, a class method replaced by a later one of the same name). `scriptId`: 1 to
+  64 characters of `[A-Za-z0-9_-]` (no `:` or `*/`), else a `Transform` error. A program
+  that already carries the transformation marker gets no new markers; the markers it carries
+  are kept. Without the option the output is that of v1 (no comment but the transformation
+  marker). The source map maps the same code to the same places as without the option
+  (columns after a marker shift by its length).
 
 Post-passes: none yet.
 
@@ -358,6 +387,7 @@ which implements each option the same way (`harness/reference/README.md`), e.g.
 | `node behaviour.js` | in headless Chrome, console output equal for original / Babel / Rust; taint reports equal for Babel and Rust |
 | `node behaviour.js --corpus [--sample n] [--jobs n] [--settle ms] [--runs n]` | differential run over the real-site bundles Babel instruments: uncaught errors (by class) and taint reports of Babel's and Rust's output, each run twice; only differences stable across both runs count |
 | `node sourcemap.js` | mapped original lines of intercept calls agree with Babel's maps |
+| `node markers.js [--options json]` | with `sourceMarkers`, in Node `vm` contexts: every function reachable from the globals of a classic script has, in Rust's output, a first marker whose range of the source is the original function's `toString()` (also `fixtures/markers`, without a corpus) |
 | `npm run corpus` | all of the above |
 | `node bench.js [--impl rs\|babel\|both] [--sets sites,bundle,newfn]` | speed; `--compare a.json b.json [babel.json]` checks byte-identical output |
 | `REF_ADDON=dir node fuzz-nesting.js [--count n] [--seed n]` (or `CLI=bin REF_CLI=bin`) | differential: random nested programs with patterns, `var`s and `using`, byte-identical output to a reference build (no corpus needed) |
@@ -389,13 +419,19 @@ Details and numbers: [docs/perf.md](docs/perf.md).
 - `import()` is not intercepted (Babel emits invalid code for it).
 - Top-level await: nodes whose operands contain `await` are not intercepted
   (the receiver of a method call is preserved).
-- Only the marker comment survives; other comments are dropped.
+- Only the marker comment (and, with `sourceMarkers`, the source markers) survives; other
+  comments are dropped.
 - Names of temporaries and the placement of their `var`s differ.
 - Regex `v` flag is kept verbatim; regexes with `s`, `u` or `y` become `new RegExp(...)`.
 - User top-level names are never renamed; generated helpers get fresh names instead.
 - A marker after a directive prologue counts as "already transformed".
 - `(o?.m)(f())` is lowered to `(… : o.m.bind(o))(f())`, as Babel does: if `o.m` is
   not a function, the `TypeError` (reading `bind`) comes before `f()` is evaluated.
+- Source markers: for `class K { constructor(){} }` the marker goes inside the lowered
+  constructor (`function K(){/*tf:…*/…}`), so that `toString` of `K` finds it; the Babel
+  pipeline the option comes from leaves it after the function. The range of a static
+  method starts after `static` (the text `toString` returns). Markers in async and
+  generator functions go into the outer function, not into the generator body inside it.
 
 ## Vendored swc patches
 

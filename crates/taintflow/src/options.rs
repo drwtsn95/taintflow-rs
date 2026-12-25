@@ -19,7 +19,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::{Error, Lowering, Options, SourceType};
+use crate::{Error, Lowering, Options, SourceMarkers, SourceType};
 
 /// Fields of the job read by [`job`]: key and announcing feature (`None`:
 /// always accepted).
@@ -43,6 +43,7 @@ pub const OPTION_KEYS: &[(&str, Option<&str>)] = &[
     ("runtimeName", Some("runtime-name")),
     // Lowering options.
     // Pre-pass options.
+    ("sourceMarkers", Some("source-markers")),
     // Post-pass options.
     // Source options.
 ];
@@ -86,6 +87,13 @@ pub fn apply(opts: &mut Options, d: &Decoder) -> Result<(), Error> {
     // Lowering options.
 
     // Pre-pass options.
+    if let Some(m) = d.object("sourceMarkers")? {
+        let script_id = match m.value("scriptId")? {
+            Some(Raw::String(s)) => s,
+            v => return Err(m.type_error("scriptId", "a string", v.as_ref())),
+        };
+        opts.source_markers = Some(SourceMarkers::new(script_id));
+    }
 
     // Post-pass options.
 

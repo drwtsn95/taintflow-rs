@@ -1,7 +1,9 @@
 "use strict";
 // Robustness run: wherever the Babel reference instruments a unit, Rust must too: no throw,
 // the output parses (acorn latest, same sourceType) and holds no post-ES5 syntax
-// but the interception arrows. `--options <json>`: options for both sides.
+// but the interception arrows. `--options <json>`: options for both sides. With
+// `sourceMarkers`: markers well-formed, within the source, one per function of the source
+// (that the output contains).
 const acorn = require("acorn");
 const {serve, runPool, cliArgs, selectUnits, isMainThread} = require("./lib/pool.js");
 const {listUnits, loadUnit} = require("./lib/units.js");
@@ -11,6 +13,7 @@ const {es5Check} = require("./lib/es5check.js");
 const {RUNTIME} = require("./lib/normalize.js");
 const {moduleApi, lowerNamespaceExports} = require("./lib/modapi.js");
 const {writeReport, sum} = require("./lib/report.js");
+const {markersOf, markerLikeComments, expectedMarkers, droppedFunctions} = require("./reference/source-markers.js");
 
 const MARKER = "/* taintflow:transformed */";
 
@@ -22,7 +25,41 @@ function snippet(code, pos, r = 120) {
     return code.slice(Math.max(0, pos - r), pos + r);
 }
 
-function checkRs(r, sourceType, source, runtime) {
+/**
+ * Source markers of Rust's output: well-formed (`/*tf:<scriptId>:<start>:<end>*\/`, within the
+ * source) and exactly the ones the source must get (each once).
+ */
+function checkMarkers(code, source, sourceType, scriptId) {
+    const all = markerLikeComments(code);
+    const ms = markersOf(code);
+    if (all.length !== ms.length) return {error: "ill-formed marker", samples: all.filter((c) => !/^\/\*tf:[^:*]*:\d+:\d+\*\/$/.test(c)).slice(0, 5)};
+    const bad = ms.filter((m) => m.id !== scriptId || m.start > m.end || m.end > source.length);
+    if (bad.length) return {error: "marker with another id or out of bounds", samples: bad.slice(0, 5)};
+    let want;
+    try {
+        // Functions the output does not contain cannot have one.
+        const dropped = droppedFunctions(source, sourceType);
+        want = expectedMarkers(source, {sourceType, scriptId}).filter((k) => {
+            const [s, e] = k.split(":").map(Number);
+            return !dropped.some(([a, b]) => a <= s && e <= b);
+        });
+    } catch (e) {
+        return {info: `markers not compared: ${e.message.slice(0, 200)}`};
+    }
+    const got = ms.map((m) => `${m.start}:${m.end}`).sort();
+    if (want.join() !== got.join()) {
+        const count = (xs) => xs.reduce((m, x) => m.set(x, (m.get(x) || 0) + 1), new Map());
+        const [w, g] = [count(want), count(got)];
+        const missing = [...w].filter(([k, n]) => (g.get(k) || 0) < n).map(([k]) => k);
+        const extra = [...g].filter(([k, n]) => (w.get(k) || 0) < n).map(([k]) => k);
+        const text = (k) => { const [s, e] = k.split(":").map(Number); return source.slice(s, Math.min(e, s + 80)); };
+        return {error: "markers differ from the source's functions", want: want.length, got: got.length,
+            missing: missing.slice(0, 5).map((k) => [k, text(k)]), extra: extra.slice(0, 5).map((k) => [k, text(k)])};
+    }
+    return {};
+}
+
+function checkRs(r, sourceType, source, runtime, options = {}) {
     if (!r.ok) return {error: `${r.errorCode}: ${r.error}`};
     if (!r.code.replace(/^#!.*\n/, "").startsWith(MARKER)) return {error: "no marker at the start"};
     let ast;
@@ -47,6 +84,10 @@ function checkRs(r, sourceType, source, runtime) {
                 extra: got.filter((x) => !want.includes(x)).slice(0, 10)};
         }
     }
+    if (options.sourceMarkers) {
+        const m = checkMarkers(r.code, source, sourceType, options.sourceMarkers.scriptId);
+        if (m.error) return m;
+    }
     const c = es5Check(ast, runtime);
     if (Object.keys(c.forbidden).length) {
         return {error: "post-ES5 syntax", forbidden: c.forbidden, samples: c.samples.map((s) => ({...s, code: snippet(r.code, s.start)})), info: c.info};
@@ -68,7 +109,7 @@ function task(meta, {options}) {
         }
     }
     const r = rs(source, {...options, sourceType, filename: id, sourceMap: true});
-    const c = checkRs(r, sourceType, source, runtime);
+    const c = checkRs(r, sourceType, source, runtime, options);
     const base = {id, sourceType, size: source.length, refMs: ref.ms, rsMs: r.ms};
     // Post-ES5 syntax Rust leaves that Babel does not (information only).
     const extraInfo = c.info ? Object.fromEntries(Object.entries(c.info).filter(([k, v]) => v > ((refInfo || {})[k] || 0))) : undefined;

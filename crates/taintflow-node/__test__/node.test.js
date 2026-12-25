@@ -114,6 +114,56 @@ test('runtimeName', () => {
   }
 });
 
+test('sourceMarkers', () => {
+  const src = "var s = '😀'; function f(a) { return a }\nvar g = (x) => x * 2; class C { m() {} }";
+  const r = transform(src, { ...opts, sourceMarkers: { scriptId: 'ID' }, sourceMap: false });
+  const ms = [...r.code.matchAll(/\/\*tf:ID:(\d+):(\d+)\*\//g)].map((m) => src.slice(+m[1], +m[2])).sort();
+  assert.deepEqual(ms, ['(x) => x * 2', 'class C { m() {} }', 'function f(a) { return a }', 'm() {}']);
+  // Absent, undefined and null: no markers, the v1 output.
+  const v1 = transform(src, opts).code;
+  assert.ok(!v1.includes('/*tf:'));
+  assert.equal(transform(src, { ...opts, sourceMarkers: undefined }).code, v1);
+  assert.equal(transform(src, { ...opts, sourceMarkers: null }).code, v1);
+  for (const [o, msg] of [
+    [{ scriptId: 'a:b' }, 'invalid sourceMarkers.scriptId "a:b": must be 1 to 64 of A-Z, a-z, 0-9, \'_\', \'-\''],
+    [{}, 'options.sourceMarkers.scriptId must be a string, got nothing'],
+    [{ scriptId: 7 }, 'options.sourceMarkers.scriptId must be a string, got a number'],
+    ['ID', 'options.sourceMarkers must be an object, got "ID"'],
+  ]) {
+    assert.throws(() => transform('a.b', { ...opts, sourceMarkers: o }), (e) => {
+      assert.equal(e.code, 'Transform');
+      assert.equal(e.message, msg);
+      return true;
+    });
+  }
+});
+
+test('sourceMarkers: toString of the original function through the marker', () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = "var t = '𝒳'; function f() { return '😀' } var g = async (x) => { await x }; var h = (y) => ({ y });\n" +
+    'class A { constructor(v) { this.v = v } static s() {} get p() { return 1 } } class B extends A {} class E { constructor() {} }\n' +
+    'var o = { m() {}, *gen() {}, set q(v) {} }; function d(a = () => 1, { b } = {}) { return a }';
+  const { code } = transform(src, { ...opts, sourceMarkers: { scriptId: 'ID' }, sourceMap: false });
+  const orig = vm.createContext({});
+  vm.runInContext(src + ';this.A=A;this.B=B;this.E=E', orig);
+  const inst = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'fixtures', 'identity-runtime.js'), 'utf8'), inst);
+  vm.runInContext(code + ';this.A=A;this.B=B;this.E=E', inst);
+  const get = (ctx, p) => vm.runInContext(p, ctx);
+  const paths = ['f', 'g', 'h', 'A', 'B', 'E', 'A.s', 'Object.getOwnPropertyDescriptor(A.prototype, "p").get',
+    'o.m', 'o.gen', 'Object.getOwnPropertyDescriptor(o, "q").set', 'd'];
+  for (const p of paths) {
+    const m = /\/\*tf:ID:(\d+):(\d+)\*\//.exec(Function.prototype.toString.call(get(inst, p)));
+    assert.ok(m, `${p}: no marker`);
+    assert.equal(src.slice(+m[1], +m[2]), Function.prototype.toString.call(get(orig, p)), p);
+  }
+  // Behaviour is unchanged.
+  assert.equal(get(inst, 'new B(3).v'), 3);
+  assert.equal(get(inst, 'f()'), '😀');
+});
+
 test('values that are not JSON are described like the others', () => {
   for (const [o, msg] of [
     [{ runtimeName: () => 1 }, 'options.runtimeName must be a string, got a function'],

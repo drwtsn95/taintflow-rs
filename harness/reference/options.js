@@ -8,6 +8,7 @@
 // ignored them.
 const path = require("node:path");
 const babel = require("@babel/core");
+const {sourceMarkersPlugin} = require("./source-markers.js");
 
 const PLUGIN_DIR = path.dirname(require.resolve("@taintflow/babel-plugin-transform/package.json"));
 const DEFAULT_RUNTIME = "taintflow";
@@ -20,6 +21,7 @@ const IMPLEMENTED = new Set([
     "runtimeName",
     // Lowering options.
     // Pre-pass options.
+    "sourceMarkers",
     // Post-pass options.
     // Source options.
 ]);
@@ -47,10 +49,15 @@ function pipelineFor(options) {
         throw new Error(`reference: invalid runtimeName ${JSON.stringify(runtimeName)}`);
     }
     // Lowering options.
-    // Pre-pass options.
+    // Pre-pass options (plugins that run before everything else, on the original program).
+    const pre = [];
+    if (o.sourceMarkers !== undefined) {
+        if (o.sourceMarkers === null || typeof o.sourceMarkers !== "object") throw new Error("reference: sourceMarkers must be an object");
+        pre.push(sourceMarkersPlugin(o.sourceMarkers.scriptId));
+    }
     // Post-pass options.
     // Source options.
-    return {taintflow: taintflowPlugin(runtimeName)};
+    return {pre, taintflow: taintflowPlugin(runtimeName)};
 }
 
 // ---- runtimeName ----

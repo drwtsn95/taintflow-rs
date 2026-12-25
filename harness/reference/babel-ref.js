@@ -18,6 +18,7 @@ function refTransform(source, {sourceType, filename, options}) {
         minified: true,
         babelrc: false,
         configFile: false,
+        plugins: p.pre,
         presets: [[require.resolve("@babel/preset-env"), {modules: false}]],
         cwd: __dirname,
         code: false,
@@ -42,7 +43,7 @@ function refTransform(source, {sourceType, filename, options}) {
 function refTaintOnly(source, {sourceType, options}) {
     const p = pipelineFor(options);
     const result = babel.transformSync(source, {
-        plugins: [assignmentsPlugin, p.taintflow],
+        plugins: [...p.pre, assignmentsPlugin, p.taintflow],
         sourceType,
         compact: true,
         minified: true,

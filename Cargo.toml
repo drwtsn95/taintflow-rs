@@ -10,6 +10,7 @@ version = "0.1.0"
 [workspace.dependencies]
 swc_core = { version = "=86.0.2", features = ["ecma_parser", "ecma_ast", "ecma_visit", "ecma_codegen", "ecma_transforms", "ecma_transforms_compat", "ecma_utils", "common"] }
 swc_ecma_preset_env = "=69.0.4"
+swc_ecma_compat_es2015 = "=58.0.1"
 
 [profile.release]
 # One codegen unit and fat LTO: SWC is many crates of generic visitors that
@@ -21,16 +22,18 @@ codegen-units = 1
 # swc_ecma_transforms_base 52.0.4 (the version swc_core =86.0.2 pins) with a
 # patch: the renamer's normal-mode clash test (`Scope::can_rename_normal`) is
 # indexed instead of quadratic — same result, ~half of the time on big
-# minified bundles (docs/perf.md) — and the resolver no longer revisits nested
-# class heritages and blocks. Must be re-applied when swc_core is updated.
+# minified bundles (docs/perf.md) — and its scopes no longer copy the ids of
+# their whole subtree; the resolver no longer revisits nested class heritages
+# and blocks. Must be re-applied when swc_core is updated.
 [patch.crates-io]
 swc_ecma_transforms_base = { path = "vendor/swc_ecma_transforms_base" }
 # swc_ecma_parser 48.1.1 with a nesting limit (`Parser::set_max_nesting`), so
 # that deeply nested input fails with an error instead of overflowing the
-# stack (vendor/README.md).
+# stack, and limits on statement nesting (vendor/README.md).
 swc_ecma_parser = { path = "vendor/swc_ecma_parser" }
 # swc_ecma_compat_es2015 58.0.1: block scoping's conflict analysis no longer
-# cubic in the nesting depth (vendor/README.md).
+# superlinear in the nesting depth, and a work budget for what is left of it
+# and for destructuring (vendor/README.md).
 swc_ecma_compat_es2015 = { path = "vendor/swc_ecma_compat_es2015" }
 # swc_ecma_compat_es2022 56.0.3: `(a?.b)()` keeps `this` = `a`, as in Babel
 # (vendor/README.md).

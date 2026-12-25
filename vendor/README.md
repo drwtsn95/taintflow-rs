@@ -7,18 +7,35 @@ The vendored swc crates are Apache-2.0 by their authors (the swc project) and ar
 Upstream: crates.io `swc_ecma_transforms_base` **52.0.4**, the exact version that
 `swc_core = "=86.0.2"` depends on. It is wired in with `[patch.crates-io]` in the
 root `Cargo.toml`. The crate is unchanged apart from
-`swc_ecma_transforms_base.patch` (two files under `src/rename/analyzer/`, and
-`src/resolver/mod.rs`).
+`swc_ecma_transforms_base.patch` (`src/rename/mod.rs`, two files under
+`src/rename/analyzer/`, and `src/resolver/mod.rs`).
 
-What the patch does, part 1 (renamer): in the renamer's normal (non-mangle) mode,
-`Scope::can_rename` scans every binding already given the candidate name
-anywhere in the program. That is quadratic in minified code, where thousands
-of parameters are called `e`/`t`/`n`. On `perf/bundle-5mb` it took 48 % of
-the time. `Scope::can_rename_normal` gives the same answer from a per-scope
-index of the already-assigned ids in `data.all`. The index is built lazily,
-once a name has more than 32 holders. A `debug_assert` checks every answer
-against the original scan, and debug test builds run it. `ReverseMap::flat_len`
-supports it. Mangle mode is untouched. See `docs/perf.md`.
+What the patch does, part 1 (renamer): two quadratic costs, same result.
+
+- In the renamer's normal (non-mangle) mode, `Scope::can_rename` scans every
+  binding already given the candidate name anywhere in the program. That is
+  quadratic in minified code, where thousands of parameters are called
+  `e`/`t`/`n`. On `perf/bundle-5mb` it took 48 % of the time.
+  `Scope::can_rename_normal` gives the same answer from an index of the
+  positions (below) where the ids already given each name are used: a range
+  query. A `debug_assert` checks every answer against the original scan, and
+  debug test builds run it. Mangle mode keeps the scan.
+- Upstream's `Scope::prepare_renaming` copied the ids used by every child
+  scope into its parent (`data.all`, "used by this scope or children"), and
+  the analyzer added a fake usage of each `var` declared in a block to every
+  enclosing block up to the function (and appended the list of those `var`s
+  once per enclosing block). Every scope held its whole subtree: quadratic in
+  the nesting depth (2 400 nested `for (const a of b)`: 70 % of 3.5 s). Now
+  `data.all` holds only the scope's own ids, the scopes are numbered in
+  pre-order (`Scope::pre`/`end`), and `Uses` maps each id to the positions of
+  the scopes that use it, so "this scope or a child uses `x`" is a binary
+  search. Only that union over a subtree was
+  ever read, so the fake usage is added once, to the declaring block, and a
+  block inside a block takes over its parent's list of `var`s (same list,
+  same order). Debug builds check the range query against a walk of small
+  subtrees.
+
+See `docs/perf.md`.
 
 Part 2 (resolver): `Resolver::visit_mut_class_expr` resolves the super class in
 the enclosing scope and then calls `visit_mut_class` in the class's own scope,
@@ -53,8 +70,9 @@ patch on every unit of the benchmark corpus.
    version in `Cargo.lock`. If you temporarily remove `[patch.crates-io]`
    first, the lockfile shows the registry version.
 2. If that version already contains equivalent fixes (look for
-   `can_rename` in `src/rename/analyzer/scope.rs`, and `visit_mut_class_expr`
-   and the `Hoister` in `src/resolver/mod.rs`), delete this directory and the
+   `can_rename` and `prepare_renaming` in `src/rename/analyzer/scope.rs`, and
+   `visit_mut_class_expr` and the `Hoister` in `src/resolver/mod.rs`), delete
+   this directory and the
    `[patch.crates-io]` entry. If only some are fixed, drop those parts of the
    patch.
 3. Otherwise copy the new version's crate from `~/.cargo/registry/src/*/` to
@@ -73,7 +91,7 @@ patch on every unit of the benchmark corpus.
 
 Upstream: crates.io `swc_ecma_parser` **48.1.1** (the version `swc_core = "=86.0.2"`
 depends on), wired in with `[patch.crates-io]` in the root `Cargo.toml`. The crate
-is unchanged apart from `swc_ecma_parser.patch` (`src/error.rs`, `src/parser/{mod,expr,stmt,pat}.rs`).
+is unchanged apart from `swc_ecma_parser.patch` (`src/error.rs`, `src/parser/{mod,expr,stmt,pat,class_and_fn}.rs`).
 
 Besides the nesting limit below, `parse_if_stmt` links an `else if` chain once
 at its end instead of walking the chain to append each link (upstream
@@ -102,6 +120,18 @@ statement, block and function body inside another). taintflow sets it to 2 500
 (`MAX_STATEMENT_NESTING`): not for the stack but for time, see
 `swc_ecma_compat_es2015` below.
 
+`Parser::set_max_generator_statement_nesting(n)` is a third one, on the same
+statement levels counted only within the body of a generator or async function
+or async arrow (`parse_fn_body`): every function body counts from 0, and a
+plain one not at all.
+taintflow sets it to 800 (`MAX_GENERATOR_STATEMENT_NESTING`), with ES5 lowering
+only: generator lowering (`swc_ecma_compat_es2015::generator`, also used for
+async functions) calls `contains_yield` on every statement it compiles, which
+walks the statement down to the first `yield`: quadratic in the depth, and the
+costliest pass per level (an async generator with 1 200 nested
+`for await (const [a] of b)`: over 10 s). Babel's regenerator overflows the
+stack at 900–1 200 such levels (docs/perf.md).
+
 So the depth of the AST, and with it the recursion depth of every later pass, is at
 most a constant times the limit. The default is unlimited (other users of the crate
 inside swc are unaffected). taintflow sets it from the stack size
@@ -126,11 +156,12 @@ nested nodes: they need a `deepen()` per step), regenerate the patch with
 Upstream: crates.io `swc_ecma_compat_es2015` **58.0.1** (the version
 `Cargo.lock` has for `swc_ecma_preset_env` with `swc_core = "=86.0.2"`), wired in with
 `[patch.crates-io]` in the root `Cargo.toml`. The crate is unchanged apart from
-`swc_ecma_compat_es2015.patch` (`src/block_scoping/vars.rs`).
+`swc_ecma_compat_es2015.patch` (`src/block_scoping/vars.rs`, `src/destructuring.rs`,
+`src/lib.rs` and a new `src/work_budget.rs`).
 
 What the patch does: the conflict analysis of block scoping (`let`/`const` to
 `var`) was cubic in the nesting depth: nested `for (const a of b)` took 98 s at
-1 000 levels. Three changes, same result:
+1 000 levels. Four changes, same result:
 
 - `Scope::collect_candidates` runs once per scope; `Scope::rename` used to run
   it on the whole subtree once per enclosing scope, finding nothing after the
@@ -146,17 +177,41 @@ What the patch does: the conflict analysis of block scoping (`let`/`const` to
   from the root, counting per id the enclosing scopes that have it (a block's
   `var`s are already counted in its parent). A `debug_assert` checks every
   answer against `get_var`.
+- `Scope::rename_decls` walked the whole subtree of every scope that found a
+  conflicting name, looking for `vars` with that name (and `symbols.contains`
+  is a linear scan): quadratic when each level has a binding of its own
+  (2 400 nested `for (const xi of ai)`: 91 % of 35 s). `DeclIndex` lists the
+  `vars` of every scope by name, in the order of that walk (pre-order position
+  of the scope, position in its `vars`), only for names that can conflict (of
+  a usage that no enclosing scope declares); `rename_decls` takes the range of
+  its subtree out of the list of each name. Every entry it finds is renamed
+  then or already was, so each is found once. A `debug_assert` checks the ids
+  and their order against the upstream walk.
 
-What stays quadratic in the nesting depth (upstream data structures, not cheap
-to change): every scope here holds the `var`s of all its block descendants. The
-renamer holds the ids of a subtree per scope, and the resolver walks the
-enclosing scopes for every reference. The statement nesting limit bounds them
-(`docs/perf.md`).
+What stays quadratic in the nesting depth (upstream data structures and
+algorithms, not cheap to change while keeping the output): every scope here
+holds the `var`s of all its block descendants (2 500 nested blocks of 40 `var`s
+each: over 10 s), and destructuring's fast path (`DestructuringVisitor`) walks
+every statement that holds a pattern once per enclosing statement list, top
+down and again in `AssignFolder` (2 500 nested `for…of` with `[a] = b` at the
+bottom: 6 s). Both now spend from a work budget, `work_budget` (new module):
+16 units per `var` copied into the enclosing scope (`with_scope`) and a unit
+per node the visitor walks (spent in `should_handle`). Once it is spent, the
+copies stop and the visitor finds nothing, so the passes end quickly with wrong
+output, and `work_budget::exceeded()` tells the caller to discard it. The
+default budget is unlimited (other users of the crate are unaffected);
+taintflow sets one per transform (`stack::lowering_work`, docs/perf.md) and
+refuses the input as nested too deep. Debug assertions that compare with the
+upstream searches are off once the budget ran out. The resolver also walks
+the enclosing scopes for every reference; the statement nesting limit bounds
+it. Generator lowering (`generator.rs`, unpatched) is quadratic too, with a
+larger constant; the generator statement nesting limit bounds it.
 
 ### Re-applying on an swc upgrade
 
 As for `swc_ecma_transforms_base` above: if the new version still has the
-subtree search in `can_access`, copy it from `~/.cargo/registry/src/*/` to
+subtree search in `can_access` (or the subtree walk in `rename_decls`, or the
+`var` copies in `with_scope` and the fast path of destructuring), copy it from `~/.cargo/registry/src/*/` to
 `vendor/swc_ecma_compat_es2015`, drop `.cargo-ok`, `.cargo_vcs_info.json` and
 `Cargo.lock`, `cd vendor/swc_ecma_compat_es2015 && patch -p1 <
 ../swc_ecma_compat_es2015.patch`, regenerate the patch with `diff -ruN a/src b/src`,

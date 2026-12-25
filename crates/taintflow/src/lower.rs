@@ -103,6 +103,7 @@ use swc_core::ecma::ast::Regex;
 use swc_core::ecma::transforms::compat::es2015::typeof_symbol;
 use swc_core::ecma::transforms::proposal::explicit_resource_management::explicit_resource_management;
 use crate::timing::stage;
+use swc_ecma_compat_es2015::work_budget;
 use swc_ecma_preset_env::{transform_from_env, Config, EnvConfig, Feature, FeatureOrModule, Targets, Versions};
 
 /// Lowers `program` to ES5 with helpers inlined, then resolves name clashes
@@ -113,7 +114,8 @@ pub(crate) fn lower(
     unresolved_mark: Mark,
     top_level_mark: Mark,
     comments: &SingleThreadedComments,
-) {
+    source_len: usize,
+) -> Result<(), TooMuchWork> {
     let exclude = [
         Feature::TypeOfSymbol,
         Feature::BugfixAsyncArrowsInClass,
@@ -135,6 +137,8 @@ pub(crate) fn lower(
     // regexp passes and put them back afterwards.
     let mut shield = VShield { hidden: vec![], restore: false };
     stage("vshield", || program.visit_mut_with(&mut shield));
+    let budget = crate::stack::lowering_work(source_len);
+    work_budget::set(budget);
     HELPERS.set(&Helpers::new(false), || {
         stage("explicit_resource_management", || program.mutate(explicit_resource_management()));
         stage("preset_env", || {
@@ -153,6 +157,11 @@ pub(crate) fn lower(
         }
         stage("inject_helpers", || program.mutate(inject_helpers(unresolved_mark)));
     });
+    let exceeded = work_budget::exceeded();
+    work_budget::set(u64::MAX);
+    if exceeded {
+        return Err(TooMuchWork);
+    }
     stage("keyword_idents", || program.visit_mut_with(&mut KeywordIdents));
     let top_level_ctxt = SyntaxContext::empty().apply_mark(top_level_mark);
     let mut names = UserTopLevelNames { ctxt: top_level_ctxt, names: HashSet::default() };
@@ -168,7 +177,12 @@ pub(crate) fn lower(
             offered: Default::default(),
         },
     )));
+    Ok(())
 }
+
+/// The quadratic parts of block scoping and destructuring ran out of
+/// [`crate::stack::lowering_work`]: the program is discarded.
+pub(crate) struct TooMuchWork;
 
 /// Hygiene in which the user's top-level bindings always keep their names.
 ///

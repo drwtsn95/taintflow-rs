@@ -212,9 +212,90 @@ another; Babel's own ceiling is about there, `if` 2047), with the same error. Ev
 10 000-level case above is now refused; the deepest accepted `for (const a of b)`
 nesting (2 499) takes 3–4 s, with a block body (2 levels each, 1 249) about 1.3 s.
 Real code does not nest these that deep; a hostile page can make one transform slow
-but not crash it.
+but not crash it. (Since then: next section.)
 
 Overhead (bench, limit build vs the previous one, six alternating pairs): bundle-5mb 2.23–2.45 s vs 2.26–2.34 s, no
 difference beyond noise (measurements are noisy to a few percent); new-function-10k 493–579 ms vs 544–637 ms (mean 543 → 585 ms,
 about +4 µs per call, which includes the new argument checks in `index.js`; one pair
 was faster after). Output is byte-identical on both sets.
+
+## Nested statements with their own bindings
+
+The table and the deepest-accepted figure above used the same binding names at every
+level (`for (const a of b)`). With a binding of its own per level
+(`for (const x0 of a0) for (const x1 of a1) …`) two more passes were quadratic, both
+fixed in the vendored crates with byte-identical output (`vendor/README.md`):
+
+- block scoping's renaming (`rename_decls`) walked the whole subtree of every scope
+  that found a possibly conflicting name: 91 % of 35 s at 2 400 levels;
+- the renamer gave every scope the ids of its whole subtree (`data.all`), and every
+  block the `var`s of its nested blocks (most of the rest; 70 % of nested `for…of`
+  with the same names).
+
+Two quadratic parts are left in `swc_ecma_compat_es2015`, not cheap to change while
+keeping the output: block scoping copies the `var`s of every block into each
+enclosing scope (2 500 nested blocks of 40 `var`s each: 13–30 s; 2 500 nested
+`for (using x of a)`: 6 s), and destructuring's fast path walks every statement that
+holds a pattern once per enclosing statement list (2 500 nested `for…of` with
+`[a] = b` at the bottom: 6 s). Both spend from a work budget (`work_budget` in the
+vendored crate: 16 units per `var` copied, one per node walked), and the input is
+refused as nested too deep once it is spent. The budget is 210 M units plus 50 per
+byte of source (`stack::lowering_work`): 1–2 s of that work, at 4–10 ns per unit;
+the corpus needs at most 10 M units and 5 per byte, and the deepest nested
+`for (const a of b)` (200 M of the 213 M it gets at 2 499 levels) passes. That leaves
+little room: shapes only slightly heavier per level are refused well below the
+statement nesting limit (`[…]` from 1 512 levels, `for (var …)` from 2 104, 40 `var`s a
+block from 854). (A cache of statement lists found clean, keyed
+by address, was tried for destructuring and dropped: a list freed and another one
+built at the same address was skipped, leaving a pattern in the output.)
+
+Generator lowering (also used for async functions) is quadratic as well, with a
+larger constant: it looks for `yield` in every statement it compiles, down to the
+deepest one (an async generator with 1 200 nested `for await (const [a] of b)`: over
+10 s, three times that per doubling). It is a 3 700-line port of regenerator; rather
+than patch it, statements nested inside generator and async functions have a third
+limit, `MAX_GENERATOR_STATEMENT_NESTING` = 800, with ES5 lowering only (counted within
+the body of a generator, async function or async arrow; every function body counts
+from 0, a plain one not at all). Babel's regenerator overflows Node's stack there
+first: at 900–1 200 nested statements in a generator (`{…}` 900–1 000, `if`
+1 000–1 200) and below 700 nested `for…of`; outside generators, nested `for…of`
+overflows Babel below 600 levels (with destructuring below 300).
+
+The resolver still walks all enclosing scopes per reference; the statement nesting
+limit, `MAX_STATEMENT_NESTING` = 2 500, bounds it. Real code does not nest these that
+deep; a hostile page can make one transform slow but not crash it.
+
+CPU seconds of the CLI (release; best of 3 after, best of 2 before when under 10 s; on
+a shared machine at load average 30–60, noisy by tens of percent, up to 3× under
+heavier load), `fix/residuals` → now. `xi`/`ai` are distinct names per level; `[…]`
+is `for (const [xi, {yi}] of ai)`; "refused" is `input nesting too deep`, with the time
+it takes to refuse:
+
+| shape | 600 | 1 200 | 2 499 |
+|---|---|---|---|
+| `for (const xi of ai)` | 0.92 → 0.13 | 9.3 → 0.31 | 65 → 1.1 |
+| `for (const a of b)` | 0.34 → 0.18 | 1.1 → 0.46 | 11 → 1.2 |
+| `for (var xi of ai)` | 1.2 → 0.20 | 8.2 → 0.46 | 69 → refused 1.2 |
+| `[…]` | 1.3 → 0.24 | 9.3 → 1.0 | 75 → refused 2.5 |
+| `for (const xi of ai)` … `[a] = b` (pattern at the bottom) | 0.87 → 0.39 | 5.1 → 1.2 | 73 → refused 2.0 |
+| `for (using xi of ai)` | 1.8 → 0.21 | 13 → 0.65 | 147 → refused 2.4 |
+| `{var vi_0=1; … var vi_39=1; …}` (1 MB at 2 490) | 0.88 → 0.51 | 3.8 → refused | 28 → refused 1.3 |
+| `for (const xi in ai)` | 0.04 → 0.01 | 0.13 → 0.03 | 0.63 → 0.06 |
+| `while`, `if`, `{…}`, `{let …}`, `try`, functions | ≤ 0.03 | ≤ 0.08 | ≤ 0.31 → ≤ 0.04 |
+
+Block bodies, two levels per step: `for (const xi of ai) {…}` 1 249 steps 14 → 0.56;
+with a loop closure (`{ g(() => xi); …}`) 14 → 0.62. In generator and async functions
+(799 levels, the deepest accepted now): `function*` with `for…of` 2.2 → 0.39, with
+`[…]` 2.4 → 0.65; `async function` with `for await` 4.0 → 0.67; `async function*` with
+`for await […]` 8.0 → 1.0; 1 200 levels: 6–26 s before, refused now.
+
+The slowest inputs found are now the refused ones near the statement nesting limit
+(2.0–2.5 s: they run until the budget is spent); the slowest accepted ones are the
+deepest that fit the budget, about 1.2–1.4 s (1 511 levels of `[…]`, 1 235 with the
+pattern at the bottom, 853 blocks of 40 `var`s: 0.9 s).
+
+Output (code and map, and the error of every refused unit) is byte-identical to
+`fix/residuals` on every unit of the benchmark corpus (none comes near the budget),
+and on 45 000 generated programs of nested loops with pattern heads, functions with
+pattern parameters, `var`s and `using` (`harness/fuzz-nesting.js`, against the addon
+and against the CLI).

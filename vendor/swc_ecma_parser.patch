@@ -18,6 +18,28 @@ diff -ruN a/src/error.rs b/src/error.rs
              SyntaxError::TopLevelAwaitInScript => {
                  "top level await is only allowed in module".into()
              }
+diff -ruN a/src/parser/class_and_fn.rs b/src/parser/class_and_fn.rs
+--- a/src/parser/class_and_fn.rs	2026-12-24 16:41:51.581781524 +0000
++++ b/src/parser/class_and_fn.rs	2026-12-24 16:41:51.612483250 +0000
+@@ -808,7 +808,8 @@
+             }
+         };
+ 
+-        with_grammar_context!(self, [?Yield, ?Await, +Return], |p| {
++        // taintflow patch: `fn_body_kind` (generator statement nesting).
++        self.fn_body_kind(kind, |p| with_grammar_context!(p, [?Yield, ?Await, +Return], |p| {
+             p.with_syntax_context(SyntaxContext::FunctionBody, |p| {
+                 p.do_outside_of_boundary_context(
+                     BoundaryContext::InStaticBlock | BoundaryContext::TopLevel,
+@@ -836,7 +837,7 @@
+                     },
+                 )
+             })
+-        })
++        }))
+     }
+ 
+     pub(super) fn parse_fn_block_body(
 diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
 --- a/src/parser/expr.rs	2026-12-12 16:22:08.689414586 +0000
 +++ b/src/parser/expr.rs	2026-12-12 16:22:08.696772921 +0000
@@ -151,7 +173,7 @@ diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
 diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
 --- a/src/parser/mod.rs	2026-12-12 16:22:08.690281605 +0000
 +++ b/src/parser/mod.rs	2026-12-12 16:22:08.697419348 +0000
-@@ -161,9 +161,93 @@
+@@ -161,9 +161,128 @@
      program_parse_mode: ProgramParseMode,
      #[cfg(feature = "flow")]
      allow_super_call: bool,
@@ -162,8 +184,14 @@ diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
 +    /// [`Parser::set_max_statement_nesting`]).
 +    stmt_nesting: u32,
 +    max_stmt_nesting: u32,
-+    /// Sticky: set once `nesting` exceeded `max_nesting`, or `stmt_nesting`
-+    /// `max_stmt_nesting`.
++    /// taintflow patch: nesting of statements inside generator and async
++    /// function bodies (see [`Parser::set_max_generator_statement_nesting`]),
++    /// and whether the innermost function body being parsed is one.
++    gen_stmt_nesting: u32,
++    max_gen_stmt_nesting: u32,
++    in_gen_body: bool,
++    /// Sticky: set once `nesting` exceeded `max_nesting`, `stmt_nesting`
++    /// `max_stmt_nesting`, or `gen_stmt_nesting` `max_gen_stmt_nesting`.
 +    too_deep: bool,
  }
  
@@ -185,6 +213,28 @@ diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
 +    /// function body inside another one is one level). Default: unlimited.
 +    pub fn set_max_statement_nesting(&mut self, max: u32) {
 +        self.max_stmt_nesting = max;
++    }
++
++    /// taintflow patch: a third limit, on the nesting of statements inside
++    /// the body of a generator or async function (or async arrow): the
++    /// statement levels of [`Parser::set_max_statement_nesting`] parsed in
++    /// that body, not counting those of nested function bodies (each
++    /// function body counts from 0). Default: unlimited.
++    pub fn set_max_generator_statement_nesting(&mut self, max: u32) {
++        self.max_gen_stmt_nesting = max;
++    }
++
++    /// taintflow patch: runs `f` (a function body of `kind`) with
++    /// `in_gen_body` set for it and `gen_stmt_nesting` from 0: each function
++    /// is lowered on its own, so only the nesting inside its body counts.
++    #[inline(always)]
++    fn fn_body_kind<R>(&mut self, kind: FunctionKind, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
++        let saved = (self.in_gen_body, self.gen_stmt_nesting);
++        self.in_gen_body = kind.is_generator() || kind.is_async();
++        self.gen_stmt_nesting = 0;
++        let r = f(self);
++        (self.in_gen_body, self.gen_stmt_nesting) = saved;
++        r
 +    }
 +
 +    /// taintflow patch: whether the input exceeded the nesting limit (even if
@@ -221,14 +271,21 @@ diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
 +    #[inline(always)]
 +    pub(crate) fn nest_stmt<R>(&mut self, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
 +        let saved = self.stmt_nesting;
++        let saved_gen = self.gen_stmt_nesting;
 +        self.stmt_nesting += 1;
-+        let r = if self.stmt_nesting > self.max_stmt_nesting {
++        if self.in_gen_body {
++            self.gen_stmt_nesting += 1;
++        }
++        let r = if self.stmt_nesting > self.max_stmt_nesting
++            || self.gen_stmt_nesting > self.max_gen_stmt_nesting
++        {
 +            self.too_deep = true;
 +            Err(Error::new(self.input.cur_span(), SyntaxError::NestingTooDeep))
 +        } else {
 +            self.nest(f)
 +        };
 +        self.stmt_nesting = saved;
++        self.gen_stmt_nesting = saved_gen;
 +        r
 +    }
 +
@@ -245,7 +302,7 @@ diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
      #[inline(always)]
      pub fn input(&self) -> &Buffer<I> {
          &self.input
-@@ -394,6 +478,11 @@
+@@ -394,6 +513,14 @@
              program_parse_mode: ProgramParseMode::None,
              #[cfg(feature = "flow")]
              allow_super_call: false,
@@ -253,6 +310,9 @@ diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
 +            max_nesting: u32::MAX,
 +            stmt_nesting: 0,
 +            max_stmt_nesting: u32::MAX,
++            gen_stmt_nesting: 0,
++            max_gen_stmt_nesting: u32::MAX,
++            in_gen_body: false,
 +            too_deep: false,
          };
  

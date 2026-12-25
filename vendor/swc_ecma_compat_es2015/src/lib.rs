@@ -34,6 +34,8 @@ pub mod spread;
 mod sticky_regex;
 pub mod template_literal;
 pub mod typeof_symbol;
+// taintflow-rs patch.
+pub mod work_budget;
 
 /// Compiles es2015 to es5.
 ///

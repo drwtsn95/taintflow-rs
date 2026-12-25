@@ -19,6 +19,7 @@ rustc-hash = "2"
 serde_json = { version = "1", optional = true }
 swc_core = { workspace = true, features = ["common_sourcemap", "ecma_helpers_inline", "ecma_transforms_proposal"] }
 swc_ecma_preset_env = { workspace = true, features = ["es3"] }
+swc_ecma_compat_es2015 = { workspace = true }
 taintflow-transform = { path = "../taintflow-transform" }
 
 [dev-dependencies]

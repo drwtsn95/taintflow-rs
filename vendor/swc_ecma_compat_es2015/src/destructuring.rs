@@ -1332,6 +1332,11 @@ fn can_be_null(e: &Expr) -> bool {
 #[derive(Default)]
 struct DestructuringVisitor {
     found: bool,
+    /// taintflow-rs patch: statements, expressions and patterns visited, spent
+    /// from `work_budget` by `should_handle`: every statement that contains a
+    /// pattern is walked once per enclosing statement list, quadratic in the
+    /// nesting depth.
+    visited: u64,
 }
 
 impl Visit for DestructuringVisitor {
@@ -1341,14 +1346,17 @@ impl Visit for DestructuringVisitor {
         if self.found {
             return;
         }
+        self.visited += 1;
 
         node.visit_children_with(self);
     }
 
     fn visit_stmt(&mut self, node: &Stmt) {
-        if self.found {
+        // taintflow-rs patch: stop walking once the budget is spent.
+        if self.found || crate::work_budget::exceeded() {
             return;
         }
+        self.visited += 1;
 
         node.visit_children_with(self);
     }
@@ -1357,6 +1365,7 @@ impl Visit for DestructuringVisitor {
         if self.found {
             return;
         }
+        self.visited += 1;
 
         node.visit_children_with(self);
     }
@@ -1369,6 +1378,7 @@ impl Visit for DestructuringVisitor {
         if self.found {
             return;
         }
+        self.visited += 1;
 
         match *node {
             Pat::Ident(..) => {}
@@ -1383,7 +1393,9 @@ impl Visit for DestructuringVisitor {
 
 impl Check for DestructuringVisitor {
     fn should_handle(&self) -> bool {
-        self.found
+        // taintflow-rs patch: once the budget is spent, nothing is handled
+        // any more (the caller discards the output).
+        crate::work_budget::spend(self.visited) && self.found
     }
 }
 

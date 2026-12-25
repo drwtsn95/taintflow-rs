@@ -91,7 +91,11 @@ about 13 % of the 512 MiB worker stack at the limit; if only a smaller stack can
 allocated, the limit shrinks with it. Statements alone (each statement, block or
 function body inside another) have a lower limit, `MAX_STATEMENT_NESTING` = 2 500
 levels, with the same error: some SWC passes take time quadratic in that depth
-(docs/perf.md). Babel fails on such input too, earlier: with a `RangeError` at a few
+(docs/perf.md). With ES5 lowering, statements nested inside a generator or async
+function have a lower one still, `MAX_GENERATOR_STATEMENT_NESTING` = 800 levels
+(their lowering is the slowest such pass), and what is left quadratic in block
+scoping and destructuring has a work budget; input that exceeds it fails the same
+way. Babel fails on such input too, earlier: with a `RangeError` at a few
 hundred to a few thousand levels (300–2 500).
 
 Strings cross the napi boundary as UTF-8: a lone surrogate code unit in the source
@@ -358,6 +362,7 @@ which implements each option the same way (`harness/reference/README.md`), e.g.
 | `node sourcemap.js` | mapped original lines of intercept calls agree with Babel's maps |
 | `npm run corpus` | all of the above |
 | `node bench.js [--impl rs\|babel\|both] [--sets sites,bundle,newfn]` | speed; `--compare a.json b.json [babel.json]` checks byte-identical output |
+| `REF_ADDON=dir node fuzz-nesting.js [--count n] [--seed n]` (or `CLI=bin REF_CLI=bin`) | differential: random nested programs with patterns, `var`s and `using`, byte-identical output to a reference build (no corpus needed) |
 
 Profiling: `cargo run --release -p taintflow-prof -- [--runs N] [--flamegraph out.svg] FILE`.
 Details and numbers: [docs/perf.md](docs/perf.md).

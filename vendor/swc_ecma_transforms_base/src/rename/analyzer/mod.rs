@@ -22,6 +22,11 @@ pub(super) struct Analyzer {
     /// If we try add variables declared by `var` to the block scope,
     /// variables will be added to `hoisted_vars` and merged to latest
     /// function scope in the end.
+    ///
+    /// taintflow-rs patch: a block scope inside a block scope takes over
+    /// its parent's `hoisted_vars` and hands them back on exit, instead of
+    /// starting empty and being appended to the parent's: same list, without
+    /// copying it once per enclosing block (quadratic in the nesting depth).
     pub(super) hoisted_vars: Vec<Id>,
 
     pub(super) skip_first_fn_or_class_decl: bool,
@@ -56,7 +61,15 @@ impl Analyzer {
                 ScopeKind::Fn => {
                     self.scope.add_decl(&id, self.has_eval, self.top_level_mark);
                 }
-                ScopeKind::Block => self.hoisted_vars.push(id),
+                ScopeKind::Block => {
+                    // taintflow-rs patch: upstream added this fake usage
+                    // (see `exit_scope`) on exit to this scope and to every
+                    // enclosing block scope up to the function scope. Only
+                    // the union over a subtree is ever read (`Uses`), and
+                    // they all have this scope in theirs.
+                    self.scope.add_usage(id.clone());
+                    self.hoisted_vars.push(id)
+                }
             }
         } else {
             self.scope.add_decl(&id, self.has_eval, self.top_level_mark);
@@ -87,6 +100,11 @@ impl Analyzer {
     }
 
     fn enter_scope(&mut self, kind: ScopeKind) -> Self {
+        let hoisted_vars = if kind == ScopeKind::Block && self.scope.kind == ScopeKind::Block {
+            std::mem::take(&mut self.hoisted_vars)
+        } else {
+            Default::default()
+        };
         let mut analyer = Analyzer {
             has_eval: self.has_eval,
             top_level_mark: self.top_level_mark,
@@ -99,7 +117,7 @@ impl Analyzer {
             },
             skip_first_fn_or_class_decl: false,
             is_first_node: false,
-            hoisted_vars: Default::default(),
+            hoisted_vars,
             mangle: self.mangle,
         };
         std::mem::swap(self, &mut analyer);
@@ -124,13 +142,11 @@ impl Analyzer {
         std::mem::swap(self, &mut v);
         if !v.hoisted_vars.is_empty() {
             debug_assert!(matches!(v.scope.kind, ScopeKind::Block));
-            self.reserve_usage(v.hoisted_vars.len());
-            v.hoisted_vars.clone().into_iter().for_each(|id| {
-                // For variables declared in block scope using `var` and
-                // `function`, We should create a fake usage in the block to
-                // prevent conflicted renaming.
-                v.add_usage(id);
-            });
+            // For variables declared in block scope using `var` and
+            // `function`, We should create a fake usage in the block to
+            // prevent conflicted renaming.
+            //
+            // taintflow-rs patch: `add_decl` adds it to the declaring block.
             match self.scope.kind {
                 ScopeKind::Fn => {
                     self.reserve_decl(v.hoisted_vars.len(), true);
@@ -139,7 +155,10 @@ impl Analyzer {
                         .for_each(|id| self.add_decl(id, true));
                 }
                 ScopeKind::Block => {
-                    self.hoisted_vars.extend(v.hoisted_vars);
+                    // taintflow-rs patch: was `extend`; `enter_scope` took
+                    // this scope's list over.
+                    debug_assert!(self.hoisted_vars.is_empty());
+                    self.hoisted_vars = v.hoisted_vars;
                 }
             }
         }

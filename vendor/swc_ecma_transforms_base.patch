@@ -1,56 +1,302 @@
-diff -ruN a/src/rename/analyzer/reverse_map.rs b/src/rename/analyzer/reverse_map.rs
---- a/src/rename/analyzer/reverse_map.rs	2026-12-12 15:21:17.267312133 +0000
-+++ b/src/rename/analyzer/reverse_map.rs	2026-12-12 15:21:17.280506379 +0000
-@@ -14,6 +14,15 @@
-         self.inner.entry(key).or_default().push(id);
+diff -ruN a/src/rename/analyzer/mod.rs b/src/rename/analyzer/mod.rs
+--- a/src/rename/analyzer/mod.rs	2026-12-24 16:41:50.977253316 +0000
++++ b/src/rename/analyzer/mod.rs	2026-12-24 16:41:51.006583610 +0000
+@@ -22,6 +22,11 @@
+     /// If we try add variables declared by `var` to the block scope,
+     /// variables will be added to `hoisted_vars` and merged to latest
+     /// function scope in the end.
++    ///
++    /// taintflow-rs patch: a block scope inside a block scope takes over
++    /// its parent's `hoisted_vars` and hands them back on exit, instead of
++    /// starting empty and being appended to the parent's: same list, without
++    /// copying it once per enclosing block (quadratic in the nesting depth).
+     pub(super) hoisted_vars: Vec<Id>,
+ 
+     pub(super) skip_first_fn_or_class_decl: bool,
+@@ -56,7 +61,15 @@
+                 ScopeKind::Fn => {
+                     self.scope.add_decl(&id, self.has_eval, self.top_level_mark);
+                 }
+-                ScopeKind::Block => self.hoisted_vars.push(id),
++                ScopeKind::Block => {
++                    // taintflow-rs patch: upstream added this fake usage
++                    // (see `exit_scope`) on exit to this scope and to every
++                    // enclosing block scope up to the function scope. Only
++                    // the union over a subtree is ever read (`Uses`), and
++                    // they all have this scope in theirs.
++                    self.scope.add_usage(id.clone());
++                    self.hoisted_vars.push(id)
++                }
+             }
+         } else {
+             self.scope.add_decl(&id, self.has_eval, self.top_level_mark);
+@@ -87,6 +100,11 @@
      }
  
-+    /// taintflow-rs patch: for a map without parent (normal mode), the
-+    /// number of ids `key` was assigned to.
-+    pub fn flat_len(&self, key: &Atom) -> Option<usize> {
-+        if self.prev.is_some() {
-+            return None;
-+        }
-+        Some(self.inner.get(key).map_or(0, Vec::len))
-+    }
-+
-     fn iter(&self) -> Iter<'_> {
-         Iter { cur: Some(self) }
-     }
+     fn enter_scope(&mut self, kind: ScopeKind) -> Self {
++        let hoisted_vars = if kind == ScopeKind::Block && self.scope.kind == ScopeKind::Block {
++            std::mem::take(&mut self.hoisted_vars)
++        } else {
++            Default::default()
++        };
+         let mut analyer = Analyzer {
+             has_eval: self.has_eval,
+             top_level_mark: self.top_level_mark,
+@@ -99,7 +117,7 @@
+             },
+             skip_first_fn_or_class_decl: false,
+             is_first_node: false,
+-            hoisted_vars: Default::default(),
++            hoisted_vars,
+             mangle: self.mangle,
+         };
+         std::mem::swap(self, &mut analyer);
+@@ -124,13 +142,11 @@
+         std::mem::swap(self, &mut v);
+         if !v.hoisted_vars.is_empty() {
+             debug_assert!(matches!(v.scope.kind, ScopeKind::Block));
+-            self.reserve_usage(v.hoisted_vars.len());
+-            v.hoisted_vars.clone().into_iter().for_each(|id| {
+-                // For variables declared in block scope using `var` and
+-                // `function`, We should create a fake usage in the block to
+-                // prevent conflicted renaming.
+-                v.add_usage(id);
+-            });
++            // For variables declared in block scope using `var` and
++            // `function`, We should create a fake usage in the block to
++            // prevent conflicted renaming.
++            //
++            // taintflow-rs patch: `add_decl` adds it to the declaring block.
+             match self.scope.kind {
+                 ScopeKind::Fn => {
+                     self.reserve_decl(v.hoisted_vars.len(), true);
+@@ -139,7 +155,10 @@
+                         .for_each(|id| self.add_decl(id, true));
+                 }
+                 ScopeKind::Block => {
+-                    self.hoisted_vars.extend(v.hoisted_vars);
++                    // taintflow-rs patch: was `extend`; `enter_scope` took
++                    // this scope's list over.
++                    debug_assert!(self.hoisted_vars.is_empty());
++                    self.hoisted_vars = v.hoisted_vars;
+                 }
+             }
+         }
 diff -ruN a/src/rename/analyzer/scope.rs b/src/rename/analyzer/scope.rs
 --- a/src/rename/analyzer/scope.rs	2026-12-12 15:21:17.267388968 +0000
 +++ b/src/rename/analyzer/scope.rs	2026-12-12 15:21:17.280586931 +0000
-@@ -173,6 +173,7 @@
-     {
-         let mut latest_n = FxHashMap::default();
-         let mut n = 0;
-+        let mut assigned = None;
+@@ -1,6 +1,6 @@
+ #![allow(clippy::too_many_arguments)]
  
-         for id in queue {
-             if renamer.preserve_name(&id)
-@@ -211,7 +212,7 @@
+-use std::{hash::BuildHasherDefault, mem::take};
++use std::{collections::BTreeMap, hash::BuildHasherDefault, mem::take};
+ 
+ use indexmap::IndexSet;
+ #[cfg(feature = "concurrent-renamer")]
+@@ -35,18 +35,72 @@
+     pub(super) is_expr_name: bool,
+ 
+     pub(super) children: Vec<Scope>,
++
++    /// taintflow-rs patch: this scope's position in a pre-order walk of the
++    /// scope tree and the end (exclusive) of its subtree's positions, set by
++    /// [`Scope::prepare_renaming`]. See [`Uses`].
++    pub(super) pre: u32,
++    pub(super) end: u32,
++}
++
++/// taintflow-rs patch: which subtrees use an id, without a set per scope.
++///
++/// Upstream's `prepare_renaming` copied the ids of every child into its
++/// parent, so each scope held the ids of its whole subtree: quadratic in the
++/// nesting depth (nested statements with their own bindings, 2 400 levels:
++/// several seconds). Here `data.all` keeps only the ids that the scope
++/// itself adds, and "the subtree of `s` uses `x`" is "a position of `x` is
++/// in `s.pre..s.end`" (a subtree's positions are contiguous in pre-order).
++#[derive(Debug, Default)]
++pub(crate) struct Uses {
++    /// For every id, the positions of the scopes whose own `data.all` has
++    /// it, ascending.
++    at: FxHashMap<Id, Vec<u32>>,
++    /// Normal mode: for every name assigned so far, the positions of the ids
++    /// it was assigned to, keyed by (position, sequence number).
++    assigned: FxHashMap<Atom, BTreeMap<(u32, u32), Id>>,
++    seq: u32,
++}
++
++impl Uses {
++    /// The subtree at `pre..end` uses `id`.
++    fn used_in(&self, id: &Id, pre: u32, end: u32) -> bool {
++        self.at.get(id).is_some_and(|ps| {
++            let i = ps.partition_point(|&p| p < pre);
++            i < ps.len() && ps[i] < end
++        })
++    }
++
++    /// Normal mode: `id` was assigned `symbol`.
++    fn assign(&mut self, symbol: &Atom, id: &Id) {
++        if let Some(ps) = self.at.get(id) {
++            let m = self.assigned.entry(symbol.clone()).or_default();
++            for &p in ps {
++                m.insert((p, self.seq), id.clone());
++                self.seq += 1;
++            }
++        }
++    }
++
++    /// Normal mode: the subtree at `pre..end` uses an id other than `id`
++    /// that was assigned `symbol`.
++    fn assigned_in(&self, symbol: &Atom, id: &Id, pre: u32, end: u32) -> bool {
++        self.assigned
++            .get(symbol)
++            .is_some_and(|m| m.range((pre, 0)..(end, 0)).any(|(_, x)| x != id))
++    }
+ }
+ 
+ pub(super) type FxIndexSet<T> = IndexSet<T, BuildHasherDefault<FxHasher>>;
+ 
+ #[derive(Debug, Default)]
+ pub(super) struct ScopeData {
+-    /// All identifiers used by this scope or children.
++    /// All identifiers used by this scope.
+     ///
+-    /// This is add-only.
++    /// taintflow-rs patch: upstream merged the children's into it ("used by
++    /// this scope or children"); see [`Uses`] and [`Scope::used`].
+     ///
+-    /// If the add-only contraint is violated, it is very likely to be a bug,
+-    /// because we merge every items in children to current scope.
++    /// This is add-only.
+     all: FxHashSet<Id>,
+ 
+     queue: FxIndexSet<Id>,
+@@ -95,24 +149,55 @@
+         self.data.all.reserve(len);
+     }
+ 
+-    /// Copy `children.data.all` to `self.data.all`.
+-    pub(crate) fn prepare_renaming(&mut self) {
+-        let mut child_len = 0;
+-        self.children.iter_mut().for_each(|child| {
+-            child.prepare_renaming();
++    /// taintflow-rs patch: was "Copy `children.data.all` to
++    /// `self.data.all`"; numbers the scopes and indexes their ids instead,
++    /// see [`Uses`]. `reserved_output_symbols` are still copied.
++    pub(crate) fn prepare_renaming(&mut self) -> Uses {
++        let mut uses = Uses::default();
++        self.number(&mut 0, &mut uses);
++        uses
++    }
+ 
+-            child_len += child.data.all.len();
++    fn number(&mut self, next: &mut u32, uses: &mut Uses) {
++        self.pre = *next;
++        *next += 1;
++        for id in &self.data.all {
++            uses.at.entry(id.clone()).or_default().push(self.pre);
++        }
++        self.children.iter_mut().for_each(|child| {
++            child.number(next, uses);
+         });
++        self.end = *next;
+ 
+-        self.data.all.reserve(child_len);
+         self.children.iter().for_each(|child| {
+-            self.data.all.extend(child.data.all.iter().cloned());
+             self.data
+                 .reserved_output_symbols
+                 .extend(child.data.reserved_output_symbols.iter().cloned());
+         });
+     }
+ 
++    /// taintflow-rs patch: this scope or a child uses `id` (upstream:
++    /// `self.data.all.contains(id)`).
++    fn used(&self, id: &Id, uses: &Uses) -> bool {
++        let r = uses.used_in(id, self.pre, self.end);
++        #[cfg(debug_assertions)]
++        if self.end - self.pre <= 64 {
++            debug_assert_eq!(r, self.used_slow(id));
++        }
++        r
++    }
++
++    #[cfg(debug_assertions)]
++    fn used_slow(&self, id: &Id) -> bool {
++        self.data.all.contains(id) || self.children.iter().any(|c| c.used_slow(id))
++    }
++
++    /// taintflow-rs patch: `f` holds for an id that this scope or a child
++    /// uses (upstream: `self.data.all.iter().any(f)`).
++    fn any_used(&self, f: &mut impl FnMut(&Id) -> bool) -> bool {
++        self.data.all.iter().any(&mut *f) || self.children.iter().any(|c| c.any_used(f))
++    }
++
+     /// `reserved_symbols` are names that must never be assigned, even to the
+     /// own name of a function or class expression. They are the names from
+     /// [`Renamer::unresolved_symbols`].
+@@ -125,6 +210,7 @@
+         preserved: &FxHashSet<Id>,
+         preserved_symbols: &FxHashSet<Atom>,
+         reserved_symbols: &FxHashSet<Atom>,
++        uses: &mut Uses,
+     ) where
+         R: Renamer,
+         V: RenamedVariable,
+@@ -142,6 +228,7 @@
+             preserved,
+             preserved_symbols,
+             reserved_symbols,
++            uses,
+         );
+ 
+         for child in &mut self.children {
+@@ -153,6 +240,7 @@
+                 preserved,
+                 preserved_symbols,
+                 reserved_symbols,
++                uses,
+             );
+         }
+     }
+@@ -167,6 +255,7 @@
+         preserved: &FxHashSet<Id>,
+         preserved_symbols: &FxHashSet<Atom>,
+         reserved_symbols: &FxHashSet<Atom>,
++        uses: &mut Uses,
+     ) where
+         R: Renamer,
+         V: RenamedVariable,
+@@ -211,7 +300,7 @@
                      continue;
                  }
  
 -                if self.can_rename(&id, &sym, reverse) {
-+                if self.can_rename_normal(&id, &sym, reverse, to, &mut assigned) {
++                if self.can_rename_normal(&id, &sym, reverse, uses) {
                      let renamed = V::new_private(sym.clone());
                      if cfg!(debug_assertions) {
                          let renamed = renamed.to_id();
-@@ -223,6 +224,9 @@
+@@ -223,6 +312,7 @@
                      }
                      latest_n.insert(id.0.clone(), n);
  
-+                    if let Some(index) = &mut assigned {
-+                        index.entry(sym.clone()).or_default().push(id.clone());
-+                    }
++                    uses.assign(&sym, &id);
                      reverse.push_entry(sym, id.clone());
                      to.insert(id.clone(), renamed);
                      break;
-@@ -281,6 +285,51 @@
+@@ -266,7 +356,7 @@
+     where
+         R: Renamer,
+     {
+-        self.data.all.iter().any(|used| {
++        self.any_used(&mut |used| {
+             used.0 == "eval"
+                 || (used.0 == *symbol
+                     && used != except
+@@ -281,7 +371,24 @@
          self.data.queue.contains(id) || self.children.iter().any(|child| child.declares(id))
      }
  
+-    fn can_rename(&self, id: &Id, symbol: &Atom, reverse: &ReverseMap) -> bool {
 +    /// taintflow-rs patch: [`Scope::can_rename`] for normal mode, same
 +    /// result without scanning every id ever named `symbol`.
 +    ///
@@ -58,47 +304,106 @@ diff -ruN a/src/rename/analyzer/scope.rs b/src/rename/analyzer/scope.rs
 +    /// program, so for a common name (`e`, `t` in minified code) the plain
 +    /// scan visits every binding of that name in the file for each new one:
 +    /// quadratic. `reverse[symbol]` holds exactly the ids `x` with
-+    /// `to[x] == symbol` (both are filled together), so the conflict test
-+    /// "some other `x` in `reverse[symbol]` is used by this scope" is the
-+    /// same as "some other `x` in `self.data.all` has `to[x] == symbol`".
-+    /// `assigned` indexes the ids of `self.data.all` already in `to` by their
-+    /// assigned name; it is built on first use and kept up to date by
-+    /// `rename_one_scope_in_normal_mode` (only this scope's queue is assigned
-+    /// while it runs, and every queued id is in `self.data.all`).
-+    fn can_rename_normal<V: RenamedVariable>(
-+        &self,
-+        id: &Id,
-+        symbol: &Atom,
-+        reverse: &ReverseMap,
-+        to: &FxHashMap<Id, V>,
-+        assigned: &mut Option<FxHashMap<Atom, Vec<Id>>>,
-+    ) -> bool {
-+        const SCAN_MAX: usize = 32;
-+        if assigned.is_none() {
-+            match reverse.flat_len(symbol) {
-+                Some(n) if n > SCAN_MAX => {}
-+                _ => return self.can_rename(id, symbol, reverse),
-+            }
-+        }
-+        let index = assigned.get_or_insert_with(|| {
-+            let mut m: FxHashMap<Atom, Vec<Id>> = FxHashMap::default();
-+            for x in &self.data.all {
-+                if let Some(v) = to.get(x) {
-+                    m.entry(v.atom().clone()).or_default().push(x.clone());
-+                }
-+            }
-+            m
-+        });
-+        let ok = !index
-+            .get(symbol)
-+            .is_some_and(|xs| xs.iter().any(|x| x != id));
-+        debug_assert_eq!(ok, self.can_rename(id, symbol, reverse));
++    /// `to[x] == symbol` (both are filled together, and `uses.assigned` with
++    /// them), so the conflict test "some other `x` in `reverse[symbol]` is
++    /// used by this scope or a child" is a range query on the positions
++    /// where such ids are used.
++    fn can_rename_normal(&self, id: &Id, symbol: &Atom, reverse: &ReverseMap, uses: &Uses) -> bool {
++        let ok = !uses.assigned_in(symbol, id, self.pre, self.end);
++        debug_assert_eq!(ok, self.can_rename(id, symbol, reverse, uses));
 +        ok
 +    }
 +
-     fn can_rename(&self, id: &Id, symbol: &Atom, reverse: &ReverseMap) -> bool {
++    fn can_rename(&self, id: &Id, symbol: &Atom, reverse: &ReverseMap, uses: &Uses) -> bool {
          // We can optimize this
          // We only need to check the current scope and parents (ignoring `a`
+         // generated for unrelated scopes)
+@@ -290,7 +397,7 @@
+                 continue;
+             }
+ 
+-            if self.data.all.contains(left) {
++            if self.used(left, uses) {
+                 return false;
+             }
+         }
+@@ -311,6 +418,7 @@
+         preserved: &FxHashSet<Id>,
+         preserved_symbols: &FxHashSet<Atom>,
+         parallel: bool,
++        uses: &Uses,
+     ) where
+         R: Renamer,
+         V: RenamedVariable,
+@@ -327,6 +435,7 @@
+             queue,
+             preserved,
+             preserved_symbols,
++            uses,
+         );
+ 
+         #[cfg(feature = "concurrent-renamer")]
+@@ -350,6 +459,7 @@
+                         preserved,
+                         preserved_symbols,
+                         parallel,
++                        uses,
+                     );
+                     new_map
+                 })
+@@ -370,6 +480,7 @@
+                 preserved,
+                 preserved_symbols,
+                 parallel,
++                uses,
+             );
+         }
+     }
+@@ -383,6 +494,7 @@
+         queue: FxIndexSet<Id>,
+         preserved: &FxHashSet<Id>,
+         preserved_symbols: &FxHashSet<Atom>,
++        uses: &Uses,
+     ) where
+         R: Renamer,
+         V: RenamedVariable,
+@@ -409,7 +521,7 @@
+                     continue;
+                 }
+ 
+-                if self.can_rename(&id, &sym, reverse) {
++                if self.can_rename(&id, &sym, reverse, uses) {
+                     #[cfg(debug_assertions)]
+                     {
+                         #[cfg(debug_assertions)]
+diff -ruN a/src/rename/mod.rs b/src/rename/mod.rs
+--- a/src/rename/mod.rs	2026-12-24 16:41:50.981362121 +0000
++++ b/src/rename/mod.rs	2026-12-24 16:41:51.007110407 +0000
+@@ -225,7 +225,7 @@
+             R::MANGLE,
+         );
+ 
+-        scope.prepare_renaming();
++        let mut uses = scope.prepare_renaming();
+ 
+         let mut unresolved = if !top_level {
+             let mut set = self.unresolved.clone();
+@@ -281,6 +281,7 @@
+                 &self.preserved,
+                 &unresolved,
+                 cost > 1024,
++                &uses,
+             );
+         } else {
+             scope.rename_in_normal_mode(
+@@ -291,6 +292,7 @@
+                 &self.preserved,
+                 &unresolved,
+                 &reserved,
++                &mut uses,
+             );
+         }
+ 
 diff -ruN a/src/resolver/mod.rs b/src/resolver/mod.rs
 --- a/src/resolver/mod.rs	2026-12-24 11:21:11.451869851 +0000
 +++ b/src/resolver/mod.rs	2026-12-24 11:21:11.489118774 +0000

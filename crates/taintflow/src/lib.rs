@@ -201,6 +201,12 @@ pub const MAX_NESTING: u32 = stack::MAX_NESTING;
 /// take time quadratic in that depth.
 pub const MAX_STATEMENT_NESTING: u32 = stack::MAX_STATEMENT_NESTING;
 
+/// With ES5 lowering, statements nested deeper than this inside generator
+/// and async functions (counted as for [`MAX_STATEMENT_NESTING`], within
+/// their bodies) fail the same way: their lowering takes time quadratic in
+/// that depth.
+pub const MAX_GENERATOR_STATEMENT_NESTING: u32 = stack::MAX_GENERATOR_STATEMENT_NESTING;
+
 /// The output limits for a source of `source_len` bytes.
 fn output_limit(opts: &Options, source_len: usize) -> Result<emit::Limit, Error> {
     let body = match opts.max_output_ratio {
@@ -238,7 +244,7 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         let fm = cm.new_source_file(Lrc::new(FileName::Custom(opts.filename.clone())), source);
         // Comments of the input are only needed to detect the marker.
         let input_comments = SingleThreadedComments::default();
-        let mut program = match stage("parse", || parse::parse(&cm, &fm, opts.source_type, &input_comments, max_nesting)) {
+        let mut program = match stage("parse", || parse::parse(&cm, &fm, opts.source_type, &input_comments, max_nesting, opts.lowering == Lowering::Es5)) {
             Ok(p) => p,
             Err(e) => return reply.send(Err(e)),
         };
@@ -254,8 +260,14 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         let unresolved_mark = Mark::new();
         let top_level_mark = Mark::new();
         stage("resolver", || program.mutate(resolver(unresolved_mark, top_level_mark, false)));
-        if opts.lowering == Lowering::Es5 {
-            lower::lower(&mut program, unresolved_mark, top_level_mark, &comments);
+        if opts.lowering == Lowering::Es5
+            && lower::lower(&mut program, unresolved_mark, top_level_mark, &comments, fm.src.len()).is_err()
+        {
+            // Too much quadratic work (`stack::lowering_work`), as deep
+            // nesting causes; the output would be wrong.
+            reply.send(Err(Error::Transform(parse::TOO_DEEP.into())));
+            stage("drop", || drop(program));
+            return;
         }
         // Post-passes (on the lowered program, before instrumentation).
 

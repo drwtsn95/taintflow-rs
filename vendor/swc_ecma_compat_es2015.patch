@@ -1,7 +1,14 @@
 diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
 --- a/src/block_scoping/vars.rs	2026-12-24 12:17:46.247489916 +0000
 +++ b/src/block_scoping/vars.rs	2026-12-24 12:17:46.254759634 +0000
-@@ -26,6 +26,17 @@
+@@ -1,5 +1,5 @@
+ use indexmap::IndexMap;
+-use rustc_hash::{FxBuildHasher, FxHashMap};
++use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+ use swc_atoms::Atom;
+ use swc_common::{Mark, SyntaxContext};
+ use swc_ecma_ast::*;
+@@ -26,6 +26,82 @@
      usages: Vec<Id>,
  
      children: Vec<Scope>,
@@ -16,19 +23,181 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
 +    /// has it in its `vars` (`ParentScope::get_var`), see
 +    /// [Scope::mark_in_parents].
 +    usages_in_parents: Vec<bool>,
++
++    /// taintflow-rs patch: this scope's position in a pre-order walk of the
++    /// scope tree, and the end (exclusive) of its subtree's positions, see
++    /// [DeclIndex].
++    pre: u32,
++    end: u32,
++}
++
++/// taintflow-rs patch: the `vars` of every scope, by symbol, in the order
++/// in which upstream's `rename_decls` visits them: by (pre-order position of
++/// the scope, position in its `vars`). `rename_decls` walked the whole
++/// subtree of every scope that found a candidate: quadratic in the nesting
++/// depth. Here it looks up the range of the subtree's positions under each
++/// candidate. Once found, an entry is renamed or already was (`rename_map`
++/// has it; every later walk skipped it), so it is taken out: each one is
++/// found at most once.
++#[derive(Default)]
++struct DeclIndex {
++    by_sym: FxHashMap<Atom, SymDecls>,
++}
++
++/// taintflow-rs patch: see [DeclIndex].
++#[derive(Default)]
++struct SymDecls {
++    /// Sorted (they are pushed in pre-order).
++    keys: Vec<(u32, u32)>,
++    ids: Vec<Id>,
++    /// Union-find over `0..=keys.len()`: `next[i] == i` if entry `i` has not
++    /// been taken out, else a later entry to look at next.
++    next: Vec<u32>,
++}
++
++impl SymDecls {
++    fn push(&mut self, key: (u32, u32), id: Id) {
++        self.next.push(self.keys.len() as u32);
++        self.keys.push(key);
++        self.ids.push(id);
++    }
++
++    /// The first entry at or after `i` not taken out (`keys.len()` if none).
++    fn live(&mut self, i: u32) -> u32 {
++        let mut r = i;
++        while (r as usize) < self.keys.len() && self.next[r as usize] != r {
++            r = self.next[r as usize];
++        }
++        let mut j = i;
++        while j != r {
++            let n = self.next[j as usize];
++            self.next[j as usize] = r;
++            j = n;
++        }
++        r
++    }
++
++    /// Takes out the entries in `lo..hi` (pre-order positions) and appends
++    /// them to `out`.
++    fn take_range(&mut self, lo: u32, hi: u32, out: &mut Vec<((u32, u32), Id)>) {
++        let start = self.keys.partition_point(|k| k.0 < lo) as u32;
++        let mut i = self.live(start);
++        while (i as usize) < self.keys.len() && self.keys[i as usize].0 < hi {
++            out.push((self.keys[i as usize], self.ids[i as usize].clone()));
++            self.next[i as usize] = i + 1;
++            i = self.live(i + 1);
++        }
++    }
  }
  
  #[derive(Clone, Copy)]
-@@ -73,6 +84,8 @@
+@@ -73,10 +149,17 @@
  
          let mut rename_map = FxHashMap::default();
  
 +        self.scope.mark_in_parents(&mut FxHashMap::default(), true);
 +
++        let mut index = DeclIndex::default();
++        let mut candidates = FxHashSet::default();
++        self.scope.possible_candidates(&mut candidates);
++        self.scope.number(&mut 0, &mut index, &candidates);
++
          // dbg!(&self.scope);
  
-         self.scope.rename(parent, &mut rename_map, true);
-@@ -152,11 +165,21 @@
+-        self.scope.rename(parent, &mut rename_map, true);
+-        self.scope.rename(parent, &mut rename_map, false);
++        self.scope.rename(parent, &mut rename_map, true, &mut index);
++        self.scope.rename(parent, &mut rename_map, false, &mut index);
+ 
+         // No identifiers change when conflict analysis produces no
+         // replacements.
+@@ -99,7 +182,9 @@
+         let mut v = BlockScopedVars { scope, ..*self };
+         op(&mut v);
+ 
+-        if kind == ScopeKind::Block {
++        // taintflow-rs patch: this copy is quadratic in the nesting depth;
++        // it spends from `work_budget` (see there).
++        if kind == ScopeKind::Block && crate::work_budget::spend(crate::work_budget::VAR_COPY * v.scope.vars.len() as u64) {
+             for (k, v) in &v.scope.vars {
+                 if *v == VarDeclKind::Var {
+                     self.scope.vars.insert(k.clone(), VarDeclKind::Var);
+@@ -112,14 +197,20 @@
+ }
+ 
+ impl Scope {
+-    fn rename(&mut self, parent: ParentScope, rename_map: &mut FxHashMap<Id, Id>, fn_only: bool) {
++    fn rename(
++        &mut self,
++        parent: ParentScope,
++        rename_map: &mut FxHashMap<Id, Id>,
++        fn_only: bool,
++        index: &mut DeclIndex,
++    ) {
+         for s in self.children.iter_mut() {
+             let parent = ParentScope {
+                 parent: Some(&parent),
+                 vars: &self.vars,
+             };
+ 
+-            s.rename(parent, rename_map, fn_only);
++            s.rename(parent, rename_map, fn_only, index);
+         }
+ 
+         if fn_only && self.kind != ScopeKind::Fn {
+@@ -128,7 +219,7 @@
+ 
+         let mut symbols = Default::default();
+ 
+-        self.collect_candidates(parent, &mut symbols);
++        self.collect_candidates(parent, &mut symbols, &mut FxHashSet::default());
+ 
+         // Candidate collection consumes usages even when it finds no conflicts.
+         // An empty candidate set cannot rename any declaration in this subtree.
+@@ -137,7 +228,41 @@
+         }
+         // dbg!(&symbols);
+ 
+-        self.rename_decls(&symbols, rename_map);
++        self.rename_decls(&symbols, rename_map, index);
++    }
++
++    /// taintflow-rs patch: the symbols `collect_candidates` can return: those
++    /// of the usages that no enclosing scope declares (it only takes usages
++    /// out, and `usages_in_parents` does not change).
++    fn possible_candidates(&self, out: &mut FxHashSet<Atom>) {
++        for (id, in_parents) in self.usages.iter().zip(&self.usages_in_parents) {
++            if !*in_parents {
++                out.insert(id.0.clone());
++            }
++        }
++        for s in &self.children {
++            s.possible_candidates(out);
++        }
++    }
++
++    /// taintflow-rs patch: fills `pre`/`end` and `index` (with the vars that
++    /// `rename_decls` can look up: those named like a possible candidate).
++    fn number(&mut self, next: &mut u32, index: &mut DeclIndex, candidates: &FxHashSet<Atom>) {
++        self.pre = *next;
++        *next += 1;
++        for (i, id) in self.vars.keys().enumerate() {
++            if candidates.contains(&id.0) {
++                index
++                    .by_sym
++                    .entry(id.0.clone())
++                    .or_default()
++                    .push((self.pre, i as u32), id.clone());
++            }
++        }
++        for s in &mut self.children {
++            s.number(next, index, candidates);
++        }
++        self.end = *next;
+     }
+ 
+     ///
+@@ -152,11 +277,22 @@
      /// }
      /// console.log(a)
      /// ```
@@ -45,7 +214,8 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
 +        // in a chain of block scopes, and `with_scope` copies the `var`s of
 +        // a block scope into its parent, so such a `var` is in `self.vars`.
 +        let r = self.vars.contains_key(id);
-+        debug_assert_eq!(r, self.can_access_upstream(id, false));
++        // (Not once `work_budget` ran out: the copies stopped.)
++        debug_assert!(crate::work_budget::exceeded() || r == self.can_access_upstream(id, false));
 +        r
 +    }
  
@@ -54,7 +224,7 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
          if let Some(kind) = self.vars.get(id).copied() {
              if deny_let_const && matches!(kind, VarDeclKind::Let | VarDeclKind::Const) {
                  return false;
-@@ -166,7 +189,7 @@
+@@ -166,7 +302,7 @@
          }
  
          self.children.iter().any(|s| match s.kind {
@@ -63,7 +233,7 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
              ScopeKind::Fn => false,
          })
      }
-@@ -174,14 +197,53 @@
+@@ -174,22 +310,68 @@
      fn remove_usage(&mut self, id: &Id) {
          if let Some(pos) = self.usages.iter().position(|i| *i == *id) {
              self.usages.remove(pos);
@@ -104,9 +274,15 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
  
      /// If a used identifier is declared in a child scope using `let` or
      /// `const`, add it to `rename_map`.
-     fn collect_candidates(&mut self, parent: ParentScope, symbols: &mut Vec<Atom>) {
+-    fn collect_candidates(&mut self, parent: ParentScope, symbols: &mut Vec<Atom>) {
 -        for id in &self.usages {
 -            if self.can_access(id, parent, false) {
++    fn collect_candidates(
++        &mut self,
++        parent: ParentScope,
++        symbols: &mut Vec<Atom>,
++        seen: &mut FxHashSet<Atom>,
++    ) {
 +        if self.collected {
 +            return;
 +        }
@@ -114,12 +290,15 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
 +
 +        for (id, in_parents) in self.usages.iter().zip(&self.usages_in_parents) {
 +            // taintflow-rs patch: was `self.can_access(id, parent, false)`.
-+            debug_assert_eq!(*in_parents, parent.get_var(id).is_some());
++            debug_assert!(crate::work_budget::exceeded() || *in_parents == parent.get_var(id).is_some());
 +            if *in_parents || self.can_access_here(id) {
                  self.children.iter_mut().for_each(|s| {
                      s.remove_usage(id);
                  });
-@@ -190,6 +252,7 @@
+-            } else if !symbols.contains(&id.0) {
++            } else if seen.insert(id.0.clone()) {
++                // taintflow-rs patch: was `!symbols.contains(&id.0)`.
+                 symbols.push(id.0.clone());
              }
          }
          self.usages.clear();
@@ -127,3 +306,211 @@ diff -ruN a/src/block_scoping/vars.rs b/src/block_scoping/vars.rs
  
          let parent = ParentScope {
              parent: Some(&parent),
+@@ -198,18 +380,41 @@
+ 
+         self.children
+             .iter_mut()
+-            .for_each(|s| s.collect_candidates(parent, symbols));
++            .for_each(|s| s.collect_candidates(parent, symbols, seen));
+     }
+ 
+-    fn rename_decls(&self, symbols: &[Atom], rename_map: &mut FxHashMap<Id, Id>) {
+-        for (id, _) in &self.vars {
+-            if !symbols.contains(&id.0) {
+-                continue;
++    /// taintflow-rs patch: upstream walked the subtree, see [DeclIndex]. The
++    /// vars to rename, in upstream's order, are those of the subtree's range
++    /// of positions under each symbol, sorted by position.
++    fn rename_decls(
++        &self,
++        symbols: &[Atom],
++        rename_map: &mut FxHashMap<Id, Id>,
++        index: &mut DeclIndex,
++    ) {
++        let mut found: Vec<((u32, u32), Id)> = Vec::new();
++        for sym in symbols {
++            if let Some(m) = index.by_sym.get_mut(sym) {
++                m.take_range(self.pre, self.end, &mut found);
+             }
+-            if rename_map.contains_key(id) {
++        }
++        found.sort_unstable_by_key(|(k, _)| *k);
++        let mut ids: Vec<Id> = Vec::with_capacity(found.len());
++        let mut seen = FxHashSet::default();
++        for (_, id) in found {
++            if rename_map.contains_key(&id) || !seen.insert(id.clone()) {
+                 continue;
+             }
++            ids.push(id);
++        }
++        #[cfg(debug_assertions)]
++        {
++            let mut upstream = Vec::new();
++            self.rename_decls_upstream(symbols, rename_map, &mut upstream);
++            debug_assert_eq!(ids, upstream);
++        }
+ 
++        for id in ids {
+             // We use _$ as prefix because other passes use `_` as prefix.
+             // (To avoid lots of renaming)
+             let sym = format!("_${}", id.0);
+@@ -229,10 +434,30 @@
+ 
+             rename_map.insert(id.clone(), (sym.into(), ctxt));
+         }
++    }
++
++    /// taintflow-rs patch: the ids upstream's `rename_decls` renames, in its
++    /// order, without renaming them (debug check of [Scope::rename_decls]).
++    #[cfg(debug_assertions)]
++    fn rename_decls_upstream(
++        &self,
++        symbols: &[Atom],
++        rename_map: &FxHashMap<Id, Id>,
++        out: &mut Vec<Id>,
++    ) {
++        for (id, _) in &self.vars {
++            if !symbols.contains(&id.0) {
++                continue;
++            }
++            if rename_map.contains_key(id) || out.contains(id) {
++                continue;
++            }
++            out.push(id.clone());
++        }
+ 
+         self.children
+             .iter()
+-            .for_each(|s| s.rename_decls(symbols, rename_map));
++            .for_each(|s| s.rename_decls_upstream(symbols, rename_map, out));
+     }
+ }
+ 
+diff -ruN a/src/destructuring.rs b/src/destructuring.rs
+--- a/src/destructuring.rs	2026-12-24 19:08:08.138444927 +0000
++++ b/src/destructuring.rs	2026-12-24 19:08:08.142428731 +0000
+@@ -1332,6 +1332,11 @@
+ #[derive(Default)]
+ struct DestructuringVisitor {
+     found: bool,
++    /// taintflow-rs patch: statements, expressions and patterns visited, spent
++    /// from `work_budget` by `should_handle`: every statement that contains a
++    /// pattern is walked once per enclosing statement list, quadratic in the
++    /// nesting depth.
++    visited: u64,
+ }
+ 
+ impl Visit for DestructuringVisitor {
+@@ -1341,14 +1346,17 @@
+         if self.found {
+             return;
+         }
++        self.visited += 1;
+ 
+         node.visit_children_with(self);
+     }
+ 
+     fn visit_stmt(&mut self, node: &Stmt) {
+-        if self.found {
++        // taintflow-rs patch: stop walking once the budget is spent.
++        if self.found || crate::work_budget::exceeded() {
+             return;
+         }
++        self.visited += 1;
+ 
+         node.visit_children_with(self);
+     }
+@@ -1357,6 +1365,7 @@
+         if self.found {
+             return;
+         }
++        self.visited += 1;
+ 
+         node.visit_children_with(self);
+     }
+@@ -1369,6 +1378,7 @@
+         if self.found {
+             return;
+         }
++        self.visited += 1;
+ 
+         match *node {
+             Pat::Ident(..) => {}
+@@ -1383,7 +1393,9 @@
+ 
+ impl Check for DestructuringVisitor {
+     fn should_handle(&self) -> bool {
+-        self.found
++        // taintflow-rs patch: once the budget is spent, nothing is handled
++        // any more (the caller discards the output).
++        crate::work_budget::spend(self.visited) && self.found
+     }
+ }
+ 
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-12-24 19:08:08.139158780 +0000
++++ b/src/lib.rs	2026-12-24 19:08:08.142916750 +0000
+@@ -34,6 +34,8 @@
+ mod sticky_regex;
+ pub mod template_literal;
+ pub mod typeof_symbol;
++// taintflow-rs patch.
++pub mod work_budget;
+ 
+ /// Compiles es2015 to es5.
+ ///
+diff -ruN a/src/work_budget.rs b/src/work_budget.rs
+--- a/src/work_budget.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/src/work_budget.rs	2026-12-24 19:08:08.143642487 +0000
+@@ -0,0 +1,51 @@
++//! taintflow-rs patch: a budget for the work of the passes of this crate
++//! that are superlinear in the nesting depth of the input.
++//!
++//! Block scoping copies the `var`s of every block into each enclosing scope,
++//! and destructuring's fast path walks every statement that contains a
++//! pattern once per enclosing statement list: both quadratic in the nesting
++//! depth (2 500 nested blocks of 40 `var`s each: over 10 s). They spend from
++//! this budget, per thread: [`VAR_COPY`] units per `var` of a block copied
++//! (with what goes with it: the copy is indexed, counted and dropped again)
++//! and one per node walked.
++//! Once it is spent they stop doing that work and the output is wrong:
++//! [`exceeded`] tells the caller to discard it. The default is unlimited.
++
++use std::cell::Cell;
++
++/// Units per `var` copied into an enclosing scope (measured: about 16 times
++/// the cost of a node walked by destructuring's fast path).
++pub const VAR_COPY: u64 = 16;
++
++thread_local! {
++    static LEFT: Cell<u64> = const { Cell::new(u64::MAX) };
++    static EXCEEDED: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Sets the budget of this thread for the passes that follow, and clears
++/// [`exceeded`].
++pub fn set(units: u64) {
++    LEFT.set(units);
++    EXCEEDED.set(false);
++}
++
++/// The budget ran out since the last [`set`]: the output of the passes is
++/// wrong.
++pub fn exceeded() -> bool {
++    EXCEEDED.get()
++}
++
++/// Spends `units`; `false` (from then on) once the budget is spent.
++pub(crate) fn spend(units: u64) -> bool {
++    if EXCEEDED.get() {
++        return false;
++    }
++    let left = LEFT.get();
++    if units > left {
++        LEFT.set(0);
++        EXCEEDED.set(true);
++        return false;
++    }
++    LEFT.set(left - units);
++    true
++}

@@ -34,19 +34,20 @@ fn spec_vectors() {
     );
     // The module vectors also carry `strict:true` on the descriptions of a
     // module (`strictDescriptions`); without it they are the same without.
-    let resolve = r#"__rt.intercept({type:"CallExpression",callee:()=>__rt.intercept({type:"MemberExpression",object:()=>new __rt.RValue(import.meta),property:()=>new __rt.RValue("resolve")}),arguments:()=>[new __rt.RValue("./a.js")]})"#;
+    // The module form passes the resolver itself (an intercepted member, not called).
+    let resolver = r#"__rt.intercept({type:"MemberExpression",object:()=>new __rt.RValue(import.meta),property:()=>new __rt.RValue("resolve")})"#;
     assert_eq!(
         module("import('./a.js', o); export {};"),
-        format!(r#"/* taintflow:transformed */__rt.intercept({{type:"CallExpression",callee:()=>new __rt.Identifier(()=>__dynImport),arguments:()=>[{resolve},new __rt.Identifier(()=>o)]}}).value;export{{}};"#)
+        format!(r#"/* taintflow:transformed */__rt.intercept({{type:"CallExpression",callee:()=>new __rt.Identifier(()=>__dynImport),arguments:()=>[new __rt.RValue("./a.js"),new __rt.Identifier(()=>o),{resolver}]}}).value;export{{}};"#)
     );
     assert_eq!(
         module("import('./a.js').then(f); export {};"),
-        format!(r#"/* taintflow:transformed */__rt.intercept({{type:"CallExpression",callee:()=>__rt.intercept({{type:"MemberExpression",object:()=>__rt.intercept({{type:"CallExpression",callee:()=>new __rt.Identifier(()=>__dynImport),arguments:()=>[{resolve},new __rt.Identifier(()=>undefined)]}}),property:()=>new __rt.RValue("then")}}),arguments:()=>[new __rt.Identifier(()=>f)]}}).value;export{{}};"#)
+        format!(r#"/* taintflow:transformed */__rt.intercept({{type:"CallExpression",callee:()=>__rt.intercept({{type:"MemberExpression",object:()=>__rt.intercept({{type:"CallExpression",callee:()=>new __rt.Identifier(()=>__dynImport),arguments:()=>[new __rt.RValue("./a.js"),new __rt.Identifier(()=>undefined),{resolver}]}}),property:()=>new __rt.RValue("then")}}),arguments:()=>[new __rt.Identifier(()=>f)]}}).value;export{{}};"#)
     );
 }
 
 /// The second argument as written, or `undefined`; never `?? undefined`;
-/// the module form has no third argument.
+/// the third argument is the URL in a script, the resolver in a module.
 #[test]
 fn arguments() {
     let s = |src| rewritten(src, SourceType::Script);
@@ -56,9 +57,10 @@ fn arguments() {
     assert_eq!(s("import(u,)"), r#"__dynImport(u,undefined,"https://example.test/s.js");"#);
     assert_eq!(s("import(u, o,)"), r#"__dynImport(u,o,"https://example.test/s.js");"#);
     assert_eq!(s("import(a + b, void 0)"), r#"__dynImport(a+b,void 0,"https://example.test/s.js");"#);
-    assert_eq!(m("import(u)"), "__dynImport(import.meta.resolve(u),undefined);");
-    assert_eq!(m("import(u, o)"), "__dynImport(import.meta.resolve(u),o);");
-    assert_eq!(m("import(`./${x}.js`)"), r#"__dynImport(import.meta.resolve("./".concat(x,".js")),undefined);"#);
+    assert_eq!(m("import(u)"), "__dynImport(u,undefined,import.meta.resolve);");
+    assert_eq!(m("import(u, o)"), "__dynImport(u,o,import.meta.resolve);");
+    assert_eq!(m("import(`./${x}.js`)"), r#"__dynImport("./".concat(x,".js"),undefined,import.meta.resolve);"#);
+    assert_eq!(m("import(import('a'))"), "__dynImport(__dynImport(\"a\",undefined,import.meta.resolve),undefined,import.meta.resolve);");
     // Nested, in every kind of function, in arguments of the rewritten call.
     assert_eq!(
         s("import(import('a'), import('b', c))"),
@@ -128,6 +130,7 @@ fn off_by_default() {
     }
     assert!(Options::new(SourceType::Script, "u.js").dynamic_import.is_none());
     assert!(FEATURES.contains(&"dynamic-import"));
+    assert!(FEATURES.contains(&"dynamic-import-resolver"));
 }
 
 /// Without `runtimeName` the helper call is intercepted under `taintflow`.
@@ -259,4 +262,38 @@ fn helper_is_not_the_runtime_name() {
     o.runtime_name = None;
     o.dynamic_import = Some(DynamicImport::new("__rt", URL));
     assert!(transform("import(a)", &o).is_ok());
+}
+
+/// `new import(x)` is a syntax error (an import call is not a
+/// MemberExpression), with or without the option; `new import.meta` and
+/// `new (import(x))` are not.
+#[test]
+fn new_import_is_a_parse_error() {
+    let want = |line, column| Error::Parse { message: "Cannot use new with import(...).".into(), line, column };
+    let mut off = opts(SourceType::Script);
+    off.dynamic_import = None;
+    for o in [opts(SourceType::Script), off] {
+        for (src, line, column) in [
+            ("new import(x)", 1, 4),
+            ("new import(x)(y)", 1, 4),
+            ("new import(x).y", 1, 4),
+            ("new import(x)`t`", 1, 4),
+            ("a;\nf(new  import('a', o))", 2, 7),
+            ("new (new import(x))", 1, 9),
+            ("function f() { return new import(x) }", 1, 26),
+        ] {
+            assert_eq!(transform(src, &o).unwrap_err(), want(line, column), "{src}");
+        }
+        for src in ["new (import(x))", "new (import(x).y)", "new a[import(x)]", "new f(import(x))", "new (import(x))(y)"] {
+            assert!(transform(src, &o).is_ok(), "{src}");
+        }
+    }
+    let mut m = opts(SourceType::Module);
+    assert_eq!(transform("new import(x); export {}", &m).unwrap_err(), want(1, 4));
+    for src in ["new import.meta; export {}", "new import.meta.resolve(x); export {}", "new import.meta.x(y); export {}"] {
+        assert!(transform(src, &m).is_ok(), "{src}");
+        m.dynamic_import = None;
+        assert!(transform(src, &m).is_ok(), "{src}");
+        m = opts(SourceType::Module);
+    }
 }

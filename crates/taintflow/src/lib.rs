@@ -99,7 +99,8 @@ pub struct Options {
     pub coercion_methods: bool,
     /// Dynamic import: every `import(spec[, opts])` becomes a call of the
     /// global `helper`, `helper(spec, opts, "<scriptUrl>")` in a script and
-    /// `helper(import.meta.resolve(spec), opts)` in a module, with `opts`
+    /// `helper(spec, opts, import.meta.resolve)` in a module (the resolver,
+    /// not called: the helper resolves), with `opts`
     /// the identifier `undefined` when the call has a single argument. The
     /// call is instrumented as any other. Also applied to a program that is
     /// already transformed. A spread argument (`import(...a)`) is an
@@ -221,7 +222,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// entry per option (`runtime-name`: [`Options::runtime_name`],
 /// `source-markers`: [`Options::source_markers`], `coercion-methods`:
 /// [`Options::coercion_methods`], `dynamic-import`:
-/// [`Options::dynamic_import`]).
+/// [`Options::dynamic_import`]; `dynamic-import-resolver`: its module form
+/// passes `import.meta.resolve` itself).
 pub const FEATURES: &[&str] = &[
     "script",
     "module",
@@ -235,6 +237,7 @@ pub const FEATURES: &[&str] = &[
     "source-markers",
     "coercion-methods",
     "dynamic-import",
+    "dynamic-import-resolver",
     // Post-pass options.
     // Source options.
 ];

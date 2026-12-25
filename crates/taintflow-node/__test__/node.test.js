@@ -244,13 +244,21 @@ test('dynamicImport: options', () => {
 });
 
 // The dynamic-import helper of the runtime contract: `spec` released and converted with
-// `String()`; with a base, a specifier `./x`, `../x` or `/x` is resolved against it; then
-// `import(spec)` or `import(spec, opts)`. Here the import itself is recorded instead.
+// `String()`; in a script (`base` a URL) a specifier `./x`, `../x` or `/x` is resolved
+// against it, in a module (`base` the module's `import.meta.resolve`) every specifier goes
+// through the resolver; a throw in conversion or resolution is a rejected promise, as with
+// `import()`; then `import(spec)` or `import(spec, opts)`. Here the import itself is
+// recorded instead.
 const DYN_HELPER = `
 globalThis.calls = [];
 globalThis.__dyn = function (spec, opts, base) {
-  spec = String(__rt.Flow.of(spec).release());
-  if (base !== undefined && /^(\\.{1,2})?\\//.test(spec)) spec = new URL(spec, base).href;
+  try {
+    spec = String(__rt.Flow.of(spec).release());
+    if (typeof base === 'function') spec = base(spec);
+    else if (base !== undefined && /^(\\.{1,2})?\\//.test(spec)) spec = new URL(spec, base).href;
+  } catch (e) {
+    return Promise.reject(e);
+  }
   calls.push({ spec, opts: opts === undefined ? 'none' : opts, n: arguments.length });
   return Promise.resolve({ spec });
 };`;
@@ -285,7 +293,7 @@ test('dynamicImport: script calls reach the helper with the resolved specifier',
   assert.equal(vm.runInContext('Object.getPrototypeOf(p3) === Promise.prototype', ctx), true);
 });
 
-test('dynamicImport: module calls reach the helper resolved by import.meta.resolve', () => {
+test('dynamicImport: module calls reach the helper with import.meta.resolve; failures reject', () => {
   const path = require('node:path');
   // vm.SourceTextModule needs --experimental-vm-modules: run in a child process.
   const script = `
@@ -293,7 +301,16 @@ test('dynamicImport: module calls reach the helper resolved by import.meta.resol
     const fs = require('node:fs');
     const path = require('node:path');
     const { transform } = require(${JSON.stringify(require.resolve('..'))});
-    const src = "var o = {}; var x = { y: 'c' }; export const p = [import('./a.js'), import('../b.js', o), import(x.y)];";
+    const src = \`
+      var log = [], o = {}, x = { y: './c' };
+      var bad = { toString() { log.push('toString'); throw new Error('boom'); } };
+      export const p = [import('./a.js'), import('../b.js', o), import(x.y)];
+      export const q = import('unknown-bare', (log.push('opts'), undefined));
+      q.catch((e) => log.push('caught ' + e.name));
+      export const r = import(bad, (log.push('opts2'), undefined));
+      r.catch((e) => log.push('caught ' + e.message));
+      log.push('rest');
+      export { log };\`;
     const { code } = transform(src, { sourceType: 'module', filename: 'm.js', runtimeName: '__rt', sourceMap: false,
       dynamicImport: { helper: '__dyn', scriptUrl: 'https://example.test/not-used.js' } });
     if (code.includes('not-used')) throw new Error('scriptUrl in a module: ' + code);
@@ -301,19 +318,31 @@ test('dynamicImport: module calls reach the helper resolved by import.meta.resol
     vm.runInContext(fs.readFileSync(${JSON.stringify(path.join(__dirname, 'fixtures', 'identity-runtime.js'))}, 'utf8') +
       ${JSON.stringify(TAINT_RUNTIME + DYN_HELPER)}, ctx);
     const m = new vm.SourceTextModule(code, { context: ctx, identifier: 'https://example.test/dir/m.js',
-      initializeImportMeta(meta) { meta.resolve = (s) => new URL(s, 'https://example.test/dir/m.js').href; } });
+      initializeImportMeta(meta) {
+        // As a host resolver: relative and absolute URLs only; a bare specifier throws.
+        meta.resolve = (s) => {
+          if (!/^(\\.{1,2})?\\//.test(s) && !/^[a-z]+:/.test(s)) throw new TypeError('cannot resolve ' + s);
+          return new URL(s, 'https://example.test/dir/m.js').href;
+        };
+      } });
     (async () => {
       await m.link(() => { throw new Error('no static imports'); });
       await m.evaluate();
-      process.stdout.write(vm.runInContext('JSON.stringify(calls)', ctx));
+      await Promise.allSettled([m.namespace.q, m.namespace.r]);
+      process.stdout.write(JSON.stringify([JSON.parse(vm.runInContext('JSON.stringify(calls)', ctx)), m.namespace.p.length]) + '\\n');
+      process.stdout.write(JSON.stringify(m.namespace.log));
     })().catch((e) => { console.error(e); process.exit(1); });`;
   const r = require('node:child_process').spawnSync(process.execPath, ['--experimental-vm-modules', '--no-warnings', '-e', script], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
-  assert.deepEqual(JSON.parse(r.stdout), [
-    { spec: 'https://example.test/dir/a.js', opts: 'none', n: 2 },
-    { spec: 'https://example.test/b.js', opts: {}, n: 2 },
-    { spec: 'https://example.test/dir/c', opts: 'none', n: 2 },
-  ]);
+  const [calls, log] = r.stdout.split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(calls, [[
+    { spec: 'https://example.test/dir/a.js', opts: 'none', n: 3 },
+    { spec: 'https://example.test/b.js', opts: {}, n: 3 },
+    { spec: 'https://example.test/dir/c', opts: 'none', n: 3 },
+  ], 3]);
+  // Options are evaluated before the specifier is converted; failures reject (the module
+  // goes on) instead of throwing synchronously.
+  assert.deepEqual(log, ['opts', 'opts2', 'toString', 'rest', 'caught TypeError', 'caught boom']);
 });
 
 test('values that are not JSON are described like the others', () => {

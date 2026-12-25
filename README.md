@@ -171,7 +171,7 @@ Pre-passes (on the program as parsed, before anything changes it):
 |---|---|---|---|---|
 | `sourceMarkers` | `source_markers` | `{scriptId: string}` | absent | `source-markers` |
 | `coercionMethods` | `coercion_methods` | boolean | `false` | `coercion-methods` |
-| `dynamicImport` | `dynamic_import` | `{helper: string, scriptUrl: string}` | absent | `dynamic-import` |
+| `dynamicImport` | `dynamic_import` | `{helper: string, scriptUrl: string}` | absent | `dynamic-import`, `dynamic-import-resolver` |
 
 - `sourceMarkers`: source markers for `Function.prototype.toString`, so that a runtime can
   give back the original text of an instrumented function. Every function of the source
@@ -224,12 +224,15 @@ Pre-passes (on the program as parsed, before anything changes it):
   observe it; with the option it becomes a call of the global function `helper`, which
   resolves the specifier and imports it. In a classic script
   `helper(spec, opts, "<scriptUrl>")` (`scriptUrl` as a string literal, the base for
-  relative specifiers), in a module `helper(import.meta.resolve(spec), opts)` (no third
-  argument; `scriptUrl` is not used). `opts` is the second argument as written, or the
+  relative specifiers), in a module `helper(spec, opts, import.meta.resolve)` (the
+  module's resolver itself, not called; `scriptUrl` is not used). The helper converts and
+  resolves the specifier, so a specifier whose conversion throws or that cannot be
+  resolved gives a rejected promise, as a native `import()` does, after `opts` has been
+  evaluated (the order of `import()`: specifier, options, then `ToString`). `opts` is the second argument as written, or the
   identifier `undefined` when the call has only a specifier, so that the helper can call
   `import(spec)` when `opts === undefined` and `import(spec, opts)` otherwise:
   `import(u)` → `__dynImport(u,undefined,"https://example.test/s.js")`. The new call (and
-  `import.meta.resolve(…)`) is then instrumented as any other call, its arguments
+  the `import.meta.resolve` member) is then instrumented as any other call, its arguments
   included. Phased imports (`import.source(…)`, `import.defer(…)`) are left as they are.
   Runs after the source markers and the coercion methods (a marker before `import(…)`
   stays before the new call), and also on a program that already carries the
@@ -290,6 +293,7 @@ later versions add entries, so check for the ones you need rather than comparing
 | `source-markers` | the option `sourceMarkers` |
 | `coercion-methods` | the option `coercionMethods` |
 | `dynamic-import` | the option `dynamicImport` |
+| `dynamic-import-resolver` | its module form passes `import.meta.resolve` to the helper (`helper(spec, opts, import.meta.resolve)`); builds without it emit `helper(import.meta.resolve(spec), opts)` |
 
 Key order in any frame is not significant.
 
@@ -468,9 +472,9 @@ Details and numbers: [docs/perf.md](docs/perf.md).
   emits invalid code for it).
 - With `dynamicImport`, the generated `helper` and `undefined` identifiers refer to local
   bindings of those names where the code declares them (as in the Babel pipeline).
-- With `dynamicImport`, the module form evaluates `import.meta.resolve(spec)` first, so an
-  invalid specifier throws synchronously where a native `import()` returns a rejected
-  promise (as in the Babel pipeline).
+- `new import(x)` (also `new import(x).y`) is a `Parse` error
+  ("Cannot use new with import(...)."), as in Babel and ECMAScript; `new (import(x))` and
+  `new import.meta` are accepted.
 - Top-level await: nodes whose operands contain `await` are not intercepted
   (the receiver of a method call is preserved).
 - Only the marker comment (and, with `sourceMarkers`, the source markers) survives; other

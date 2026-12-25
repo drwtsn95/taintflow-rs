@@ -45,10 +45,55 @@ pub(crate) fn parse(
         }
     }
     // A recoverable error is still a syntax error for Babel.
-    match recovered.first() {
-        Some(e) => Err(to_error(cm, e)),
-        None => Ok(program),
+    if let Some(e) = recovered.first() {
+        return Err(to_error(cm, e));
     }
+    // Cheap pre-check: only a source with `import` can have `new import(…)`.
+    if fm.src.contains("import") {
+        if let Some(lo) = new_import(&program) {
+            let loc = cm.lookup_char_pos(lo);
+            return Err(Error::Parse { message: NEW_IMPORT.into(), line: loc.line as u32, column: loc.col.0 as u32 });
+        }
+    }
+    Ok(program)
+}
+
+/// Babel's message for `new import(…)`.
+const NEW_IMPORT: &str = "Cannot use new with import(...).";
+
+/// Start of the first `import(…)` that is the head of the callee of a `new`
+/// without parentheses (`new import(x)`, `new import(x).y`): an import call
+/// is not a MemberExpression, so ECMAScript refuses it; the parser takes it
+/// as `new (import(x))`. `new import.meta` is valid (a MetaProperty is a
+/// MemberExpression), as is `new (import(x))`.
+fn new_import(program: &Program) -> Option<BytePos> {
+    use swc_core::ecma::ast::{Callee, Expr, NewExpr};
+    struct V(Option<BytePos>);
+    impl Visit for V {
+        fn visit_new_expr(&mut self, n: &NewExpr) {
+            let mut e = &*n.callee;
+            loop {
+                e = match e {
+                    Expr::Member(m) => &m.obj,
+                    Expr::Call(c) => match &c.callee {
+                        Callee::Expr(callee) => callee,
+                        Callee::Import(_) => {
+                            let lo = c.span.lo;
+                            self.0 = Some(self.0.map_or(lo, |p| p.min(lo)));
+                            break;
+                        }
+                        Callee::Super(_) => break,
+                    },
+                    Expr::TaggedTpl(t) => &t.tag,
+                    _ => break,
+                };
+            }
+            n.visit_children_with(self);
+        }
+    }
+    let mut v = V(None);
+    program.visit_with(&mut v);
+    v.0
 }
 
 /// Starts of plain function declarations that are the clause of an `if` in

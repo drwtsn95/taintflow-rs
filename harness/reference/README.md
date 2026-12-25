@@ -67,7 +67,7 @@ reading of the specification.
 - `dynamicImport` (`dynamic-import.js`): a plugin after the coercion methods' whose
   `CallExpression` visitor (on enter) runs in the main traversal of the first transform,
   before preset-env's plugins for the same node. A call with the callee `Import` becomes
-  `helper(spec, opts, "<scriptUrl>")` in a script and `helper(import.meta.resolve(spec), opts)`
+  `helper(spec, opts, "<scriptUrl>")` in a script and `helper(spec, opts, import.meta.resolve)`
   in a module (the program's `sourceType`), `opts` being the second argument as written or
   the identifier `undefined`; through `replaceWith`, which keeps a source marker on the new
   call. It does not check the transformation marker. `helper` is validated as `runtimeName`

@@ -6,7 +6,8 @@
 // enter and before preset-env's plugins for the same node.
 //
 // `import(spec[, opts])` becomes `helper(spec, opts, "<scriptUrl>")` in a script and
-// `helper(import.meta.resolve(spec), opts)` in a module (by the program's `sourceType`),
+// `helper(spec, opts, import.meta.resolve)` in a module (by the program's `sourceType`; the
+// resolver itself, not called),
 // with `opts` the second argument as written or the identifier `undefined` when there is
 // none; a spread argument throws, as the Rust side refuses it (Babel's own parser refuses it
 // already). `replaceWith` keeps the comments of the call (a source marker) on the new call.
@@ -40,10 +41,10 @@ function dynamicImportPlugin(options, runtimeName) {
                 if (path.node.arguments.some((a) => t.isSpreadElement(a))) throw path.buildCodeFrameError("`import()` requires exactly one or two arguments");
                 const [spec, opts] = path.node.arguments;
                 const second = opts ?? t.identifier("undefined");
-                const args = state.file.ast.program.sourceType === "module"
-                    ? [t.callExpression(t.memberExpression(t.metaProperty(t.identifier("import"), t.identifier("meta")),
-                        t.identifier("resolve")), [spec]), second]
-                    : [spec, second, t.stringLiteral(scriptUrl)];
+                const base = state.file.ast.program.sourceType === "module"
+                    ? t.memberExpression(t.metaProperty(t.identifier("import"), t.identifier("meta")), t.identifier("resolve"))
+                    : t.stringLiteral(scriptUrl);
+                const args = [spec, second, base];
                 path.replaceWith(t.callExpression(t.identifier(helper), args));
             },
         },

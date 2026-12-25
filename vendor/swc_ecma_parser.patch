@@ -1,6 +1,6 @@
 diff -ruN a/src/error.rs b/src/error.rs
---- a/src/error.rs	2026-12-25 02:26:24.456809966 +0000
-+++ b/src/error.rs	2026-12-25 02:26:24.462601257 +0000
+--- a/src/error.rs	2026-12-25 02:31:10.988855188 +0000
++++ b/src/error.rs	2026-12-25 02:31:10.996060837 +0000
 @@ -68,6 +68,8 @@
      SetterReturnType,
  
@@ -38,9 +38,25 @@ diff -ruN a/src/error.rs b/src/error.rs
                  format!("'{modifier}' modifier cannot be used with a private identifier").into()
              }
 diff -ruN a/src/lexer/mod.rs b/src/lexer/mod.rs
---- a/src/lexer/mod.rs	2026-12-25 02:26:24.457473227 +0000
-+++ b/src/lexer/mod.rs	2026-12-25 02:26:24.463122784 +0000
-@@ -1785,6 +1785,16 @@
+--- a/src/lexer/mod.rs	2026-12-25 02:31:10.989902390 +0000
++++ b/src/lexer/mod.rs	2026-12-25 02:31:10.996597153 +0000
+@@ -1739,6 +1739,15 @@
+                 let first_c = if c == '0' {
+                     match self.cur() {
+                         Some(next) if (next as char).is_digit(8) => c,
++                        // taintflow patch: `\0` before `8` or `9` is a
++                        // LegacyOctalEscapeSequence (`\08` is `\0` and `8`).
++                        Some(b'8' | b'9') => {
++                            if in_template {
++                                self.error(start, SyntaxError::LegacyOctal)?
++                            }
++                            self.emit_strict_mode_error(start, SyntaxError::LegacyOctal);
++                            return Ok(Some(CodePoint::from_char('\u{0000}')));
++                        }
+                         // \0 is not an octal literal nor decimal literal.
+                         _ => return Ok(Some(CodePoint::from_char('\u{0000}'))),
+                     }
+@@ -1785,6 +1794,16 @@
  
                  return Ok(CodePoint::from_u32(value as u32));
              }
@@ -58,8 +74,8 @@ diff -ruN a/src/lexer/mod.rs b/src/lexer/mod.rs
          };
  
 diff -ruN a/src/parser/class_and_fn.rs b/src/parser/class_and_fn.rs
---- a/src/parser/class_and_fn.rs	2026-12-25 02:26:24.458282621 +0000
-+++ b/src/parser/class_and_fn.rs	2026-12-25 02:26:24.463807177 +0000
+--- a/src/parser/class_and_fn.rs	2026-12-25 02:31:10.991201877 +0000
++++ b/src/parser/class_and_fn.rs	2026-12-25 02:31:10.997272839 +0000
 @@ -13,7 +13,7 @@
          util::{is_ts_ambient_initializer, IsInvalidClassName, IsSimpleParameterList},
          BoundaryContext, FunctionKind, StatementContext, SyntaxContext, TypeContext,
@@ -124,8 +140,8 @@ diff -ruN a/src/parser/class_and_fn.rs b/src/parser/class_and_fn.rs
      block
          .stmts
 diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
---- a/src/parser/expr.rs	2026-12-25 02:26:24.458648375 +0000
-+++ b/src/parser/expr.rs	2026-12-25 02:26:24.464001577 +0000
+--- a/src/parser/expr.rs	2026-12-25 02:31:10.991766520 +0000
++++ b/src/parser/expr.rs	2026-12-25 02:31:10.997473482 +0000
 @@ -153,7 +153,12 @@
          all(debug_assertions, feature = "tracing-spans"),
          tracing::instrument(level = "debug", skip_all)
@@ -268,8 +284,8 @@ diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
  
      /// Returns `(left, Some(next_prec))` or `(expr, None)`.
 diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
---- a/src/parser/mod.rs	2026-12-25 02:26:24.459290584 +0000
-+++ b/src/parser/mod.rs	2026-12-25 02:26:24.464506901 +0000
+--- a/src/parser/mod.rs	2026-12-25 02:31:10.992805355 +0000
++++ b/src/parser/mod.rs	2026-12-25 02:31:10.997971641 +0000
 @@ -161,9 +161,66 @@
      program_parse_mode: ProgramParseMode,
      #[cfg(feature = "flow")]
@@ -348,8 +364,8 @@ diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
  
          // consume EOF
 diff -ruN a/src/parser/pat.rs b/src/parser/pat.rs
---- a/src/parser/pat.rs	2026-12-25 02:26:24.459656558 +0000
-+++ b/src/parser/pat.rs	2026-12-25 02:26:24.464768987 +0000
+--- a/src/parser/pat.rs	2026-12-25 02:31:10.993284867 +0000
++++ b/src/parser/pat.rs	2026-12-25 02:31:10.998237946 +0000
 @@ -368,6 +368,10 @@
                              match prop {
                                  PropOrSpread::Prop(prop) => match *prop {
@@ -394,8 +410,8 @@ diff -ruN a/src/parser/pat.rs b/src/parser/pat.rs
          Ok(params)
      }
 diff -ruN a/src/parser/stmt.rs b/src/parser/stmt.rs
---- a/src/parser/stmt.rs	2026-12-25 02:26:24.459985989 +0000
-+++ b/src/parser/stmt.rs	2026-12-25 02:26:24.464993858 +0000
+--- a/src/parser/stmt.rs	2026-12-25 02:31:10.993626112 +0000
++++ b/src/parser/stmt.rs	2026-12-25 02:31:10.998473158 +0000
 @@ -287,7 +287,11 @@
              let decl = if should_include_in {
                  with_grammar_context!(self, [+In, ?Yield, ?Await], |p| p.parse_var_declarator(for_loop, kind))

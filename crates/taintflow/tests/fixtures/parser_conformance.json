@@ -35,6 +35,8 @@
   {"group":"templateEscape89","src":"`${x}\\9`;","script":false,"module":false},
   {"group":"templateEscape89","src":"f`\\8`;","script":true,"module":true},
   {"group":"templateEscape89","src":"f`\\9${x}`;","script":true,"module":true},
+  {"group":"legacyOctal08","src":"f`\\08`;","script":true,"module":true},
+  {"group":"legacyOctal08","src":"`\\08`;","script":false,"module":false},
   {"group":"templateEscape89","src":"`\\01`;","script":false,"module":false},
   {"group":"templateEscape89","src":"f`\\01`;","script":true,"module":true},
   {"group":"templateEscape89","src":"`\\0`;","script":true,"module":true},
@@ -51,5 +53,15 @@
   {"group":"templateEscape89","src":"(function(){ `\\8` })","script":false,"module":false},
   {"group":"templateEscape89","src":"new f`\\9`;","script":true,"module":true},
   {"group":"templateEscape89","src":"f.g`\\8`;","script":true,"module":true},
-  {"group":"templateEscape89","src":"a?.b`\\8`;","script":false,"module":false}
+  {"group":"templateEscape89","src":"a?.b`\\8`;","script":false,"module":false},
+  {"group":"legacyOctal08","src":"\"\\08\";","script":true,"module":false},
+  {"group":"legacyOctal08","src":"\"use strict\"; \"\\08\";","script":false,"module":false},
+  {"group":"legacyOctal08","src":"\"use strict\"; \"\\09\";","script":false,"module":false},
+  {"group":"legacyOctal08","src":"\"use strict\"; \"\\0\";","script":true,"module":true},
+  {"group":"legacyOctal08","src":"\"use strict\"; \"\\0a\";","script":true,"module":true},
+  {"group":"legacyOctal08","src":"\"use strict\"; \"\\\\08\";","script":true,"module":true},
+  {"group":"legacyOctal08","src":"function f(){ \"use strict\"; return \"\\08\"; }","script":false,"module":false},
+  {"group":"legacyOctal08","src":"\"use strict\"; '\\00';","script":false,"module":false},
+  {"group":"legacyOctal08","src":"\"use strict\"; \"\\0\" + 8;","script":true,"module":true},
+  {"group":"legacyOctal08","src":"function f(){ \"\\08\"; }","script":true,"module":false}
 ]

@@ -26,6 +26,8 @@ const SLOPPY_ONLY: &[&str] = &[
     "var s = '\\01';",
     "var s = '\\8';",
     "var s = '\\9';",
+    "var s = '\\08';",
+    "var s = '\\09';",
     "delete x;",
     "delete (x);",
     "function f(a, a) {}",

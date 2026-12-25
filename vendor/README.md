@@ -97,6 +97,8 @@ Each is covered by cases of `crates/taintflow/tests/fixtures/parser_conformance.
 - `\8` and `\9` in a template: refused in an untagged template, sloppy code too; in a
   tagged one the cooked string is undefined (as for `\01` or `\xg`), where upstream
   accepted both and cooked them as `8` and `9`.
+- `\08` and `\09` (`\0` before `8` or `9`, a legacy octal escape): refused in strict
+  code and in an untagged template, as `\01` is; upstream read them as `\0` and a digit.
 
 ### Re-applying on an swc upgrade
 

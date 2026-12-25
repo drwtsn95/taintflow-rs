@@ -1,6 +1,6 @@
 diff -ruN a/src/error.rs b/src/error.rs
---- a/src/error.rs	2026-12-25 02:31:10.988855188 +0000
-+++ b/src/error.rs	2026-12-25 02:31:10.996060837 +0000
+--- a/src/error.rs	2026-12-25 02:38:41.673675786 +0000
++++ b/src/error.rs	2026-12-25 02:38:41.679189029 +0000
 @@ -68,6 +68,8 @@
      SetterReturnType,
  
@@ -38,8 +38,8 @@ diff -ruN a/src/error.rs b/src/error.rs
                  format!("'{modifier}' modifier cannot be used with a private identifier").into()
              }
 diff -ruN a/src/lexer/mod.rs b/src/lexer/mod.rs
---- a/src/lexer/mod.rs	2026-12-25 02:31:10.989902390 +0000
-+++ b/src/lexer/mod.rs	2026-12-25 02:31:10.996597153 +0000
+--- a/src/lexer/mod.rs	2026-12-25 02:38:41.674307574 +0000
++++ b/src/lexer/mod.rs	2026-12-25 02:38:41.679714373 +0000
 @@ -1739,6 +1739,15 @@
                  let first_c = if c == '0' {
                      match self.cur() {
@@ -74,8 +74,8 @@ diff -ruN a/src/lexer/mod.rs b/src/lexer/mod.rs
          };
  
 diff -ruN a/src/parser/class_and_fn.rs b/src/parser/class_and_fn.rs
---- a/src/parser/class_and_fn.rs	2026-12-25 02:31:10.991201877 +0000
-+++ b/src/parser/class_and_fn.rs	2026-12-25 02:31:10.997272839 +0000
+--- a/src/parser/class_and_fn.rs	2026-12-25 02:38:41.675091036 +0000
++++ b/src/parser/class_and_fn.rs	2026-12-25 02:38:41.680408616 +0000
 @@ -13,7 +13,7 @@
          util::{is_ts_ambient_initializer, IsInvalidClassName, IsSimpleParameterList},
          BoundaryContext, FunctionKind, StatementContext, SyntaxContext, TypeContext,
@@ -98,7 +98,18 @@ diff -ruN a/src/parser/class_and_fn.rs b/src/parser/class_and_fn.rs
              if p.syntax().flow() && body.is_none() && !p.type_ctx().contains(TypeContext::InDeclare)
              {
                  p.emit_err(p.input().cur_span(), SyntaxError::TS1005);
-@@ -2294,6 +2300,40 @@
+@@ -740,7 +746,9 @@
+             is_simple_parameter_list,
+             |p, is_simple_parameter_list| {
+                 if p.input().is(Token::LBrace) {
+-                    p.parse_block(false)
++                    // taintflow patch: an arrow body has a directive prologue
++                    // too (`() => { "use strict"; … }` is strict code).
++                    p.parse_block(true)
+                         .map(|block_stmt| {
+                             if !is_simple_parameter_list {
+                                 if let Some(span) = has_use_strict(&block_stmt) {
+@@ -2294,6 +2302,40 @@
      FunctionBody { span, stmts }
  }
  
@@ -139,9 +150,38 @@ diff -ruN a/src/parser/class_and_fn.rs b/src/parser/class_and_fn.rs
  fn has_use_strict(block: &BlockStmt) -> Option<Span> {
      block
          .stmts
+diff -ruN a/src/parser/context.rs b/src/parser/context.rs
+--- a/src/parser/context.rs	2026-12-25 02:38:41.675281198 +0000
++++ b/src/parser/context.rs	2026-12-25 02:38:41.680638778 +0000
+@@ -48,14 +48,25 @@
+ /// loop. The loop does not carry a runtime grammar selector for every item.
+ pub(super) trait BlockBodyItem: From<swc_ecma_ast::Stmt> {
+     const GRAMMAR: StatementGrammar;
++    /// taintflow patch: the statement, if the item is one.
++    fn as_stmt(&self) -> Option<&swc_ecma_ast::Stmt>;
+ }
+ 
+ impl BlockBodyItem for swc_ecma_ast::Stmt {
+     const GRAMMAR: StatementGrammar = StatementGrammar::StatementListItem;
++    fn as_stmt(&self) -> Option<&swc_ecma_ast::Stmt> {
++        Some(self)
++    }
+ }
+ 
+ impl BlockBodyItem for swc_ecma_ast::ModuleItem {
+     const GRAMMAR: StatementGrammar = StatementGrammar::ModuleItem;
++    fn as_stmt(&self) -> Option<&swc_ecma_ast::Stmt> {
++        match self {
++            swc_ecma_ast::ModuleItem::Stmt(s) => Some(s),
++            _ => None,
++        }
++    }
+ }
+ 
+ bitflags::bitflags! {
 diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
---- a/src/parser/expr.rs	2026-12-25 02:31:10.991766520 +0000
-+++ b/src/parser/expr.rs	2026-12-25 02:31:10.997473482 +0000
+--- a/src/parser/expr.rs	2026-12-25 02:38:41.675429154 +0000
++++ b/src/parser/expr.rs	2026-12-25 02:38:41.680718789 +0000
 @@ -153,7 +153,12 @@
          all(debug_assertions, feature = "tracing-spans"),
          tracing::instrument(level = "debug", skip_all)
@@ -284,8 +324,8 @@ diff -ruN a/src/parser/expr.rs b/src/parser/expr.rs
  
      /// Returns `(left, Some(next_prec))` or `(expr, None)`.
 diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
---- a/src/parser/mod.rs	2026-12-25 02:31:10.992805355 +0000
-+++ b/src/parser/mod.rs	2026-12-25 02:31:10.997971641 +0000
+--- a/src/parser/mod.rs	2026-12-25 02:38:41.676054329 +0000
++++ b/src/parser/mod.rs	2026-12-25 02:38:41.681198140 +0000
 @@ -161,9 +161,66 @@
      program_parse_mode: ProgramParseMode,
      #[cfg(feature = "flow")]
@@ -364,8 +404,8 @@ diff -ruN a/src/parser/mod.rs b/src/parser/mod.rs
  
          // consume EOF
 diff -ruN a/src/parser/pat.rs b/src/parser/pat.rs
---- a/src/parser/pat.rs	2026-12-25 02:31:10.993284867 +0000
-+++ b/src/parser/pat.rs	2026-12-25 02:31:10.998237946 +0000
+--- a/src/parser/pat.rs	2026-12-25 02:38:41.676407648 +0000
++++ b/src/parser/pat.rs	2026-12-25 02:38:41.681452932 +0000
 @@ -368,6 +368,10 @@
                              match prop {
                                  PropOrSpread::Prop(prop) => match *prop {
@@ -410,8 +450,8 @@ diff -ruN a/src/parser/pat.rs b/src/parser/pat.rs
          Ok(params)
      }
 diff -ruN a/src/parser/stmt.rs b/src/parser/stmt.rs
---- a/src/parser/stmt.rs	2026-12-25 02:31:10.993626112 +0000
-+++ b/src/parser/stmt.rs	2026-12-25 02:31:10.998473158 +0000
+--- a/src/parser/stmt.rs	2026-12-25 02:38:41.676740295 +0000
++++ b/src/parser/stmt.rs	2026-12-25 02:38:41.681697633 +0000
 @@ -287,7 +287,11 @@
              let decl = if should_include_in {
                  with_grammar_context!(self, [+In, ?Yield, ?Await], |p| p.parse_var_declarator(for_loop, kind))
@@ -492,11 +532,10 @@ diff -ruN a/src/parser/stmt.rs b/src/parser/stmt.rs
  
              match cur {
                  Some(mut cur) => {
-@@ -1933,6 +1945,16 @@
-         &mut self,
+@@ -1934,6 +1946,16 @@
          grammar: StatementGrammar,
          handle_import_export: impl Fn(&mut Self, Vec<Decorator>) -> PResult<Type>,
-+    ) -> PResult<Type> {
+     ) -> PResult<Type> {
 +        // taintflow patch: one level of nesting.
 +        self.nest(|p| p.parse_stmt_like_unnested(grammar, handle_import_export))
 +    }
@@ -506,6 +545,115 @@ diff -ruN a/src/parser/stmt.rs b/src/parser/stmt.rs
 +        &mut self,
 +        grammar: StatementGrammar,
 +        handle_import_export: impl Fn(&mut Self, Vec<Decorator>) -> PResult<Type>,
-     ) -> PResult<Type> {
++    ) -> PResult<Type> {
          trace_cur!(self, parse_stmt_like);
  
+         debug_tracing!(self, "parse_stmt_like");
+@@ -2314,16 +2336,6 @@
+ 
+         let mut stmts = Vec::with_capacity(8);
+ 
+-        let has_strict_directive = allow_directives && self.input.cur() == Token::Str && {
+-            let token_span = self.input.cur_span();
+-            if token_span.hi.0 - token_span.lo.0 == 12 {
+-                let cur_str = self.input.iter.read_string(token_span);
+-                cur_str == "\"use strict\"" || cur_str == "'use strict'"
+-            } else {
+-                false
+-            }
+-        };
+-
+         let parse_stmts = |p: &mut Self, stmts: &mut Vec<Type>| -> PResult<()> {
+             if let Some(end) = end {
+                 loop {
+@@ -2353,8 +2365,61 @@
+             Ok(())
+         };
+ 
+-        if has_strict_directive {
+-            self.do_inside_of_context(Context::Strict, |p| parse_stmts(p, &mut stmts))?;
++        if allow_directives && !self.ctx().contains(Context::Strict) {
++            // taintflow patch: upstream made the body strict only for a first
++            // statement starting with a `"use strict"` token. Any directive of
++            // the prologue makes it strict, from that directive on; a legacy
++            // octal or `\8`/`\9` escape in an earlier directive is then an error
++            // too (ECMAScript 12.9.4.1); a string that continues (`"use strict"
++            // + x`) is no directive.
++            let mut legacy_escape = None;
++            let mut use_strict = false;
++            while self.input.cur() == Token::Str {
++                let token_span = self.input.cur_span();
++                if token_span.hi.0 - token_span.lo.0 == 12 {
++                    let cur_str = self.input.iter.read_string(token_span);
++                    if cur_str == "\"use strict\"" || cur_str == "'use strict'" {
++                        use_strict = true;
++                        break;
++                    }
++                }
++                let stmt = self.parse_stmt_like(Type::GRAMMAR, &handle_import_export)?;
++                let directive = match stmt.as_stmt() {
++                    Some(Stmt::Expr(e)) => match &*e.expr {
++                        Expr::Lit(Lit::Str(s)) => Some(s),
++                        _ => None,
++                    },
++                    _ => None,
++                };
++                let Some(directive) = directive else {
++                    stmts.push(stmt);
++                    break;
++                };
++                if legacy_escape.is_none()
++                    && directive.raw.as_ref().is_some_and(|raw| has_legacy_escape(raw))
++                {
++                    legacy_escape = Some(directive.span);
++                }
++                stmts.push(stmt);
++            }
++            if use_strict {
++                let stmt = self.do_inside_of_context(Context::Strict, |p| {
++                    p.parse_stmt_like(Type::GRAMMAR, &handle_import_export)
++                })?;
++                // Not a directive if the string continues (`"use strict" + x`).
++                let directive = stmt.as_stmt().is_some_and(|s| s.is_use_strict());
++                stmts.push(stmt);
++                if directive {
++                    if let Some(span) = legacy_escape {
++                        self.emit_err(span, SyntaxError::LegacyOctal);
++                    }
++                    self.do_inside_of_context(Context::Strict, |p| parse_stmts(p, &mut stmts))?;
++                } else {
++                    parse_stmts(self, &mut stmts)?;
++                }
++            } else {
++                parse_stmts(self, &mut stmts)?;
++            }
+         } else {
+             parse_stmts(self, &mut stmts)?;
+         };
+@@ -2363,6 +2428,26 @@
+     }
+ }
+ 
++/// taintflow patch: whether the raw text of a string literal has a legacy
++/// octal escape (`\01`, `\08`) or a `\8`/`\9` escape.
++fn has_legacy_escape(raw: &str) -> bool {
++    let b = raw.as_bytes();
++    let mut i = 0;
++    while i + 1 < b.len() {
++        if b[i] == b'\\' {
++            match b[i + 1] {
++                b'1'..=b'9' => return true,
++                b'0' if b.get(i + 2).is_some_and(u8::is_ascii_digit) => return true,
++                _ => {}
++            }
++            i += 2;
++        } else {
++            i += 1;
++        }
++    }
++    false
++}
++
+ fn handle_import_export<I: Tokens>(p: &mut Parser<I>, _: Vec<Decorator>) -> PResult<Stmt> {
+     let start = p.cur_pos();
+     if p.input().is(Token::Import) && peek!(p).is_some_and(|peek| peek == Token::LParen) {

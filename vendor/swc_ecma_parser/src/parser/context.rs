@@ -48,14 +48,25 @@ impl StatementGrammar {
 /// loop. The loop does not carry a runtime grammar selector for every item.
 pub(super) trait BlockBodyItem: From<swc_ecma_ast::Stmt> {
     const GRAMMAR: StatementGrammar;
+    /// taintflow patch: the statement, if the item is one.
+    fn as_stmt(&self) -> Option<&swc_ecma_ast::Stmt>;
 }
 
 impl BlockBodyItem for swc_ecma_ast::Stmt {
     const GRAMMAR: StatementGrammar = StatementGrammar::StatementListItem;
+    fn as_stmt(&self) -> Option<&swc_ecma_ast::Stmt> {
+        Some(self)
+    }
 }
 
 impl BlockBodyItem for swc_ecma_ast::ModuleItem {
     const GRAMMAR: StatementGrammar = StatementGrammar::ModuleItem;
+    fn as_stmt(&self) -> Option<&swc_ecma_ast::Stmt> {
+        match self {
+            swc_ecma_ast::ModuleItem::Stmt(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 bitflags::bitflags! {

@@ -746,7 +746,9 @@ impl<I: Tokens> Parser<I> {
             is_simple_parameter_list,
             |p, is_simple_parameter_list| {
                 if p.input().is(Token::LBrace) {
-                    p.parse_block(false)
+                    // taintflow patch: an arrow body has a directive prologue
+                    // too (`() => { "use strict"; … }` is strict code).
+                    p.parse_block(true)
                         .map(|block_stmt| {
                             if !is_simple_parameter_list {
                                 if let Some(span) = has_use_strict(&block_stmt) {

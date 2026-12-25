@@ -213,3 +213,41 @@ test("assignLocation: the vector, compound and bound forms", () => {
     assert.equal(refTaintOnly("location = u", {...S, options: {runtimeName: "__rt"}}).code, "/* taintflow:transformed */location=u;");
     assert.throws(() => refTaintOnly("location = u", {...S, options: {assignLocation: "yes"}}), /invalid assignLocation/);
 });
+
+test("forIn: the vectors, labels, heads, names; ES5 output keeps only the temporaries as const", () => {
+    const {es5Check} = require("../lib/es5check.js");
+    const FI = {runtimeName: "__rt", forIn: true};
+    const fi = (src, options = FI) => refTaintOnly(src, {...S, options}).code.replace("/* taintflow:transformed */", "");
+    const shape = (right, labels, left, body) =>
+        `{const _tfForInObject=${right};${labels}for(const _tfForInKey in __rt.forInObject(_tfForInObject)){${left};{${body}}}}`;
+    const KEY = "__rt.forInKey(_tfForInObject,_tfForInKey)";
+    assert.equal(fi("for (var k in o) f(k);"),
+        shape("o", "", `var k=${KEY}`, '__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>f),arguments:()=>[new __rt.Identifier(()=>k)]}).value'));
+    assert.equal(fi("lbl: for (const k in o) { continue lbl }"), shape("o", "lbl:", `const k=${KEY}`, "continue lbl"));
+    assert.equal(fi("for (x.y in o);"), shape("o", "", `__rt.intercept(${member("x", "y")}).value=${KEY}`, ""));
+    assert.equal(fi("for (let [a, b] in o) g(a)"),
+        shape("o", "", `let[a,b]=${KEY}`, '__rt.intercept({type:"CallExpression",callee:()=>new __rt.Identifier(()=>g),arguments:()=>[new __rt.Identifier(()=>a)]}).value'));
+    assert.equal(fi("a: b: for (k in o) { if (k) continue a; break b }"),
+        shape("o", "a:b:", `k=${KEY}`, "if(__rt.Flow.of(k).release())continue a;break b"));
+    assert.equal(fi("for (var k = 1 in o);"), `{var k=1;${shape("o", "", `var k=${KEY}`, "").slice(1)}`);
+    assert.equal(fi("var _tfForInObject; for (k in o);"),
+        `var _tfForInObject;${shape("o", "", `k=${KEY}`, "").replace(/_tfForInObject\b/g, "_tfForInObject2")}`);
+    assert.equal(fi("for (location in o);", {...FI, assignLocation: true}), shape("o", "", `__rt.assignLocation(${KEY})`, ""));
+    assert.equal(fi("for (location in o);"), shape("o", "", `location=${KEY}`, ""));
+    // TDZ of lexical heads in RIGHT.
+    assert.equal(fi("for (let k in k);"), `{const _tfForInObject=k;let k;for(const _tfForInKey in __rt.forInObject(_tfForInObject)){let k=${KEY};{}}}`);
+    assert.match(fi("for (const [a, {b, c: [d = e]}, ...f] in g(a, d, x, {b: 1}));"), /\.value;let a,d;for\(/);
+    assert.ok(!fi("for (var k in k);").includes("let "));
+    // Inner loops first (on exit).
+    assert.match(fi("for (a in o) for (b in p);"), /^\{const _tfForInObject2=o;.*\{const _tfForInObject=p;/);
+    // ES5: `const` only for the temporaries; generators too (through the keys helper).
+    const full = refTransform("for (let k in o) f(() => k); function* g(o) { for (var k in o) yield k }", {...S, filename: "u.js", options: FI}).code;
+    const c = es5Check(require("acorn").parse(full, {ecmaVersion: "latest"}), "__rt");
+    assert.deepEqual(c.forbidden, {}, full);
+    assert.ok(c.info["for-in const"] >= 4, JSON.stringify(c.info));
+    // Default runtime name, off by default, type check.
+    assert.equal(refTaintOnly("for (k in o);", {...S, options: {forIn: true}}).code.replace("/* taintflow:transformed */", ""),
+        shape("o", "", `k=${KEY}`, "").replace(/__rt\./g, "taintflow."));
+    assert.equal(fi("for (k in o);", {runtimeName: "__rt"}), "for(k in o);");
+    assert.throws(() => fi("for (k in o);", {forIn: 1}), /invalid forIn/);
+});

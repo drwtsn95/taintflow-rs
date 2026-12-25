@@ -24,6 +24,7 @@ const IMPLEMENTED = new Set([
     "directEval",
     "strictContext",
     "assignLocation",
+    "forIn",
     // Lowering options.
     // Pre-pass options.
     // Post-pass options.
@@ -60,11 +61,13 @@ function pipelineFor(options) {
     if (typeof strictContext !== "boolean") throw new Error(`reference: invalid strictContext ${JSON.stringify(strictContext)}`);
     const assignLocation = o.assignLocation ?? false;
     if (typeof assignLocation !== "boolean") throw new Error(`reference: invalid assignLocation ${JSON.stringify(assignLocation)}`);
+    const forIn = o.forIn ?? false;
+    if (typeof forIn !== "boolean") throw new Error(`reference: invalid forIn ${JSON.stringify(forIn)}`);
     // Lowering options.
     // Pre-pass options.
     // Post-pass options.
     // Source options.
-    const plugin = taintflowPlugin(runtimeName, strict, directEval, assignLocation);
+    const plugin = taintflowPlugin(runtimeName, strict, directEval, assignLocation, forIn);
     // The strict parts of the source, for both options that depend on them.
     const taintflowItem = (source, sourceType) => strict || directEval
         ? [plugin, {strictCode: strictCode(source, sourceType, strictContext)}] : plugin;
@@ -96,8 +99,8 @@ const RESERVED_RUNTIME_NAMES = new Set(["arguments", "eval", "undefined", "NaN",
 const PLACEHOLDERS = new Set(["DESCRIPTION", "IDENTIFIER", "EXPRESSION", "TARGET"]);
 const variants = new Map();
 
-function taintflowPlugin(runtimeName, strict, directEval, assignLocation) {
-    const key = JSON.stringify([runtimeName ?? null, strict, directEval, assignLocation]);
+function taintflowPlugin(runtimeName, strict, directEval, assignLocation, forIn) {
+    const key = JSON.stringify([runtimeName ?? null, strict, directEval, assignLocation, forIn]);
     let p = variants.get(key);
     if (!p) {
         p = runtimeName === undefined ? require("@taintflow/babel-plugin-transform").default
@@ -105,6 +108,7 @@ function taintflowPlugin(runtimeName, strict, directEval, assignLocation) {
         if (strict) p = strictDescribing(p);
         if (directEval) p = directEvaling(p, runtimeName ?? DEFAULT_RUNTIME);
         if (assignLocation) p = assignLocationing(p, runtimeName ?? DEFAULT_RUNTIME);
+        if (forIn) p = forInning(p, runtimeName ?? DEFAULT_RUNTIME, assignLocation);
         variants.set(key, p);
     }
     return p;
@@ -348,6 +352,91 @@ function assignLocationing(plugin, runtimeName) {
             delete node.left;
             delete node.right;
             Object.assign(node, t.callExpression(t.memberExpression(t.identifier(runtimeName), t.identifier("assignLocation")), [value]));
+        }}};
+        return {...p, visitor};
+    };
+}
+
+// ---- forIn ----
+//
+// A `ForInStatement` visitor is added. On exit (RIGHT and BODY already instrumented), the
+// loop, with its labels, becomes
+//     { const $o = RIGHT; LABELS for (const $k in <runtime>.forInObject($o)) { LEFT = <runtime>.forInKey($o, $k); BODY } }
+// `$o`, `$k` from `path.scope.generateUidIdentifier` (`_tfForInObject`, `_tfForInKey`,
+// then numbered). A declaration head keeps its kind (`var k = <runtime>.forInKey(…)`); the
+// initializer of an Annex B `for (var k = init in o)` is kept ahead of `$o` as
+// `var k = init;`, so it is evaluated first, as before. Any other head is the target of an
+// assignment statement; with `assignLocation`, the global `location` (no binding) goes
+// through `<runtime>.assignLocation`, as an assignment to it would. For a `let`/`const`
+// head, `let <names>;` of the head's names that RIGHT mentions follows `$o`, so RIGHT
+// still sees them in their temporal dead zone. BODY is the block it is,
+// or is put in one (an empty statement becomes `{}`). The outermost label's node (or the
+// loop's) is changed in place into the block, so nothing generated is visited.
+
+/** Names of identifiers in `node` (not member property names or object keys). */
+function mentioned(node, out = new Set()) {
+    if (!node || typeof node.type !== "string") return out;
+    if (t.isIdentifier(node)) out.add(node.name);
+    for (const [k, v] of Object.entries(node)) {
+        if (k === "loc" || k === "start" || k === "end" || k === "extra") continue;
+        if ((t.isMemberExpression(node) && k === "property" && !node.computed) ||
+            ((t.isObjectProperty(node) || t.isObjectMethod(node)) && k === "key" && !node.computed)) continue;
+        if (Array.isArray(v)) v.forEach((x) => mentioned(x, out));
+        else if (v && typeof v.type === "string") mentioned(v, out);
+    }
+    return out;
+}
+
+function isForInObjectCall(node, runtimeName) {
+    return t.isCallExpression(node) && t.isMemberExpression(node.callee) &&
+        t.isIdentifier(node.callee.object, {name: runtimeName}) && t.isIdentifier(node.callee.property, {name: "forInObject"});
+}
+
+/** `plugin` with for-in loops enumerating the object a wrapper stands for. */
+function forInning(plugin, runtimeName, assignLocation) {
+    const rt = (name, args) => t.callExpression(t.memberExpression(t.identifier(runtimeName), t.identifier(name)), args);
+    return (api, opts, dirname) => {
+        const p = plugin(api, opts, dirname);
+        if (p.visitor.ForInStatement) throw new Error("reference: unexpected ForInStatement visitor in the plugin");
+        const visitor = {...p.visitor, ForInStatement: {exit(path) {
+            const {node} = path;
+            if (isForInObjectCall(node.right, runtimeName)) return;
+            let top = path;
+            while (top.parentPath.isLabeledStatement()) top = top.parentPath;
+            const obj = path.scope.generateUidIdentifier("tfForInObject");
+            const key = path.scope.generateUidIdentifier("tfForInKey");
+            const value = rt("forInKey", [t.cloneNode(obj), t.cloneNode(key)]);
+            const prologue = [];
+            let left;
+            if (t.isVariableDeclaration(node.left)) {
+                const [d] = node.left.declarations;
+                if (d.init) prologue.push(t.variableDeclaration(node.left.kind, [t.variableDeclarator(t.cloneNode(d.id), d.init)]));
+                left = t.variableDeclaration(node.left.kind, [t.variableDeclarator(d.id, value)]);
+            } else if (assignLocation && t.isIdentifier(node.left, {name: "location"}) && !path.scope.getBinding("location")) {
+                left = t.expressionStatement(rt("assignLocation", [value]));
+            } else {
+                left = t.expressionStatement(t.assignmentExpression("=", node.left, value));
+            }
+            const body = t.isBlockStatement(node.body) ? node.body
+                : t.isEmptyStatement(node.body) ? t.blockStatement([]) : t.blockStatement([node.body]);
+            const right = node.right;
+            // A `let`/`const` head: RIGHT sees its bindings in their temporal dead zone
+            // (`for (let k in k)` throws); a `let` of the names RIGHT mentions follows `$o`.
+            const tdz = [];
+            if (t.isVariableDeclaration(node.left) && node.left.kind !== "var") {
+                const used = mentioned(right);
+                for (const d of node.left.declarations) {
+                    for (const name of Object.keys(t.getBindingIdentifiers(d.id))) if (used.has(name)) tdz.push(name);
+                }
+            }
+            const tdzDecl = tdz.length ? [t.variableDeclaration("let", tdz.map((n) => t.variableDeclarator(t.identifier(n))))] : [];
+            node.left = t.variableDeclaration("const", [t.variableDeclarator(key)]);
+            node.right = rt("forInObject", [t.cloneNode(obj)]);
+            node.body = t.blockStatement([left, body]);
+            const outer = top.node;
+            const loop = {...outer};
+            for (const k of Object.keys(outer)) delete outer[k];
+            Object.assign(outer, t.blockStatement([...prologue, t.variableDeclaration("const", [t.variableDeclarator(obj, right)]), ...tdzDecl, loop]));
         }}};
         return {...p, visitor};
     };

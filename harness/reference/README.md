@@ -78,4 +78,16 @@ reading of the specification.
   so the call is not visited again. Bound `location`, member targets, patterns, updates
   and `for…in` heads are left alone.
 
+- `forIn` (default: false). A `ForInStatement` visitor is added: on exit, after RIGHT
+  and BODY were instrumented, the loop with its labels becomes
+  `{ const $o = RIGHT; LABELS for (const $k in <runtimeName>.forInObject($o)) { LEFT = <runtimeName>.forInKey($o, $k); BODY } }`,
+  `$o` and `$k` from `scope.generateUidIdentifier("tfForInObject")` and
+  `("tfForInKey")`. For a `let`/`const` head, `let <names>;` of the head's names that
+  RIGHT mentions follows `$o` (temporal dead zone). A declaration head keeps its kind; an Annex B initializer is kept
+  ahead of `$o` as `var k = init;`; any other head is assigned (with `assignLocation`,
+  the global `location` goes through `assignLocation`). BODY is its block or is put in
+  one (`;` becomes `{}`). The node of the outermost label (or of the loop) is changed in
+  place, so nothing generated is visited. `lib/es5check.js` accepts these two `const`s
+  in ES5 output.
+
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

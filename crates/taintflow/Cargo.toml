@@ -25,6 +25,9 @@ taintflow-transform = { path = "../taintflow-transform" }
 [dev-dependencies]
 serde_json = "1"
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [[example]]
 name = "depth_calibrate"
 required-features = ["calibrate"]

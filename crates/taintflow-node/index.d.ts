@@ -97,6 +97,16 @@ export interface TransformOptions {
   dynamicImport?: { helper: string; scriptUrl: string };
 
   // Post-pass options.
+  /**
+   * Classic scripts (ignored for modules): appended to every top-level
+   * binding of the output that is not a top-level binding of the source
+   * (inlined helpers, lowering temporaries, `_t<n>`), at its declaration and
+   * every reference, so that the scripts of a page do not share them; a
+   * top-level `let`/`const` of such bindings only becomes a `var`. Where the
+   * suffixed name is taken, a number comes before the suffix. A non-empty
+   * string of identifier-part characters (else a `Transform` error).
+   */
+  helperSuffix?: string;
 
   // Source options.
 }

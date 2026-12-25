@@ -323,6 +323,35 @@ fn err_code(r: &Value) -> &str {
     assert!(features.contains(&json!("lowering-exclude:reserved-words")));
 }
 
+/// `options.helperSuffix`: the library's result with `Options::helper_suffix`
+/// (scripts only); an invalid value is a `Transform` error.
+#[test] fn helper_suffix_option() {
+    let src = "class A {} a.b += 1;";
+    let with = |id: u64, st: &str, sfx: Value| json!({"id": id, "source": src, "sourceType": st, "filename": "u.js",
+        "options": {"runtimeName": "__rt", "helperSuffix": sfx}});
+    let reqs = vec![with(1, "script", json!("$h1")), with(2, "module", json!("$h1")), with(3, "script", json!("")),
+        with(4, "script", json!(1)), with(5, "script", Value::Null)];
+    let (code, res, err) = session(&[], frames(&reqs));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(res.len(), reqs.len() + 1);
+    let mut o = Options::new(SourceType::Script, "u.js");
+    o.runtime_name = Some("__rt".into());
+    let plain = transform(src, &o).unwrap();
+    o.helper_suffix = Some("$h1".into());
+    let want = transform(src, &o).unwrap();
+    assert_eq!(res[1]["code"].as_str(), Some(want.code.as_str()));
+    assert!(want.code.contains("function _class_call_check$h1(") && want.code.contains("var _t1$h1;"), "{}", want.code);
+    o.source_type = SourceType::Module;
+    o.helper_suffix = None;
+    assert_eq!(res[2]["code"].as_str(), Some(transform(src, &o).unwrap().code.as_str()));
+    assert_eq!(err_code(&res[3]), "Transform");
+    assert_eq!(res[3]["error"]["message"], r#"invalid helper suffix "": not a string of identifier characters"#);
+    assert_eq!(err_code(&res[4]), "Transform");
+    assert_eq!(res[4]["error"]["message"], "options.helperSuffix must be a string, got a number");
+    assert_eq!(res[5]["code"].as_str(), Some(plain.code.as_str()));
+    assert!(res[0]["features"].as_array().unwrap().contains(&json!("isolate-helpers")));
+}
+
 /// Errors (parse, nesting, limit, panic, bad field types) are answered and
 /// the session goes on.
 #[test] fn errors_do_not_break_the_session() {

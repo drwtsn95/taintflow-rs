@@ -1,12 +1,15 @@
 //! The taintflow instrumentation pipeline (v1 steps):
-//! parse → ES5 lowering (+ inline helpers) → `a op= b` → taintflow pass →
+//! parse → ES5 lowering (+ inline helpers) → (classic scripts,
+//! `helper_suffix`) suffix of generated top-level names → `a op= b` →
+//! taintflow pass →
 //! compact code + sourcemap v3 → optional `try {…} catch` wrapper.
 
 use std::collections::BTreeSet;
 
 use swc_core::common::comments::SingleThreadedComments;
 use swc_core::common::sync::Lrc;
-use swc_core::common::{FileName, Globals, Mark, SourceMap, GLOBALS};
+use swc_core::common::{FileName, Globals, Mark, SourceMap, SyntaxContext, GLOBALS};
+use swc_core::ecma::ast::Program;
 use swc_core::ecma::transforms::base::{fixer::fixer, resolver};
 
 // A transform that runs out of its work budget is stopped by unwinding
@@ -24,6 +27,7 @@ mod markers;
 pub mod options;
 mod parse;
 mod stack;
+mod suffix;
 mod timing;
 
 #[cfg(feature = "stage-timings")]
@@ -157,6 +161,19 @@ pub struct Options {
     pub dynamic_import: Option<DynamicImport>,
 
     // Post-pass options.
+    /// Classic scripts: appended to the name of every top-level binding of
+    /// the output that is not a top-level binding of the source (inlined
+    /// helpers, lowering temporaries, the `_t<n>` memo variables of compound
+    /// assignments, block-scoped bindings hoisted to the top level), at its
+    /// declaration and every reference, so that the scripts of one page do
+    /// not share them; a top-level `let`/`const` that declares only such
+    /// bindings becomes a `var`. Where the suffixed name is taken, `<name><n>`
+    /// with the suffix (`n` = 2, 3, …). User bindings are never renamed
+    /// (block-scoped ones hoisted by lowering count as generated, unless
+    /// the source text contains `eval`).
+    /// Ignored for modules. Must be a non-empty string of identifier-part
+    /// characters (`$h1`, `_a7`, …), else [`Error::Transform`].
+    pub helper_suffix: Option<String>,
 
     // Source options.
 }
@@ -222,6 +239,7 @@ impl Options {
             coercion_methods: false,
             dynamic_import: None,
             // Post-pass options.
+            helper_suffix: None,
             // Source options.
         }
     }
@@ -284,7 +302,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `source-markers`: [`Options::source_markers`], `coercion-methods`:
 /// [`Options::coercion_methods`], `dynamic-import`:
 /// [`Options::dynamic_import`]; `dynamic-import-resolver`: its module form
-/// passes `import.meta.resolve` itself).
+/// passes `import.meta.resolve` itself;
+/// `isolate-helpers`: [`Options::helper_suffix`]).
 pub const FEATURES: &[&str] = &[
     "script",
     "module",
@@ -309,6 +328,7 @@ pub const FEATURES: &[&str] = &[
     "dynamic-import",
     "dynamic-import-resolver",
     // Post-pass options.
+    "isolate-helpers",
     // Source options.
 ];
 
@@ -322,6 +342,7 @@ pub fn transform(source: &str, opts: &Options) -> Result<Output, Error> {
     taint_config(opts)?;
     check_pre_passes(opts)?;
     lower_exclude(opts)?;
+    helper_suffix(opts)?;
     let reuse = source.len() <= stack::REUSE_MAX;
     // The source file owns its text anyway: one copy, made here.
     let source = source.to_string();
@@ -422,6 +443,14 @@ fn lower_exclude(opts: &Options) -> Result<lower::Exclude, Error> {
     lower::Exclude::from_names(&opts.lowering_exclude).map_err(Error::Transform)
 }
 
+/// The suffix of generated top-level bindings, if the program is a classic
+/// script and one is given.
+fn helper_suffix(opts: &Options) -> Result<Option<&str>, Error> {
+    let Some(s) = &opts.helper_suffix else { return Ok(None) };
+    suffix::check_suffix(s).map_err(Error::Transform)?;
+    Ok((opts.source_type == SourceType::Script).then_some(s.as_str()))
+}
+
 fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut stack::Reply<Output>) {
     let limit = match output_limit(opts, source.len()) {
         Ok(l) => l,
@@ -436,6 +465,10 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
     }
     let exclude = match lower_exclude(opts) {
         Ok(e) => e,
+        Err(e) => return reply.send(Err(e)),
+    };
+    let helper_suffix = match helper_suffix(opts) {
+        Ok(s) => s,
         Err(e) => return reply.send(Err(e)),
     };
     // The source file drops a BOM; offsets into the source count it.
@@ -490,6 +523,13 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
         let unresolved_mark = Mark::new();
         let top_level_mark = Mark::new();
         stage("resolver", || program.mutate(resolver(unresolved_mark, top_level_mark, false)));
+        // Direct `eval` code may name the source's block-scoped bindings that
+        // lowering hoists to the top level: those keep their names (the text
+        // test is a cheap superset of "has an `eval` reference").
+        let keep = match helper_suffix {
+            Some(_) if fm.src.contains("eval") => stage("helper_suffix", || suffix::source_bindings(&program)),
+            _ => Default::default(),
+        };
         if opts.lowering == Lowering::Es5
             && lower::lower(&mut program, unresolved_mark, top_level_mark, &comments, significant, taint.direct_eval, exclude)
                 .is_err()
@@ -500,12 +540,19 @@ fn transform_inner(source: String, opts: &Options, max_nesting: u32, reply: &mut
             stage("drop", || drop(program));
             return;
         }
-        // Post-passes (on the lowered program, before instrumentation).
-
+        // Post-passes (on the lowered program, before instrumentation; the
+        // `a op= b` lowering names its top-level temporaries with the suffix
+        // itself).
+        if let (Some(sfx), Program::Script(script)) = (helper_suffix, &mut program) {
+            let user = SyntaxContext::empty().apply_mark(top_level_mark);
+            stage("helper_suffix", || suffix::isolate(script, user, sfx, &keep));
+        }
+        drop(keep);
         // Already transformed: Babel's taintflow plugin `stop()`s the whole
         // merged traversal, the assignments visitor included.
         if !transformed {
-            stage("assignments", || program.mutate(taintflow_transform::assignments_pass(unresolved_mark)));
+            let temps = helper_suffix.map(String::from);
+            stage("assignments", || program.mutate(taintflow_transform::assignments_pass_with_suffix(unresolved_mark, temps)));
             stage("taint", || program.mutate(taintflow_transform::taint_pass(&comments, unresolved_mark, &taint, &facts)));
         }
         stage("fixer", || program.mutate(fixer(None)));

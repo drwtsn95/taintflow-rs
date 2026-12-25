@@ -320,10 +320,10 @@ Lowering (the ES5 lowering, `@babel/preset-env` without targets):
     Known differences from the source with `block-scoping` excluded:
     - Temporaries that lowering declares at the top level of a classic script stay
       `let`/`const` when they belong to a `let`/`const` of the source
-      (`const [x1, y1] = arr` declares `_arr`). Two such scripts on one page then
-      collide (`Identifier '_arr' has already been declared`); the Babel reference does
-      the same. A suffix for generated top-level names (option `helperSuffix`, planned)
-      resolves it; use it for classic scripts.
+      (`const [x1, y1] = arr` declares `_arr`). Without `helperSuffix`, two such scripts
+      on one page collide (`Identifier '_arr' has already been declared`), as in the
+      Babel reference. With a suffix per script (option `helperSuffix`, below) each
+      script declares its own (`_arr$h1`, `_arr$h2`): use it for classic scripts.
     - Inside lowered generator and async bodies, `let`/`const` are `var`s: assigning a
       `const` there does not throw (as with full lowering; Babel throws through
       `_readOnlyError`), and their TDZ is not kept.
@@ -457,7 +457,37 @@ Pre-passes (on the program as parsed, before anything changes it):
   not checked. The helper maps to `import` in the source map. Without the option
   `import(…)` stays as it is (see below).
 
-Post-passes: none yet.
+Post-passes (on the instrumented program):
+
+| key | `Options` field | type | default | feature |
+|---|---|---|---|---|
+| `helperSuffix` | `helper_suffix` | string | none | `isolate-helpers` |
+
+- `helperSuffix`: classic scripts only (ignored for modules). The scripts of a page share
+  one global scope, and the transform adds top-level bindings to a script: inlined
+  helpers (`_class_call_check`, `_sliced_to_array`, …), lowering temporaries (`_arr`,
+  `_iterator`, `_this`, …), the `_t<n>` temporaries of compound assignments, and
+  block-scoped bindings of the source that lowering hoists to the top level. Without
+  the option they are globals that every script of the page declares under the same
+  names: one script's helper or temporary overwrites another's (a tagged template's
+  cached strings, a `_t<n>` written by a script that runs between the write and the
+  read of `x[f()] += 1`), and with `block-scoping` excluded a second `const _arr` is a
+  SyntaxError. With it, every top-level binding of the output that is not a top-level
+  binding of the source gets the suffix appended, at its declaration and every
+  reference, nested functions included: `function _class_call_check$h1(…)`,
+  `var _t1$h1`. If the suffixed name is already used anywhere in the program (or is a
+  reserved word), the name gets a number before the suffix (`_class_call_check2$h1`).
+  A top-level `let`/`const` whose declarators are all such renamed identifiers becomes
+  a `var`, so the same script can run twice in one scope. Bindings of the source keep
+  their names, top-level or not, with one exception: a block-scoped binding of the
+  source that lowering hoists to the top level (`{ let i }` becomes `var i`) is
+  suffixed like a generated one, unless the source text contains `eval` (code a direct
+  `eval` runs may name it), in which case such bindings keep their names. The
+  `_t<n>` temporaries are named with the suffix by the compound-assignment lowering
+  itself; the renaming runs on the lowered program, before instrumentation. A non-empty string of identifier-part characters
+  (letters, digits, `$`, `_`, ZWNJ/ZWJ; no escapes), else a `Transform` error, also
+  for modules. Use a different suffix for each script of a page (e.g. derived from a
+  hash of its URL or text); the same script loaded twice can share one.
 
 Source: none yet.
 
@@ -477,7 +507,7 @@ body is read (so a garbled length cannot make the server swallow later requests)
 **Handshake.** On start, before reading anything, the server sends:
 
 ```json
-{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location","assign-location-classic","for-in","lowering-exclude:block-scoping","lowering-exclude:function-name","lowering-exclude:reserved-words"]}
+{"type":"hello","version":"0.1.0+g654e9e009f4d","protocol":1,"features":["script","module","source-map","wrap-try-catch","output-limit","runtime-name","strict-descriptions","direct-eval","direct-eval-strict","assign-location","assign-location-classic","for-in","lowering-exclude:block-scoping","lowering-exclude:function-name","lowering-exclude:reserved-words","isolate-helpers"]}
 ```
 
 `version` identifies the exact build: `<crate version>+g<commit>` (12 hex digits of the
@@ -516,6 +546,7 @@ later versions add entries, so check for the ones you need rather than comparing
 | `coercion-methods` | the option `coercionMethods` |
 | `dynamic-import` | the option `dynamicImport` |
 | `dynamic-import-resolver` | its module form passes `import.meta.resolve` to the helper (`helper(spec, opts, import.meta.resolve)`); builds without it emit `helper(import.meta.resolve(spec), opts)` |
+| `isolate-helpers` | the option `helperSuffix` |
 
 Key order in any frame is not significant.
 
@@ -706,7 +737,8 @@ Details and numbers: [docs/perf.md](docs/perf.md).
   comments are dropped.
 - Names of temporaries and the placement of their `var`s differ.
 - Regex `v` flag is kept verbatim; regexes with `s`, `u` or `y` become `new RegExp(...)`.
-- User top-level names are never renamed; generated helpers get fresh names instead.
+- User top-level names are never renamed; generated helpers get fresh names instead
+  (with `helperSuffix`, the suffixed names).
   (Exception: names that were reserved words in ES3, such as `int` or `double`, are
   renamed `_int` etc. by the reserved-words plugin, as everywhere; see
   `lowering.exclude` `reserved-words`.)

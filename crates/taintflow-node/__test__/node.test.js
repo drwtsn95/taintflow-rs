@@ -1458,3 +1458,119 @@ test('lowering.exclude: unknown names and wrong types are Transform errors', () 
     assert.equal(transform('let a = 1', { ...opts, lowering }).code, v1);
   }
 });
+
+// Runs classic scripts one after the other in one VM context with the
+// identity runtime (as `taintflow` and `__rt`); `ctx.runNext()` runs the next
+// script of `codes` synchronously from inside the current one. Returns the
+// log (with `THROW …` for a script that threw) and the context.
+function runScripts(codes) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const log = [];
+  const ctx = vm.createContext({ console: { log: (...a) => log.push(a.join(' ')) } });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'fixtures', 'identity-runtime.js'), 'utf8') +
+    '\nglobalThis.__rt = taintflow;', ctx);
+  let next = 0;
+  const runNext = () => {
+    const code = codes[next++];
+    try {
+      vm.runInContext(code, ctx);
+    } catch (e) {
+      log.push(`THROW ${e.constructor.name}: ${e.message}`);
+    }
+  };
+  ctx.runNext = runNext;
+  while (next < codes.length) runNext();
+  return { log: log.join('\n'), ctx };
+}
+
+const isolateAll = { ...keepAll, helperSuffix: '$h1' };
+
+// Two different scripts that use the same helpers and temporaries, in one
+// global scope: each keeps its own.
+test('helperSuffix: scripts of one page do not share helpers and temporaries', () => {
+  const a = 'class P { constructor(x) { this.x = x } get v() { return this.x } }\n' +
+    'var {a, ...restA} = {a: 1, b: 2, c: 3}; var src = [1, 2]; const [x1, y1] = src; let za = {p: {q: "A"}}?.p?.q;\n' +
+    'var tagA = () => String.raw`A${1}`; var itA = []; for (const v of [1, 2]) itA.push(v);\n' +
+    'var resA = () => [new P(5).v, JSON.stringify(restA), x1 + y1, za, tagA(), itA.join()].join(" ");';
+  const b = 'class Q { constructor(y) { this.y = y } get w() { return this.y * 2 } }\n' +
+    'var {k, ...restB} = {k: 1, m: 9}; var src = [10, 20]; const [x2, y2] = src; let zb = {p: {q: "B"}}?.p?.q;\n' +
+    'var tagB = () => String.raw`B${2}`; var itB = []; for (const v of [3]) itB.push(v);\n' +
+    'var resB = () => [new Q(5).w, JSON.stringify(restB), x2 + y2, zb, tagB(), itB.join()].join(" ");';
+  const check = 'console.log(resA()); console.log(resB());';
+  const want = '5 {"b":2,"c":3} 3 A A1 1,2\n10 {"m":9} 30 B B2 3';
+  assert.equal(runScripts([a, b, check]).log, want);
+  for (const o of [{ runtimeName: '__rt', sourceMap: false }, keepBlockScoping, keepAll]) {
+    const [ta, tb] = ['$h1', '$h2'].map((helperSuffix, i) => transform([a, b][i], { ...opts, ...o, helperSuffix }).code);
+    assert.equal(runScripts([ta, tb, check]).log, want, JSON.stringify(o));
+  }
+  // Without the suffix, block scoping kept: the second `const _arr` throws.
+  const [ta, tb] = [a, b].map((s) => transform(s, { ...opts, ...keepAll }).code);
+  assert.match(runScripts([ta, tb, check]).log, /^THROW SyntaxError: Identifier '_src' has already been declared\n/);
+  // Full lowering: the second script's `_templateObject` replaces the first's.
+  const [fa, fb] = [a, b].map((s) => transform(s, { ...opts, runtimeName: '__rt', sourceMap: false }).code);
+  assert.equal(runScripts([fa, fb, check]).log, want.replace('A A1', 'A B1'));
+});
+
+// A compound assignment's temporaries are top-level vars: another script
+// that runs between their write and read must not change them.
+test('helperSuffix: _t<n> temporaries of compound assignments', () => {
+  const a = 'var arr = [10]; function ga() { return arr } ga()[runNext(), 0] += 1; console.log(arr[0]);';
+  const b = 'var o2 = {q: 5}; function gb() { return o2 } gb().q += 1; console.log(o2.q);';
+  assert.equal(runScripts([a, b]).log, '6\n11');
+  const [ta, tb] = ['$h1', '$h2'].map((helperSuffix, i) => transform([a, b][i], { ...opts, ...isolateAll, helperSuffix }).code);
+  assert.ok(ta.includes('_t1$h1') && tb.includes('_t1$h2'), ta + tb);
+  assert.equal(runScripts([ta, tb]).log, '6\n11');
+  const [ua, ub] = [a, b].map((s) => transform(s, { ...opts, ...keepAll }).code);
+  assert.equal(runScripts([ua, ub]).log, '6\nNaN');
+});
+
+// The same script twice in one scope (same suffix): no redeclaration error,
+// both runs correct.
+test('helperSuffix: the same script twice', () => {
+  const src = 'var n = (typeof n === "number" ? n : 0) + 1; var C = class { m() { return n } }; var {a, ...r} = {a: 1, b: n};\n' +
+    'for (var [i, j] of [[1, 2]]) {} var o = {k: 1}; o.k += n; console.log(new C().m(), JSON.stringify(r), i + j, o.k, String.raw`x${n}`);';
+  for (const o of [isolateAll, { runtimeName: '__rt', sourceMap: false, helperSuffix: '$h1' }]) {
+    const out = transform(src, { ...opts, ...o }).code;
+    assert.equal(runScripts([out, out]).log, '1 {"b":1} 3 2 x1\n2 {"b":2} 3 3 x2', JSON.stringify(o));
+  }
+  // User top-level names are kept (globals of the script).
+  const r = runScripts([transform(src, { ...opts, ...isolateAll }).code]);
+  assert.deepEqual(['n', 'C', 'r', 'i', 'j', 'o'].map((k) => k in r.ctx), [true, true, true, true, true, true]);
+});
+
+// The 8a case: `const [x, y] = arr` in two scripts with block scoping kept.
+test('helperSuffix: destructuring const in two scripts', () => {
+  const a = 'var arr = [1, 2]; const [x1, y1] = arr; console.log(x1 + y1);';
+  const b = 'var arr = [3, 4]; const [x2, y2] = arr; console.log(x2 + y2);';
+  const run = (o) => runScripts([a, b].map((s, i) => transform(s, { ...opts, ...o, helperSuffix: o.helperSuffix && `$h${i + 1}` }).code)).log;
+  assert.equal(run(isolateAll), '3\n7');
+  assert.equal(run(keepAll), "3\nTHROW SyntaxError: Identifier '_arr' has already been declared");
+});
+
+test('helperSuffix: modules, invalid values', () => {
+  const m = 'class A {} export { A };';
+  const mo = { ...opts, sourceType: 'module', sourceMap: false };
+  assert.equal(transform(m, { ...mo, helperSuffix: '$h1' }).code, transform(m, mo).code);
+  for (const [helperSuffix, msg] of [['', /^invalid helper suffix "": not a string of identifier characters$/],
+    ['a-b', /^invalid helper suffix "a-b": not a string of identifier characters$/],
+    [1, /^options\.helperSuffix must be a string, got a number$/]]) {
+    assert.throws(() => transform('a', { ...opts, helperSuffix }), (e) => {
+      assert.equal(e.code, 'Transform');
+      assert.match(e.message, msg);
+      return true;
+    });
+  }
+  assert.equal(transform('class A {}', { ...opts, helperSuffix: null }).code, transform('class A {}', opts).code);
+});
+
+// Code evaluated by `eval` may name a block binding of the source that full
+// lowering hoists to the top level: it keeps its name.
+test('helperSuffix: eval and hoisted block bindings', () => {
+  const src = '{ let i = 1; console.log(eval("i")) } class A {} console.log(typeof new A());';
+  assert.equal(runScripts([src]).log, '1\nobject');
+  const out = transform(src, { ...opts, runtimeName: '__rt', sourceMap: false, helperSuffix: '$h1' }).code;
+  assert.ok(out.includes('_class_call_check$h1('), out);
+  assert.equal(runScripts([out]).log, '1\nobject');
+});

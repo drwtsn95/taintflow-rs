@@ -31,11 +31,19 @@ use crate::is_static::Bindings;
 
 /// The `a op= b` lowering. Requires `resolver` to have run.
 pub fn assignments_pass(unresolved_mark: Mark) -> impl Pass {
-    AssignmentsPass { unresolved_mark }
+    assignments_pass_with_suffix(unresolved_mark, None)
+}
+
+/// [`assignments_pass`] whose temporaries declared at the top level of the
+/// program are named `_t<n><top_level_suffix>` (other temporaries keep
+/// `_t<n>`), still unused anywhere in the program.
+pub fn assignments_pass_with_suffix(unresolved_mark: Mark, top_level_suffix: Option<String>) -> impl Pass {
+    AssignmentsPass { unresolved_mark, top_level_suffix }
 }
 
 struct AssignmentsPass {
     unresolved_mark: Mark,
+    top_level_suffix: Option<String>,
 }
 
 impl Pass for AssignmentsPass {
@@ -49,6 +57,7 @@ impl Pass for AssignmentsPass {
             next: 1,
             ctxt: SyntaxContext::empty().apply_mark(Mark::new()),
             scopes: vec![],
+            top_level_suffix: self.top_level_suffix.take(),
         });
     }
 }
@@ -71,6 +80,8 @@ struct Assignments {
     ctxt: SyntaxContext,
     /// Temporaries per enclosing function / program.
     scopes: Vec<Vec<Ident>>,
+    /// Appended to the names of the program's own temporaries.
+    top_level_suffix: Option<String>,
 }
 
 fn binary_op(op: AssignOp) -> Option<BinaryOp> {
@@ -97,8 +108,13 @@ fn assign(span: Span, left: AssignTarget, right: Expr) -> Expr {
 
 impl Assignments {
     fn temp(&mut self) -> Ident {
+        // The program's scope is the first one.
+        let suffix = match &self.top_level_suffix {
+            Some(s) if self.scopes.len() == 1 => s.as_str(),
+            _ => "",
+        };
         let name = loop {
-            let name: Atom = format!("_t{}", self.next).into();
+            let name: Atom = format!("_t{}{suffix}", self.next).into();
             self.next += 1;
             if !self.used.contains(&name) {
                 break name;

@@ -55,6 +55,7 @@ pub const OPTION_KEYS: &[(&str, Option<&str>)] = &[
     ("coercionMethods", Some("coercion-methods")),
     ("dynamicImport", Some("dynamic-import")),
     // Post-pass options.
+    ("helperSuffix", Some("isolate-helpers")),
     // Source options.
 ];
 
@@ -143,6 +144,9 @@ pub fn apply(opts: &mut Options, d: &Decoder) -> Result<(), Error> {
     }
 
     // Post-pass options.
+    if let Some(s) = d.string("helperSuffix")? {
+        opts.helper_suffix = Some(s);
+    }
 
     // Source options.
 

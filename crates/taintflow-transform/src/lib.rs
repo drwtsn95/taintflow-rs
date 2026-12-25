@@ -15,7 +15,7 @@ mod marker;
 mod release;
 mod strict;
 
-pub use assignments::assignments_pass;
+pub use assignments::{assignments_pass, assignments_pass_with_suffix};
 pub use strict::StrictCode;
 
 #[cfg(feature = "test-util")]

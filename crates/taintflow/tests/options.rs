@@ -97,6 +97,18 @@ fn wrong_types() {
     assert_eq!(e(json!({"forIn": 1})), "options.forIn must be a boolean, got a number");
     assert_eq!(e(json!({"classicScript": "yes"})), "options.classicScript must be a boolean, got \"yes\"");
     assert_eq!(e(json!({"forIn": [true]})), "options.forIn must be a boolean, got an array");
+    assert_eq!(e(json!({"helperSuffix": 1})), "options.helperSuffix must be a string, got a number");
+    assert_eq!(e(json!({"helperSuffix": true})), "options.helperSuffix must be a string, got a boolean");
+}
+
+#[test]
+fn helper_suffix() {
+    assert_eq!(decode(json!({})).unwrap().helper_suffix, None);
+    assert_eq!(decode(json!({"helperSuffix": null})).unwrap().helper_suffix, None);
+    assert_eq!(decode(json!({"helperSuffix": "$h1"})).unwrap().helper_suffix.as_deref(), Some("$h1"));
+    // The value is checked by `transform`.
+    let o = decode(json!({"helperSuffix": "a-b"})).unwrap();
+    assert!(matches!(taintflow::transform("a", &o), Err(Error::Transform(m)) if m == r#"invalid helper suffix "a-b": not a string of identifier characters"#));
 }
 
 /// The value is checked by `transform`, not by the decoder.

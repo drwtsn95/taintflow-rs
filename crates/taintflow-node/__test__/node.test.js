@@ -486,6 +486,160 @@ test('assignLocation: vm differential with a recording runtime', () => {
   assert.throws(() => transform('location = u', { ...opts, assignLocation: 1 }), /options.assignLocation must be a boolean/);
 });
 
+// forIn: the output, run with the stub runtime (no wrappers), behaves like the original:
+// enumeration order, inherited and shadowed keys, deletion and addition during the loop,
+// labels, closures over `let` keys, every kind of head, Annex B initializers, generators
+// and async functions. As a sloppy script, as a strict one where the source allows it.
+const FOR_IN_CASES = [
+  "var o = {b: 1, a: 2, 2: 0, 1: 0}; r = []; for (var k in o) r.push(k);",
+  "function P() { this.own = 1 } P.prototype.inh = 2; var o = new P(); Object.defineProperty(o, 'hid', {value: 1, enumerable: false}); r = []; for (var k in o) r.push(k);",
+  "var p = {x: 1, y: 2}; var o = Object.create(p); Object.defineProperty(o, 'x', {value: 0, enumerable: false}); r = []; for (var k in o) r.push(k);",
+  "var o = {a: 1, b: 2, c: 3}; r = []; for (var k in o) { r.push(k); delete o.b; }",
+  "var o = {a: 1}; r = []; for (var k in o) { r.push(k); o.z = 1; }",
+  "r = []; outer: for (var i in {a: 1, b: 1}) { inner: for (var j in {x: 1, y: 1}) { if (j === 'y') continue outer; if (i === 'b') break outer; r.push(i + j); } }",
+  "r = []; a: b: for (const k in {p: 1, q: 1, s: 1}) { if (k === 'p') continue a; if (k === 's') break b; r.push(k); }",
+  "var fs = []; for (let k in {a: 1, b: 1}) fs.push(function () { return k }); r = fs.map(function (f) { return f() });",
+  "var fs = []; for (const k in {a: 1, b: 1}) fs.push(() => k); r = fs.map((f) => f());",
+  "r = []; for (let k in {a: 1}) { let k = 'z'; r.push(k); }",
+  "var t = {}; r = []; for (t.x in {a: 1, b: 1}) r.push(t.x);",
+  "var n = 0, t = {}; function g() { n++; return t } for (g()['x' + n] in {a: 1, b: 1, c: 1}); r = [n, t];",
+  "var o = {m: function () { var out = []; for (this.k in {a: 1, b: 1}) out.push(this.k); return out }}; r = o.m();",
+  "var k; r = []; for (k in {a: 1, b: 1}) r.push(k); r.push(k);",
+  "r = []; for (var [a, b] in {xy: 1, pq: 1}) r.push(b + a);",
+  "r = []; var a, b; for ([a, b] in {xy: 1, pq: 1}) r.push(b + a);",
+  "r = []; for (var {length: n} in {abc: 1, de: 1}) r.push(n);",
+  "var t = {}; r = []; for ([t.p, t.q] in {mn: 1}) r.push(t.p + t.q);",
+  "r = 0; for (var k in null) r++; for (var k in undefined) r++;",
+  "r = []; for (var k in 'ab') r.push(k);",
+  "r = []; var a = [5, 6]; a.x = 1; for (var k in a) r.push(k);",
+  "for (var k in {a: 1}) for (var k in {b: 1}); r = k;",
+  "var log = []; var p = new Proxy({a: 1, b: 2}, {ownKeys(t) { log.push('ownKeys'); return Reflect.ownKeys(t) }}); r = []; for (var k in p) r.push(k); r.push(log.length);",
+  "var n = 0; r = []; for (var k in (n++, {a: 1, b: 1})) r.push(k + n);",
+  "r = []; lbl: for (var k in {a: 1, b: 1}) { switch (k) { case 'a': continue lbl; } r.push(k); }",
+  "function* g(o) { for (var k in o) { yield k; delete o.c; } } r = []; for (var v of g({a: 1, b: 1, c: 1})) r.push(v);",
+  "function* g(o) { l: for (const k in o) { if (k === 'b') continue l; yield k; } } r = [...g({a: 1, b: 1, c: 1})];",
+  "function* g() { var t = {}; for (t.k in yield 0) yield t.k; } var it = g(); it.next(); r = [it.next({x: 1, y: 1}).value, it.next().value, it.next().done];",
+  "async function h(o) { var out = []; for (const k in o) { out.push(await k); delete o.b; } return out } h({a: 1, b: 2, c: 3}).then(function (v) { r = v });",
+  "async function h(o) { var out = []; for (let k in await o) out.push(k); return out } h(Promise.resolve({a: 1, b: 2})).then(function (v) { r = v });",
+];
+// Annex B initializers are sloppy-only.
+const FOR_IN_SLOPPY = [
+  "for (var k = 'init' in null); r = k;",
+  "var n = []; for (var k = (n.push('init'), 'i') in (n.push('obj'), {a: 1})) n.push(k); r = [n, k];",
+];
+
+async function runForIn(code, { strict, withRuntime, extra }) {
+  const vm = require('node:vm');
+  const { createRuntime } = require('./stub-runtime.js');
+  const ctx = vm.createContext({});
+  if (withRuntime) ctx.__rt = Object.assign(createRuntime(), extra ? extra(ctx) : {});
+  vm.runInContext('var r;', ctx);
+  vm.runInContext(strict ? `'use strict';${code}` : code, ctx);
+  for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+  return JSON.stringify(vm.runInContext('r', ctx));
+}
+
+const FOR_IN_PROFILE = { runtimeName: '__rt', strictDescriptions: true, directEval: true, assignLocation: true, forIn: true };
+
+test('forIn: vm differential with the stub runtime', async () => {
+  for (const [src, strictToo] of [...FOR_IN_CASES.map((s) => [s, true]), ...FOR_IN_SLOPPY.map((s) => [s, false])]) {
+    for (const strict of strictToo ? [false, true] : [false]) {
+      const want = await runForIn(src, { strict });
+      assert.notEqual(want, undefined, src);
+      for (const lowering of [undefined, 'none']) {
+        const code = (strict ? "'use strict';" : '') + src;
+        const o = { ...opts, ...FOR_IN_PROFILE, sourceMap: false, ...(lowering ? { _lowering: lowering } : {}) };
+        const run = async (forIn) => {
+          const out = transform(code, { ...o, forIn }).code;
+          const r = await runForIn(out.replace(/^\/\* taintflow:transformed \*\/("use strict";)?/, ''), { strict, withRuntime: true })
+            .catch((e) => e.name);
+          return [out, r];
+        };
+        const [out, got] = await run(true);
+        assert.ok(out.includes('__rt.forInObject('), `${src}\n${out}`);
+        // A head the ES5 lowering itself gets wrong (an undeclared temporary for a member
+        // or pattern head, a ReferenceError in strict code) fails without the option too.
+        const [, without] = await run(false);
+        if (without !== want) {
+          assert.ok(!lowering && strict && /for \((\w+\.|\[|g\(\)|this\.)/.test(src), `${src}: ${without}`);
+          continue;
+        }
+        assert.equal(got, want, `${strict ? 'strict ' : ''}${lowering || 'es5'}: ${src}\n${out}`);
+      }
+    }
+  }
+  // A `let`/`const` head is in its temporal dead zone in RIGHT (unlowered; ES5 lowering
+  // turns the head into a `var` before the taint pass).
+  for (const src of ["{ let k = {a: 1}; for (let k in k); }", "{ const [a] = ['x']; for (const [a] in {a}); }"]) {
+    assert.throws(() => require('node:vm').runInNewContext(src), /ReferenceError|before initialization/, src);
+    const out = transform(src, { ...opts, ...FOR_IN_PROFILE, sourceMap: false, _lowering: 'none' }).code;
+    const vm = require('node:vm');
+    const ctx = vm.createContext({ __rt: require('./stub-runtime.js').createRuntime() });
+    assert.throws(() => vm.runInContext(out, ctx), (e) => e.name === 'ReferenceError', out);
+  }
+  // As a module (strict, top-level await).
+  const out = transform("var r = []; for (const k in await Promise.resolve({a: 1, b: 2})) r.push(k); globalThis.r = r;",
+    { ...FOR_IN_PROFILE, sourceType: 'module', filename: 'u.js', sourceMap: false, _lowering: 'none' }).code;
+  assert.match(out, /\{const _tfForInObject=await /);
+});
+
+// With a runtime whose wrappers stand for an object: the loop enumerates the wrapped
+// object, in its order and with its deletions, and every key it yields is reported as
+// tainted by `forInKey`. The original enumerates the wrapper's own fields.
+test('forIn: keys come from the wrapped object and are tainted', async () => {
+  class Wrapper { constructor(target) { this.target = target; this.taint = 'T'; } }
+  let tainted;
+  const extra = (ctx) => {
+    tainted = [];
+    ctx.wrap = (t) => new Wrapper(t);
+    const base = require('./stub-runtime.js').createRuntime();
+    return {
+      forInObject: (v) => (v instanceof Wrapper ? v.target : v),
+      forInKey: (o, k) => (o instanceof Wrapper ? (tainted.push(k), k) : k),
+      // Operations on a wrapper act on what it stands for (the `in` check of a lowered
+      // generator's key loop).
+      intercept: (d) => (d.type === 'BinaryExpression' && d.operator === 'in'
+        ? new base.RValue(((a, b) => a in (b instanceof Wrapper ? b.target : b))(d.left().value, d.right().value))
+        : base.intercept(d)),
+    };
+  };
+  // [source, the keys forInKey must see (ES5 lowering, no lowering)]
+  const cases = [
+    ["var t = {b: 1, a: 2, 1: 0}; r = []; for (var k in w) r.push(k);", ['1', 'b', 'a']],
+    ["var t = {a: 1, b: 2, c: 3}; r = []; for (var k in w) { r.push(k); delete t.b; }", ['a', 'c']],
+    ["var t = {a: 1, b: 2}; var h = {}; r = []; l: for (h.k in w) { if (h.k === 'a') continue l; r.push(h.k); }", ['a', 'b']],
+    ["var t = {xy: 1}; r = []; for (let [a, b] in w) r.push(b, a);", ['xy']],
+    // Lowered, the generator collects the keys first and skips the deleted ones later.
+    ["var t = {a: 1, b: 2, c: 3}; function* g(o) { for (var k in o) { yield k; delete t.b; } } r = [...g(w)];",
+      ['a', 'b', 'c'], ['a', 'c']],
+  ];
+  for (const [src, keysEs5, keysNone = keysEs5] of cases) {
+    const want = await runForIn(src.replace(/\bw\b/g, 't'), { strict: false });
+    const plain = await runForIn(src.replace(/(var t = [^;]*;)/, '$1 var w = {target: t, taint: "T"};'), { strict: false });
+    assert.notEqual(plain, want, src);
+    for (const lowering of [undefined, 'none']) {
+      const out = transform(src.replace(/(var t = [^;]*;)/, '$1 var w = wrap(t);'),
+        { ...opts, ...FOR_IN_PROFILE, sourceMap: false, ...(lowering ? { _lowering: lowering } : {}) }).code;
+      const got = await runForIn(out, { strict: false, withRuntime: true, extra });
+      assert.equal(got, want, `${lowering || 'es5'}: ${src}\n${out}`);
+      assert.deepEqual(tainted, lowering ? keysNone : keysEs5, `${lowering || 'es5'}: ${src}`);
+    }
+  }
+});
+
+test('forIn: off by default, type check, continue to a label stays valid', () => {
+  const src = 'lbl: for (const k in o) { continue lbl }';
+  assert.ok(!transform(src, opts).code.includes('forIn'));
+  assert.equal(transform(src, { ...opts, forIn: false }).code, transform(src, opts).code);
+  for (const lowering of [undefined, 'none']) {
+    const out = transform(src, { ...opts, forIn: true, ...(lowering ? { _lowering: lowering } : {}) }).code;
+    assert.ok(out.includes('lbl:for(const _tfForInKey in taintflow.forInObject(_tfForInObject))'), out);
+    new Function(out);
+    new Function(`'use strict';${out}`);
+  }
+  assert.throws(() => transform(src, { ...opts, forIn: 'yes' }), /options.forIn must be a boolean/);
+});
+
 // The runtime sees every argument of a direct eval, once, and only direct evals.
 test('directEval: prepareEval gets all arguments', () => {
   const vm = require('node:vm');

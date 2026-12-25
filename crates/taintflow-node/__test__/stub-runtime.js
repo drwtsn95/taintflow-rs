@@ -1,7 +1,7 @@
 'use strict';
 // A minimal taintflow runtime for behavioural tests: no taint tracking, only the
 // evaluation contract of the descriptions (`intercept`, `Identifier`, `RValue`,
-// `Flow.of(…).release()`, `prepareEval`, `prepareEvalStrict`). A failed assignment or `delete` throws a TypeError when the
+// `Flow.of(…).release()`, `prepareEval`, `prepareEvalStrict`, `forInObject`, `forInKey`). A failed assignment or `delete` throws a TypeError when the
 // description says `strict: true`, as the strict original does.
 function createRuntime() {
   class Identifier {
@@ -77,7 +77,11 @@ function createRuntime() {
   }
   // The argument of a direct eval: the code as it is (no instrumentation of eval code).
   const prepareEval = (code) => code;
-  return { intercept, Identifier, RValue, prepareEval, prepareEvalStrict: prepareEval, Flow: { of: (v) => ({ release: () => v }) } };
+  // No wrappers: a for-in enumerates the object itself, the keys are plain.
+  const forInObject = (v) => v;
+  const forInKey = (o, k) => k;
+  return { intercept, Identifier, RValue, prepareEval, prepareEvalStrict: prepareEval, forInObject, forInKey,
+    Flow: { of: (v) => ({ release: () => v }) } };
 }
 
 module.exports = { createRuntime };

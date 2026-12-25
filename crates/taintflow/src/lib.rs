@@ -90,6 +90,11 @@ pub struct Options {
     /// and returns `v`. A bound `location` and member targets
     /// (`window.location = v`, intercepted as usual) are unchanged.
     pub assign_location: bool,
+    /// A `for (k in o)` loop enumerates the object a taint wrapper stands
+    /// for, its keys tainted like the object: `{ const $o = o; for (const $k
+    /// in rt.forInObject($o)) { k = rt.forInKey($o, $k); … } }` (`$o`, `$k`
+    /// block-scoped `const`s with fresh names, also in ES5 output).
+    pub for_in: bool,
 
     // Lowering options.
 
@@ -117,6 +122,7 @@ impl Options {
             direct_eval: false,
             strict_context: false,
             assign_location: false,
+            for_in: false,
             // Lowering options.
             // Pre-pass options.
             // Post-pass options.
@@ -176,7 +182,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `strict-descriptions`: [`Options::strict_descriptions`],
 /// `direct-eval`: [`Options::direct_eval`], `direct-eval-strict`:
 /// `prepareEvalStrict` in strict code and [`Options::strict_context`],
-/// `assign-location`: [`Options::assign_location`]).
+/// `assign-location`: [`Options::assign_location`], `for-in`:
+/// [`Options::for_in`]).
 pub const FEATURES: &[&str] = &[
     "script",
     "module",
@@ -189,6 +196,7 @@ pub const FEATURES: &[&str] = &[
     "direct-eval",
     "direct-eval-strict",
     "assign-location",
+    "for-in",
     // Lowering options.
     // Pre-pass options.
     // Post-pass options.
@@ -254,6 +262,7 @@ fn taint_config(opts: &Options) -> Result<taintflow_transform::TaintConfig, Erro
     config.direct_eval = opts.direct_eval;
     config.strict_context = opts.strict_context;
     config.assign_location = opts.assign_location;
+    config.for_in = opts.for_in;
     Ok(config)
 }
 

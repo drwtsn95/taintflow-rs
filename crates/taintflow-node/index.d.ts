@@ -45,6 +45,13 @@ export interface TransformOptions {
    * Default false.
    */
   assignLocation?: boolean;
+  /**
+   * `for (k in o)` enumerates the object a taint wrapper stands for, its
+   * keys tainted like the object, through `<runtimeName>.forInObject(o)` and
+   * `<runtimeName>.forInKey(o, key)`. The output then has block-scoped
+   * `const` temporaries, also with ES5 lowering. Default false.
+   */
+  forIn?: boolean;
 
   // Lowering options.
 

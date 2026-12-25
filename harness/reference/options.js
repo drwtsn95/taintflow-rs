@@ -9,6 +9,7 @@
 const path = require("node:path");
 const babel = require("@babel/core");
 const {sourceMarkersPlugin} = require("./source-markers.js");
+const {coercionMethodsPlugin, isCoercionCallee} = require("./coercion-methods.js");
 
 const PLUGIN_DIR = path.dirname(require.resolve("@taintflow/babel-plugin-transform/package.json"));
 const DEFAULT_RUNTIME = "taintflow";
@@ -22,6 +23,7 @@ const IMPLEMENTED = new Set([
     // Lowering options.
     // Pre-pass options.
     "sourceMarkers",
+    "coercionMethods",
     // Post-pass options.
     // Source options.
 ]);
@@ -55,9 +57,12 @@ function pipelineFor(options) {
         if (o.sourceMarkers === null || typeof o.sourceMarkers !== "object") throw new Error("reference: sourceMarkers must be an object");
         pre.push(sourceMarkersPlugin(o.sourceMarkers.scriptId));
     }
+    if (o.coercionMethods !== undefined && typeof o.coercionMethods !== "boolean") throw new Error("reference: coercionMethods must be a boolean");
+    const coercion = o.coercionMethods === true;
+    if (coercion) pre.push(coercionMethodsPlugin(runtimeName ?? DEFAULT_RUNTIME));
     // Post-pass options.
     // Source options.
-    return {pre, taintflow: taintflowPlugin(runtimeName)};
+    return {pre, taintflow: taintflowPlugin(runtimeName, coercion)};
 }
 
 // ---- runtimeName ----
@@ -75,6 +80,9 @@ function pipelineFor(options) {
 // expression whose object is an identifier named `runtimeName` (by name only), and
 // a call or `new` whose callee is such a member (its arguments still are). Without the
 // option the plugin is used as it is (no exemption).
+//
+// With `coercionMethods`, calls `<runtime>.coercionResult(…)` (and their callee) are not
+// intercepted either, also without `runtimeName` (then only those of the runtime members).
 
 // Identifiers that cannot hold the runtime (as on the Rust side).
 const RESERVED_RUNTIME_NAMES = new Set(["arguments", "eval", "undefined", "NaN", "Infinity", "globalThis"]);
@@ -82,8 +90,17 @@ const RESERVED_RUNTIME_NAMES = new Set(["arguments", "eval", "undefined", "NaN",
 const PLACEHOLDERS = new Set(["DESCRIPTION", "IDENTIFIER", "EXPRESSION", "TARGET"]);
 const variants = new Map();
 
-function taintflowPlugin(runtimeName) {
-    if (runtimeName === undefined) return require("@taintflow/babel-plugin-transform").default;
+function taintflowPlugin(runtimeName, coercion = false) {
+    if (runtimeName === undefined) {
+        if (!coercion) return require("@taintflow/babel-plugin-transform").default;
+        let p = variants.get(null);
+        if (!p) {
+            // A separate instance (Babel normalises the visitor of the shared one in place).
+            p = exempting(loadRenamed(DEFAULT_RUNTIME), DEFAULT_RUNTIME, {members: false});
+            variants.set(null, p);
+        }
+        return p;
+    }
     let p = variants.get(runtimeName);
     if (!p) {
         p = exempting(loadRenamed(runtimeName), runtimeName);
@@ -117,10 +134,14 @@ function loadRenamed(name) {
     return plugin;
 }
 
-/** `plugin` with members (and calls/`new` of members) of the runtime object left alone. */
-function exempting(plugin, name) {
-    const isRuntimeMember = (node) => babel.types.isMemberExpression(node) &&
-        babel.types.isIdentifier(node.object, {name});
+/**
+ * `plugin` with members (and calls/`new` of members) of the runtime object left alone; with
+ * `members: false` only calls `<name>.coercionResult(…)` and their callee.
+ */
+function exempting(plugin, name, {members = true} = {}) {
+    const isRuntimeMember = members
+        ? (node) => babel.types.isMemberExpression(node) && babel.types.isIdentifier(node.object, {name})
+        : (node) => isCoercionCallee(node, name);
     return (api, opts, dirname) => {
         const p = plugin(api, opts, dirname);
         const visitor = {...p.visitor};
@@ -132,9 +153,14 @@ function exempting(plugin, name) {
                 if (!test(path)) exit.call(this, path, state);
             }};
         };
-        skip("MemberExpression", (path) => isRuntimeMember(path.node));
+        if (members) {
+            skip("MemberExpression", (path) => isRuntimeMember(path.node));
+            skip("NewExpression", (path) => isRuntimeMember(path.node.callee));
+        } else {
+            skip("MemberExpression", (path) => isRuntimeMember(path.node) && path.parentPath.isCallExpression() &&
+                path.parent.callee === path.node);
+        }
         skip("CallExpression", (path) => isRuntimeMember(path.node.callee));
-        skip("NewExpression", (path) => isRuntimeMember(path.node.callee));
         return {...p, visitor};
     };
 }

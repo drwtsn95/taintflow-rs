@@ -54,6 +54,15 @@ impl Intercept {
         self.config.skip_runtime_members && matches!(e, Expr::Member(m) if self.is_rt_name(&m.obj))
     }
 
+    /// The callee of a call that is not intercepted: a runtime member, or
+    /// `rt.coercionResult` with `skip_coercion_results`.
+    fn is_exempt_callee(&self, e: &Expr) -> bool {
+        self.is_runtime_member(e)
+            || (self.config.skip_coercion_results
+                && matches!(e, Expr::Member(MemberExpr { obj, prop: MemberProp::Ident(p), .. })
+                    if &*p.sym == "coercionResult" && self.is_rt_name(obj)))
+    }
+
     /// `RT.<name>`
     fn rt_member(&self, name: &str) -> Expr {
         member(self.rt(), name, DUMMY_SP)
@@ -149,7 +158,7 @@ impl Intercept {
         let span = e.span();
         Some(match e {
             Expr::Member(_) if self.is_runtime_member(e) => return None,
-            Expr::Call(CallExpr { callee: Callee::Expr(c), .. }) if self.is_runtime_member(c) => return None,
+            Expr::Call(CallExpr { callee: Callee::Expr(c), .. }) if self.is_exempt_callee(c) => return None,
             Expr::New(n) if self.is_runtime_member(&n.callee) => return None,
             Expr::Member(_) => {
                 let Expr::Member(m) = take(e) else { unreachable!() };
@@ -257,8 +266,9 @@ impl Intercept {
             _ => unreachable!(),
         }
         if !self.suspends {
+            let call = matches!(e, Expr::Call(_));
             let Some(callee) = callee_slot(e) else { unreachable!() };
-            if self.is_runtime_member(callee) {
+            if if call { self.is_exempt_callee(callee) } else { self.is_runtime_member(callee) } {
                 return;
             }
             let Expr::Member(m) = take(callee) else { unreachable!() };

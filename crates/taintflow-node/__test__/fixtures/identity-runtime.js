@@ -25,4 +25,4 @@ function intercept(n) {
   }
   throw new Error('unknown '+n.type);
 }
-globalThis.taintflow = { intercept, Identifier, RValue, Flow: { of: v => ({ release: () => v }) } };
+globalThis.taintflow = { intercept, Identifier, RValue, Flow: { of: v => ({ release: () => v }) }, coercionResult: v => v };

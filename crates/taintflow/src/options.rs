@@ -44,6 +44,7 @@ pub const OPTION_KEYS: &[(&str, Option<&str>)] = &[
     // Lowering options.
     // Pre-pass options.
     ("sourceMarkers", Some("source-markers")),
+    ("coercionMethods", Some("coercion-methods")),
     // Post-pass options.
     // Source options.
 ];
@@ -93,6 +94,9 @@ pub fn apply(opts: &mut Options, d: &Decoder) -> Result<(), Error> {
             v => return Err(m.type_error("scriptId", "a string", v.as_ref())),
         };
         opts.source_markers = Some(SourceMarkers::new(script_id));
+    }
+    if let Some(b) = d.bool("coercionMethods")? {
+        opts.coercion_methods = b;
     }
 
     // Post-pass options.

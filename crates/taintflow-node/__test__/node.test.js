@@ -164,6 +164,63 @@ test('sourceMarkers: toString of the original function through the marker', () =
   assert.equal(get(inst, 'f()'), '😀');
 });
 
+test('coercionMethods: options', () => {
+  const src = 'var o = { toString() { return 1 } }';
+  const v1 = transform(src, { ...opts, runtimeName: '__rt' }).code;
+  assert.ok(!v1.includes('coercionResult'));
+  for (const v of [undefined, null, false]) assert.equal(transform(src, { ...opts, runtimeName: '__rt', coercionMethods: v }).code, v1);
+  assert.ok(transform(src, { ...opts, runtimeName: '__rt', coercionMethods: true }).code.includes('return __rt.coercionResult(1)'));
+  assert.throws(() => transform(src, { ...opts, coercionMethods: 'yes' }), (e) => {
+    assert.equal(e.code, 'Transform');
+    assert.equal(e.message, 'options.coercionMethods must be a boolean, got "yes"');
+    return true;
+  });
+});
+
+// The identity runtime under `__rt`, where reading a property `secret` gives a
+// taint wrapper (an object), and `release`/`coercionResult` give the plain value back.
+const TAINT_RUNTIME = `
+class Tainted { constructor(v) { this.v = v; } }
+const plain = (v) => (v instanceof Tainted ? v.v : v);
+const base = taintflow.intercept;
+taintflow.intercept = (n) => {
+  const r = base(n);
+  if (n.type !== 'MemberExpression' || n.property().value !== 'secret') return r;
+  return { get value() { const v = r.value; return v instanceof Tainted ? v : new Tainted(v); }, set value(x) { r.value = x; } };
+};
+taintflow.Flow = { of: (v) => ({ release: () => plain(v) }) };
+taintflow.coercionResult = (v) => taintflow.Flow.of(v).release();
+globalThis.__rt = taintflow;`;
+
+test('coercionMethods: conversions of objects whose methods return tainted values', () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = `
+    var o = { secret: 'v', toString() { return this.secret } };
+    var p = { secret: 2, valueOf: function () { return this.secret } };
+    var j = { secret: 'j', toJSON: () => j.secret };
+    class A { constructor() { this.secret = 'a' } [Symbol.toPrimitive](hint) { return this.secret } toString() { return this.secret } }
+    var q = { secret: 'q' }; q.toString = function () { return this.secret };
+    class B { secret = 'b'; toJSON = () => this.secret }
+    var results = [String(o), \`\${o}\`, '' + o, o + 1, p + 1, p * 3, \`\${p}\`, JSON.stringify({ j }), JSON.stringify(j),
+      String(new A()), \`\${new A()}\`, new A() + '', +({ secret: '5', valueOf() { return this.secret } }), String(q), q + '!',
+      JSON.stringify([new B()])];`;
+  const orig = vm.createContext({});
+  vm.runInContext(src, orig);
+  const want = vm.runInContext('JSON.stringify(results)', orig);
+  const run = (coercionMethods) => {
+    const { code } = transform(src, { ...opts, runtimeName: '__rt', coercionMethods, sourceMap: false });
+    const ctx = vm.createContext({});
+    vm.runInContext(fs.readFileSync(path.join(__dirname, 'fixtures', 'identity-runtime.js'), 'utf8') + TAINT_RUNTIME, ctx);
+    vm.runInContext(code, ctx);
+    return vm.runInContext('JSON.stringify(results)', ctx);
+  };
+  assert.equal(run(true), want);
+  // Without the option the wrappers reach the engine.
+  assert.throws(() => run(false), /Cannot convert object to primitive value/);
+});
+
 test('values that are not JSON are described like the others', () => {
   for (const [o, msg] of [
     [{ runtimeName: () => 1 }, 'options.runtimeName must be a string, got a function'],

@@ -159,3 +159,12 @@ fn every_key_has_a_feature() {
     let always: Vec<&str> = JOB_KEYS.iter().chain(OPTION_KEYS).filter(|(_, f)| f.is_none()).map(|(k, _)| *k).collect();
     assert_eq!(always, ["filename", "_lowering"]);
 }
+
+#[test]
+fn coercion_methods() {
+    assert!(decode(json!({"coercionMethods": true})).unwrap().coercion_methods);
+    assert!(!decode(json!({"coercionMethods": false})).unwrap().coercion_methods);
+    assert!(!decode(json!({"coercionMethods": null})).unwrap().coercion_methods);
+    assert!(!decode(json!({})).unwrap().coercion_methods);
+    assert_eq!(transform_error(decode(json!({"coercionMethods": 1}))), "options.coercionMethods must be a boolean, got a number");
+}

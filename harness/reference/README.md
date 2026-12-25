@@ -51,5 +51,18 @@ reading of the specification.
   source must get; the contract run compares the lists of both sides, the robustness run
   Rust's list with `expectedMarkers`. Where the reference prints each marker (lowering
   moves Babel's comments with the nodes they are attached to) is not compared.
+- `coercionMethods` (`coercion-methods.js`): a plugin after the source markers' (same
+  place, same kind of sub-traversal), on the original program. It finds the coercion
+  methods (`ObjectMethod`/`ClassMethod` of kind `method`, `ObjectProperty`/`ClassProperty`
+  values and right sides of `=` to a member that are function expressions or arrows, with
+  the key `toString`, `valueOf`, `toJSON` as an identifier or string, computed only as a
+  string literal, or `Symbol.toPrimitive`) and sets each `return` argument of their own
+  bodies (a traversal that skips nested functions), and an arrow's expression body, to
+  `<rt>.coercionResult(<arg>)`. The nodes are set directly rather than through
+  `replaceWith`, which would move a source marker off the original expression and onto
+  the call. The generated calls are exempt from interception: with `runtimeName` by the
+  runtime-member exemption; without it the plugin (a separate instance) skips calls of
+  `taintflow.coercionResult` and their callee. The robustness run lists the units where
+  the two outputs have different numbers of `.coercionResult(` calls.
 
 Run: `cd harness && npm install && node --test "reference/*.test.js"` (or `npm test`)

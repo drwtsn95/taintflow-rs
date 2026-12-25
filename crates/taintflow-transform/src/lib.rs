@@ -39,12 +39,17 @@ pub struct TaintConfig {
     /// is not intercepted, nor is a call or `new` of such a member
     /// (`rt.f(a)`, `new rt.C(a)`; the arguments are).
     pub skip_runtime_members: bool,
+    /// Calls `rt.coercionResult(…)` (`rt` an identifier named
+    /// `runtime_name`, matched by name) are not intercepted, nor is their
+    /// callee; the arguments are. What the coercion-methods pre-pass
+    /// generates; implied by `skip_runtime_members`.
+    pub skip_coercion_results: bool,
 }
 
 impl Default for TaintConfig {
     /// Runtime `taintflow`, every member expression intercepted.
     fn default() -> Self {
-        TaintConfig { runtime_name: RUNTIME.into(), skip_runtime_members: false }
+        TaintConfig { runtime_name: RUNTIME.into(), skip_runtime_members: false, skip_coercion_results: false }
     }
 }
 

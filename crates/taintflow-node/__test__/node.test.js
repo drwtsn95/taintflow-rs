@@ -1574,3 +1574,126 @@ test('helperSuffix: eval and hoisted block bindings', () => {
   assert.ok(out.includes('_class_call_check$h1('), out);
   assert.equal(runScripts([out]).log, '1\nobject');
 });
+
+// Annex B.3.3: in sloppy mode code a function declared in a block is also a
+// `var` of the enclosing function or script (a global for a script),
+// `undefined` until the declaration is evaluated, unless that `var` would
+// clash with a `let`, `const`, `class` or parameter around it. Each shape
+// runs natively and lowered in one context, then a second script reads the
+// globals.
+test('Annex B block functions: lowered as the engine runs them', () => {
+  const after = 'console.log("after", typeof g, typeof globalThis.g, typeof h, typeof globalThis.h)';
+  const shapes = [
+    '{ function g(){ return 1 } } console.log(g())',
+    '{ function g(){ return 1 } }',
+    'console.log(typeof g, typeof globalThis.g); { console.log(typeof g, typeof globalThis.g); function g(){} console.log(typeof g) }',
+    'function f(){ console.log(typeof g); { function g(){ return 1 } } return g() } console.log(f())',
+    '{ g = 2; function g(){} } console.log(g)',
+    '{ function g(){ return h() } function h(){ return 2 } } console.log(g(), h())',
+    '{ function g(){ return 1 } { function g(){ return 2 } } } console.log(g())',
+    '{ function g(){ return 1 } } { function g(){ return 2 } } console.log(g())',
+    'function g(){ return 0 } { function g(){ return 1 } } console.log(g())',
+    '{ function g(){ return 1 } } function g(){ return 0 } console.log(g())',
+    'var g = 9; { function g(){} } console.log(typeof g)',
+    '{ function g(){} } g = 3; console.log(g, delete globalThis.g)',
+    // if bodies, switch cases, labels, loops
+    'if (true) function g(){ return 8 } console.log(g())',
+    'if (true) { function g(){ return 8 } } else { function h(){} } console.log(g(), typeof h)',
+    'switch (1) { case 1: function g(){ return 5 } } console.log(g())',
+    'switch (1) { case 1: { function g(){ return 5 } } } console.log(g())',
+    'switch (1) { case 1: let g = 0; { function g(){} } } console.log(typeof g)',
+    'lbl: function g(){ return 6 } console.log(g())',
+    '{ lbl: function g(){ return 7 } } console.log(g())',
+    'label: { function g(){} break label; } console.log(typeof g)',
+    'var r = []; for (var i = 0; i < 2; i++) { function g(){ return i } r.push(g) } console.log(r[0] === r[1], g === r[1], g())',
+    'var r = []; for (let i = 0; i < 2; i++) { function g(){ return i } r.push(g) } console.log(r[0] === r[1], g === r[1], r[0](), g())',
+    'var r = []; for (var k in {a: 1, b: 2}) { function h(){ return k } r.push(h()) } console.log(r.join(), h())',
+    'do { function g(){ return 1 } } while (false); console.log(g())',
+    'while (true) { function g(){ return 1 } break } console.log(g())',
+    // generators, async functions, methods, arrows
+    'function* q(){ console.log(typeof g); { function g(){ return 3 } } yield g() } console.log(q().next().value)',
+    'function* q(){ for (let i = 0; i < 2; i++) { function g(){ return i } yield g } } var a = []; for (var x of q()) a.push(x); console.log(a[0](), a[1]())',
+    'async function q(){ { function g(){ return 4 } } await 0; return g() } var done = q().then((v) => console.log(v))',
+    'var o = { m(){ { function g(){ return 5 } } return g() } }; console.log(o.m())',
+    'var a = () => { { function g(){ return 6 } } return g() }; console.log(a())',
+    'var f = function g(){ { function g(){ return 1 } } return g() }; console.log(f())',
+    // a let, const, class or parameter around: the block's only
+    // (Not at the top level of a script: full lowering makes a top-level let a global.)
+    '{ let g = 5; { function g(){} } console.log(g) } console.log(typeof g)',
+    'for (let g of [1]) { function g(){} } console.log(typeof g)',
+    'function f(g){ { function g(){} } return g } console.log(f(3))',
+    'var a = (g) => { { function g(){} } return g }; console.log(a(1))',
+    'function f(){ class g {} { function g(){} } return typeof g } console.log(f())',
+    '{ class g {} { function g(){} } } console.log(typeof g)',
+    'try { throw [1] } catch ([g]) { { function g(){} } console.log(typeof g) } console.log(typeof g)',
+    'function f(){ let g = 1; { function g(){} } return g } console.log(f())',
+    'function f(){ { function g(){} } let g = 1; return g } console.log(f())',
+    // generators and async functions: the block's only
+    '{ async function g(){} } console.log(typeof g)',
+    '{ function* g(){} } console.log(typeof g)',
+    '{ async function* g(){} } console.log(typeof g)',
+    '{ async function g(){ return 1 } var done = g().then((v) => console.log(v)) } console.log(typeof g)',
+    '{ function* g(){ yield 2 } console.log(g().next().value) } console.log(typeof g)',
+    'function f(){ { async function g(){} } return typeof g } console.log(f())',
+    'function* q(){ { async function g(){} function* h(){} } yield typeof g + typeof h } console.log(q().next().value)',
+    // a plain function of the same name as an async one (one binding for the resolver)
+    'async function g(){} { function g(){ return 2 } } console.log(g())',
+    'function f(){ async function g(){} { function g(){ return 2 } } return g() } console.log(f())',
+    'function f(){ { async function g(){} } { function g(){ return 2 } } return g() } console.log(f())',
+    // a generator or async function of an enclosing block clashes (a plain one does not)
+    '{ async function g(){} { function g(){ return 2 } } } console.log(typeof g)',
+    '{ function* g(){} { function g(){} } } console.log(typeof g)',
+    '{ async function* g(){} { function g(){} } } console.log(typeof g)',
+    '{ function* g(){} { { function g(){} } } } console.log(typeof g)',
+    'function f(){ { async function g(){} { function g(){ return 2 } } } return typeof g } console.log(f())',
+    'function f(){ function* g(){} { function g(){ return 2 } } return g() } console.log(f())',
+    // a generator or async function declared in a case clause: the switch's own, callable from every case
+    'switch (1) { case 0: function* g(){ yield 3 } case 1: console.log(typeof g, g().next().value) } console.log(typeof g)',
+    'var r = []; switch (2) { case 1: async function h(){ return 4 } case 2: r.push(typeof h); var done = h().then((v) => console.log("v", v)) } console.log(r.join(), typeof h)',
+    'switch (1) { case 1: async function* g(){} } console.log(typeof g)',
+    'function f(x){ switch (x) { case 1: return g().next().value; case 2: function* g(){ yield x } } } console.log(f(1), f(2), typeof g)',
+    'function f(){ var g = 1; switch (g) { case 1: function* g(){} console.log(typeof g) } return g } console.log(f())',
+    'function* q(){ switch (1) { case 1: function* g(){ yield 5 } yield g().next().value } } console.log(q().next().value, typeof g)',
+    'switch (1) { case 1: function* g(){} default: function h(){ return typeof g } console.log(h()) } console.log(typeof g, typeof h)',
+    'switch (1) { case 1: function* g(){} { function g(){} } } console.log(typeof g)',
+    // a let around the block, nested deeper or referred to inside
+    'function f(){ { let g = 5; { function g(){} } } return typeof g } console.log(f())',
+    '{ let g = 5; { function g(){ return g } } console.log(g) } console.log(typeof g)',
+    'function f(){ { let g = 5; { function g(){ return g } } } return typeof g } console.log(f())',
+    'for (let g of [1]) { function g(){ return g } } console.log(typeof g)',
+    'function f(){ { let g = 5; { function g(){ return typeof g } console.log(g()) } } } f()',
+    '(function(){ { let g = 5; { function g(){ return 1 } console.log(g()) } console.log(g) } })()',
+    '(function(){ { let g = 5; { function g(){ return 1 } g = 2; console.log(g) } console.log(g) } })()',
+    '(function(){ { let g = 5; { function g(){} { let g = 3; console.log(g) } (function(g){ console.log(g) })(4); console.log(typeof g) } console.log(g) } })()',
+    '(function(){ for (let g of [7]) { function g(){ return 1 } console.log(typeof g) } })()',
+    'function f(g){ { function g(){ return 1 } console.log(typeof g, g()) } return g } console.log(f(9))',
+    // strict mode code: the block's only
+    'function f(){ "use strict"; { function g(){} } return typeof g } console.log(f())',
+    '"use strict"; { function g(){} } console.log(typeof g)',
+    'class A { m(){ { function g(){} } return typeof g } } console.log(new A().m())',
+  ];
+  const variants = [
+    { runtimeName: '__rt', sourceMap: false },
+    { runtimeName: '__rt', sourceMap: false, helperSuffix: '$h1' },
+    keepBlockScoping,
+  ];
+  for (const src of shapes) {
+    const want = runScripts([src, after]).log;
+    assert.doesNotMatch(want, /THROW/, src);
+    for (const o of variants) {
+      const out = transform(src, { ...opts, ...o }).code;
+      assert.equal(runScripts([out, after]).log, want, `${src}\n${JSON.stringify(o)}\n${out}`);
+    }
+  }
+  // The second script sees the global.
+  assert.equal(runScripts([transform('{ function g(){ return 1 } }', { ...opts, runtimeName: '__rt', sourceMap: false }).code, after]).log,
+    'after function function undefined undefined');
+});
+
+test('Annex B block functions: modules unchanged', () => {
+  const src = '{ function g(){ return 1 } console.log(g()) } console.log(typeof g, typeof globalThis.g);';
+  assert.equal(runIdentity(src, 'module'), '1\nundefined undefined\n');
+  const out = transform(src, { sourceType: 'module', filename: 'm.mjs', runtimeName: '__rt', sourceMap: false }).code;
+  assert.ok(!out.includes('var g'), out);
+  assert.equal(runIdentity(out, 'module'), '1\nundefined undefined\n');
+});
